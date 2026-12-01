@@ -3277,9 +3277,9 @@ void hc_down_wide_kernel(const unsigned short* __restrict__ h, const float* __re
 
     fetch(ka);
     for (long k0 = ka; k0 < kb; k0 += kTKT) {
-        __syncthreads();
+        hc_lds_barrier();
         stage();
-        __syncthreads();
+        hc_lds_barrier();
         if (k0 + kTKT < kb) fetch(k0 + kTKT);
         /* Each fragment is read once a k step and taken to every tile of the wave that uses it;
          * each accumulator still sees its k steps in ascending order. */
@@ -3995,7 +3995,7 @@ void hc_up_mix_wide_kernel(const void* __restrict__ upv, long uld,
 
     fetch(0);
     for (long k0 = 0; k0 < lr; k0 += kTKT) {
-        __syncthreads();
+        hc_lds_barrier();
 #pragma unroll
         for (int i = 0; i < kAV; ++i) *(uint4*)(sA + (tr + i * kRS) * kTAP + k8a) = pa[i];
 #pragma unroll
@@ -4010,7 +4010,7 @@ void hc_up_mix_wide_kernel(const void* __restrict__ upv, long uld,
             }
             *(uint4*)(sB + (tr + i * kRS) * kTAP + k8a) = v;
         }
-        __syncthreads();
+        hc_lds_barrier();
         if (k0 + kTKT < lr) fetch(k0 + kTKT);
         /* A's fragments are read once per k step and used for every n-tile, B's for every m-tile.
          * Each accumulator still sees its k steps in ascending order. */
@@ -4029,7 +4029,7 @@ void hc_up_mix_wide_kernel(const void* __restrict__ upv, long uld,
             }
         }
     }
-    __syncthreads();
+    hc_lds_barrier();
 
     /* N for the tile, [RT][HC][CH] bf16 in the A tile's LDS, from the `h` loaded before the loop. */
     unsigned short* const sN = sA;
@@ -4046,7 +4046,7 @@ void hc_up_mix_wide_kernel(const void* __restrict__ upv, long uld,
         for (int e = 0; e < 8; ++e) f8v[e] = f8v[e] * pns[i] * (w[j + e] + wadd);
         *(uint4*)(sN + (rl * HC + c) * CH + i8) = f2bf8(f8v);
     }
-    __syncthreads();
+    hc_lds_barrier();
 
     const float inv_hc = 1.0f / (float)HC;
     const int   e0 = 8 * (lane >> 4), nn = lane & 15;
@@ -4452,7 +4452,7 @@ void hc_down_pf2_kernel(const unsigned short* __restrict__ h, const float* __res
      * straight-line. */
     fetchA(ka);
     stageA(sA);
-    __syncthreads();
+    hc_lds_barrier();
     for (long t = 0; t < nsl; ++t) {
         const long tn = (t + 1 < nsl) ? t + 1 : t;
         const unsigned short* const cur = sA + (t & 1) * (RT * kTAP);
@@ -4473,7 +4473,7 @@ void hc_down_pf2_kernel(const unsigned short* __restrict__ h, const float* __res
             }
         }
         stageA(sA + ((t + 1) & 1) * (RT * kTAP));
-        __syncthreads();
+        hc_lds_barrier();
     }
 
     const float inv_hc = 1.0f / (float)hc;
@@ -4611,12 +4611,12 @@ void hc_up_mix_pf3_kernel(const unsigned short* __restrict__ up,
 
     fetch(0);
     for (long k0 = 0; k0 < lr; k0 += KT) {
-        __syncthreads();
+        hc_lds_barrier();
 #pragma unroll
         for (int i = 0; i < kAV; ++i) *(uint4*)(sA + (tr + i * kRS) * AP + k8a) = pa[i];
 #pragma unroll
         for (int i = 0; i < kBV; ++i) *(uint4*)(sB + (tr + i * kRS) * AP + k8a) = pb[i];
-        __syncthreads();
+        hc_lds_barrier();
         if (k0 + KT < lr) fetch(k0 + KT);
 #pragma unroll
         for (int ks = 0; ks < KT / 16; ++ks) {
