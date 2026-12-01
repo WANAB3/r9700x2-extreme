@@ -99,12 +99,15 @@ __global__ void r4d_ar_oneshot_2rank_exact_kernel(
   const int n_iter = (end > start + tid) ? ((end - 1 - (start + tid)) / nt + 1) : 0;
   const bool cached = (n_iter <= kOsRegCap);
   if (cached) {
-    int idx = 0;
-    for (int k = start + tid; k < end; k += nt, ++idx) {
-      const int4 v = in4[k];
-      loc[idx] = v;
-      ps[k] = v;
-      hck += r4d_archk_u4(v, 4u * (unsigned)k);
+#pragma unroll
+    for (int i = 0; i < kOsRegCap; ++i) {
+      const int k = start + tid + i * nt;
+      if (k < end) {
+        const int4 v = in4[k];
+        loc[i] = v;
+        ps[k] = v;
+        hck += r4d_archk_u4(v, 4u * (unsigned)k);
+      }
     }
   } else {
     int k = start + tid;
@@ -146,9 +149,11 @@ __global__ void r4d_ar_oneshot_2rank_exact_kernel(
   ms = r4d_archk_moved(ms, md);
   // Reduce the chunk: reuse register-cached local words when the chunk fit in kOsRegCap.
   if (cached) {
-    int idx = 0;
-    for (int k = start + tid; k < end; k += nt, ++idx)
-      out4[k] = vadd<T, LANES>(loc[idx], ms[k]);
+#pragma unroll
+    for (int i = 0; i < kOsRegCap; ++i) {
+      const int k = start + tid + i * nt;
+      if (k < end) out4[k] = vadd<T, LANES>(loc[i], ms[k]);
+    }
   } else {
     int k = start + tid;
     for (; k + 3 * nt < end; k += 4 * nt) {
@@ -198,12 +203,15 @@ __global__ void r4d_ar_hc_write_kernel(
   const int n_iter = end > start + tid ? (end - (start + tid) + nt - 1) / nt : 0;
   const bool cached = (n_iter <= 8);
   if (cached) {
-    int idx = 0;
-    for (int k = start + tid; k < end; k += nt, ++idx) {
-      const int4 v = y4[k];
-      loc[idx] = v;
-      ps[k] = v;
-      hck += r4d_archk_u4(v, 4u * (unsigned)k);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int k = start + tid + i * nt;
+      if (k < end) {
+        const int4 v = y4[k];
+        loc[i] = v;
+        ps[k] = v;
+        hck += r4d_archk_u4(v, 4u * (unsigned)k);
+      }
     }
   } else {
     int k = start + tid;
@@ -238,13 +246,16 @@ __global__ void r4d_ar_hc_write_kernel(
 
   const int wpr = n >> 3;                 // 16B words a row
   if (cached) {
-    int idx = 0;
-    for (int k = start + tid; k < end; k += nt, ++idx) {
-      const int4 r = vadd<__hip_bfloat16, 8>(loc[idx], ms[k]);
-      y4[k] = r;
-      const int row = k / wpr, i0 = (k - row * wpr) * 8;
-      r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
-                           reinterpret_cast<const unsigned short*>(&r));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int k = start + tid + i * nt;
+      if (k < end) {
+        const int4 r = vadd<__hip_bfloat16, 8>(loc[i], ms[k]);
+        y4[k] = r;
+        const int row = k / wpr, i0 = (k - row * wpr) * 8;
+        r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                             reinterpret_cast<const unsigned short*>(&r));
+      }
     }
   } else {
     for (int k = start + tid; k < end; k += nt) {
@@ -344,13 +355,16 @@ __global__ void r4d_ar_gather_hc_write_kernel(
   const int n_iter = end > start + tid ? (end - (start + tid) + nt - 1) / nt : 0;
   const bool cached = (n_iter <= 8);
   if (cached) {
-    int idx = 0;
-    for (int k = start + tid; k < end; k += nt, ++idx) {
-      const int row = k / wpr, i0 = (k - row * wpr) * 8;
-      const int4 out = r4d_ar_gather_word<INV>(G, inv, s_i, s_w, s_g, row, row - row_lo, i0);
-      loc[idx] = out;
-      ps[k] = out;
-      hck += r4d_archk_u4(out, 4u * (unsigned)k);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int k = start + tid + i * nt;
+      if (k < end) {
+        const int row = k / wpr, i0 = (k - row * wpr) * 8;
+        const int4 out = r4d_ar_gather_word<INV>(G, inv, s_i, s_w, s_g, row, row - row_lo, i0);
+        loc[i] = out;
+        ps[k] = out;
+        hck += r4d_archk_u4(out, 4u * (unsigned)k);
+      }
     }
   } else {
     for (int k = start + tid; k < end; k += nt) {
@@ -383,13 +397,16 @@ __global__ void r4d_ar_gather_hc_write_kernel(
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   if (cached) {
-    int idx = 0;
-    for (int k = start + tid; k < end; k += nt, ++idx) {
-      const int4 r = vadd<__hip_bfloat16, 8>(loc[idx], ms[k]);
-      y4[k] = r;
-      const int row = k / wpr, i0 = (k - row * wpr) * 8;
-      r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
-                           reinterpret_cast<const unsigned short*>(&r));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int k = start + tid + i * nt;
+      if (k < end) {
+        const int4 r = vadd<__hip_bfloat16, 8>(loc[i], ms[k]);
+        y4[k] = r;
+        const int row = k / wpr, i0 = (k - row * wpr) * 8;
+        r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                             reinterpret_cast<const unsigned short*>(&r));
+      }
     }
   } else {
     for (int k = start + tid; k < end; k += nt) {
@@ -507,9 +524,9 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
   int4* ps = peer_base + (size_t)slot * slot_stride16;
   const int4* ms = my_base + (size_t)slot * slot_stride16;
 
-  /* Slot table, as r4d_ar_gather_hc_write_kernel's. */
+  /* Slot table, as r4d_ar_gather_hc_write_kernel's; barriers order LDS only so pre stays cached. */
   for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
-  __syncthreads();
+  r4d_lds_barrier();
   {
     const int lo = row_lo * K, hi = (row_lo + nrow) * K;
     for (int i = tid; i < G.T; i += nt) {
@@ -524,7 +541,7 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
       const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
       s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
     }
-  __syncthreads();
+  r4d_lds_barrier();
 
   int4 v = make_int4(0, 0, 0, 0);
   if (live) v = r4d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, row, row - row_lo, i0);
@@ -544,6 +561,48 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
     r4d_ar_hc_write_apply(h, row, i0, n, hc, hrow, reinterpret_cast<const unsigned short*>(&r),
                           pre);
   }
+  if (CH::on) r4d_chain_done();
+}
+
+
+// Register form of the standalone 2-rank exact all-reduce: one word a thread, wake before chain
+// wait, preload input before sequence atomic, LDS-only barriers and relaxed poll via
+// r4d_ar_word_handshake. Bit-identical to r4d_ar_oneshot_2rank_exact_kernel and shares its slots,
+// flags and counters.
+template <typename T, int LANES, class CH>
+__global__ void r4d_ar_oneshot_2rank_exact_reg_kernel(
+    const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
+    int n16, int slot_stride16, int drain, unsigned int nbw) {
+  r4d_ar_link_wake(peer_flags, nbw);
+  if (CH::on) r4d_chain_wait();
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
+  __shared__ unsigned int s_seq, s_slot;
+  const int w = (n16 + nb - 1) / nb;
+  const int start = b * w;
+  int end = start + w; if (end > n16) end = n16;
+  const int k = start + tid;
+  const bool live = k < end;
+  const int kk = live ? k : 0;
+
+  const int4 v = in4[kk];
+
+  r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+  const unsigned int s = s_seq;
+  const int slot = (int)s_slot;
+  int4* ps = peer_base + (size_t)slot * slot_stride16;
+  const int4* ms = my_base + (size_t)slot * slot_stride16;
+
+  int4 m = make_int4(0, 0, 0, 0);
+  r4d_ar_word_handshake(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
+      [&](unsigned int& hh) {
+        if (live) { ps[k] = v; hh = r4d_archk_u4(v, 4u * (unsigned)k); }
+      },
+      [&](unsigned int& hh) {
+        if (live) { m = ms[k]; hh += r4d_archk_u4(m, 4u * (unsigned)k); }
+      });
+
+  if (live) out4[k] = vadd<T, LANES>(v, m);
   if (CH::on) r4d_chain_done();
 }
 
@@ -1303,6 +1362,20 @@ void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_fl
   // Tests only: every push lands after its flag (drain 4 above). Not in the tuning table, so no
   // tuner can pick it.
   if (g_ar_late_push) drain = 4;
+  if (g_ar_form != 0 && (n16 + nb - 1) / nb <= nt && !stage) {
+#define LKR(T, LN, CH_) r4d_ar_oneshot_2rank_exact_reg_kernel<T, LN, CH_><<<nb, nt, 0, st>>>( \
+    (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,                 \
+    (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,                       \
+    (int)slot_stride16, (int)drain, nbw)
+#define LR(T, LN) do { if (chain) LKR(T, LN, r4dchain); else LKR(T, LN, R4dUnchained); } while (0)
+    if (dtype == 0) LR(__hip_bfloat16, 8);
+    else if (dtype == 1) LR(__half, 8);
+    else if (dtype == 2) LR(float, 4);
+    else throw std::runtime_error("all_reduce: bad dtype");
+#undef LR
+#undef LKR
+    return;
+  }
 #define LK(T, LN, CH_) r4d_ar_oneshot_2rank_exact_kernel<T, LN, CH_><<<nb, nt, 0, st>>>(   \
     (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,        \
     (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,              \
