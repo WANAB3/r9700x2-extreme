@@ -230,7 +230,7 @@ int Engine::step_state_init() {
     }
 
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
-    RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT | RAD_EVENT_NO_EPOCH));
     if (serial_tree_) {
         const Program& p0 = ranks_[0]->program;
         for (size_t i = 0; i < p0.buffers.size(); ++i) {

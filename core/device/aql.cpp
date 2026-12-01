@@ -1658,7 +1658,7 @@ uint64_t& seen_age(uint32_t ev) {
     return age[ev];
 }
 
-int host_wait(hsa_signal_t sig) {
+int host_wait(hsa_signal_t sig, bool bump_epoch = true) {
     if (hsa_signal_load_scacquire(sig) != 0) {
         if (!interrupts(sig)) {
             device_set_error("a host wait on a signal that raises no interrupt");
@@ -1685,7 +1685,7 @@ int host_wait(hsa_signal_t sig) {
             if (w.wait_result == KFD_IOC_WAIT_RESULT_TIMEOUT) st.check();
         } while (hsa_signal_load_scacquire(sig) != 0);
     }
-    G().host_epoch.fetch_add(1, std::memory_order_acq_rel);
+    if (bump_epoch) G().host_epoch.fetch_add(1, std::memory_order_acq_rel);
     return RAD_OK;
 }
 
@@ -2179,6 +2179,7 @@ struct Event {
     Sig*       cur = nullptr;           /* the latest record; null before the first */
     bool       local = false;           /* RAD_EVENT_LOCAL: the record releases card-wide */
     bool       host = false;            /* RAD_EVENT_HOST_WAIT: the host may synchronise on it */
+    bool       no_epoch = false;        /* RAD_EVENT_NO_EPOCH: wait without bumping host_epoch */
     std::mutex mu;
 };
 
@@ -2193,6 +2194,7 @@ int a_event_create(RadEvent* out, unsigned flags) {
     if (!e) return RAD_E_NOMEM;
     e->local = (flags & RAD_EVENT_LOCAL) != 0;
     e->host = (flags & RAD_EVENT_HOST_WAIT) != 0;
+    e->no_epoch = (flags & RAD_EVENT_NO_EPOCH) != 0;
     *out = (RadEvent)e;
     return RAD_OK;
 }
@@ -2319,7 +2321,7 @@ int a_event_sync(RadEvent re) {
         if (!e->cur) return RAD_OK;
         sig = e->cur->h;
     }
-    return host_wait(sig);
+    return host_wait(sig, !e->no_epoch);
 }
 
 /* The next dispatch on every queue acquires at system scope, as after a host wait. */

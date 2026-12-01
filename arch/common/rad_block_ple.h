@@ -355,7 +355,7 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * c.heads), RAD_INT("n_embd", HD),
                                      RAD_INT("n_vocab", c.rows), RAD_STR("dtype", g.dtype)),
                           wt, table_bf16 ? 1 : 2),
-                      {b_ids}, {b_emb});
+                      {b_ids}, {b_emb, b_embd});
     }
 
     /* ---- the draft passes' hint. A verify step's rows are the token the last verify chose and
@@ -571,12 +571,14 @@ inline void PleLayer::step(RadCtx* c_, const RadBatch* batch) const {
      * T * heads. The trailing operand is the following prompt's ids, which the gather's reader
      * prefetches for the next step. */
     const int64_t A = P > 0 ? ahead_rows(batch) : 0;
+    const bool dev_gather = rad_ctx_op_domain(c_, op_gather) == RAD_DOMAIN_DEVICE;
     RAD_ISSUE_N(c_, op_gather, T * c.heads,
                 brows(b_ids, T), RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),
-                brows(b_emb, T),
+                brows(dev_gather ? b_embd : b_emb, T),
                 A > 0 ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
 
-    RAD_ISSUE_N(c_, op_embd,  T, brows(b_emb, T), brows(b_embd, T));
+    if (!dev_gather)
+        RAD_ISSUE_N(c_, op_embd,  T, brows(b_emb, T), brows(b_embd, T));
     key.step(c_, a_embd, b_k, T, 0, T);
     value.step(c_, a_fed, b_v, T, 0, T);
 

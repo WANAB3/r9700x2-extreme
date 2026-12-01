@@ -34,6 +34,10 @@ extern "C" int rad_event_create_local(RadEvent* out);
 enum : unsigned {
     RAD_EVENT_LOCAL     = 1u,
     RAD_EVENT_HOST_WAIT = 2u,
+    /* Synchronising on this event waits for a device-to-host readback without bumping host_epoch
+     * (no global MALL/L2 system-scope invalidation on subsequent dispatches). Only safe when any
+     * host writes following the wait are read through SCOPE_SYS bypass or carry their own acquire. */
+    RAD_EVENT_NO_EPOCH  = 4u,
 };
 extern "C" int rad_event_create_as(RadEvent* out, unsigned flags);
 /* The host has just written memory that a kernel issued after this call reads, with no host wait
