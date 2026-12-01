@@ -631,6 +631,34 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _bf16)(const RadArgs* a,
     if (gc != RAD_OK) return gc;
     return g8_decode_launch<256, 1>(&r, stream, &gq);
 }
+#if defined(G8_TREE) && G8_TREE
+static int g8_tree_operand(const RadArgs* a, R4DArgs* r, int opd_idx) {
+    const RadTensor* tp = a->n_t > opd_idx ? r4d_opt(a, opd_idx) : nullptr;
+    if (!tp || !tp->data) return R4D_NO(RAD_E_INVAL);
+    if (tp->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+    if (r4d_numel(tp) < r4d_q_total(*r)) return R4D_NO(RAD_E_SHAPE);
+    if (r->causal != 1 || r->causal_seq) return R4D_NO(RAD_E_UNSUPPORTED);
+    r->spec_parent = (const int*)tp->data;
+    return RAD_OK;
+}
+extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_h256_gqa, _bf16)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    int rc = g8_decode_common(a, &r, 256);
+    if (rc == RAD_OK) rc = g8_tree_operand(a, &r, 8);
+    if (rc != RAD_OK) return rc;
+    return g8_decode_launch<256, 1, O_TREE>(&r, stream);
+}
+extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_ghq_h256_gqa, _bf16)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    int rc = g8_decode_common(a, &r, 256);
+    if (rc == RAD_OK) rc = g8_tree_operand(a, &r, 11);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = g8_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return g8_decode_launch<256, 1, O_TREE>(&r, stream, &gq);
+}
+#endif
 #endif
 #if R4D_ATTN_H128
 extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _bf16)(const RadArgs* a, RadStream s) {

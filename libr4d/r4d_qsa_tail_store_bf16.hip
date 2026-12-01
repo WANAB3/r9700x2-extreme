@@ -37,7 +37,7 @@ constexpr int kThreads = 256;
     const E* __restrict__ k, const int32_t* __restrict__ pos,                                   \
     const int32_t* __restrict__ cu, const int32_t* __restrict__ sidx,                           \
     E* __restrict__ state, int T, int n, int ring, int seqs, int slots, int k_ld,               \
-    int s_slot, int s_row, int sidx_ld
+    int s_slot, int s_row, int sidx_ld, const int32_t* __restrict__ tpar
 template <typename E>
 __device__ __forceinline__ void qsa_tail_store_body(QSA_TAIL_STORE_PARAMS) {
 
@@ -58,7 +58,10 @@ __device__ __forceinline__ void qsa_tail_store_body(QSA_TAIL_STORE_PARAMS) {
     const int si = sidx[(size_t)s * sidx_ld];
     if (si < 0 || si >= slots) return;
 
-    const int row = pos[t] % ring;
+    /* On a tree verify (tpar[cu[s]] == -1), store node j at (p0 + j) % ring so siblings do not
+     * collide; ADV_COMPACT then moves the accepted path to (p0 + 1 .. p0 + acc) % ring. */
+    const int t0 = cu[s];
+    const int row = (tpar && tpar[t0] == -1) ? ((pos[t0] + (t - t0)) % ring) : (pos[t] % ring);
     const size_t src = (size_t)t * k_ld;
     const size_t dst = (size_t)si * s_slot + (size_t)row * s_row;
     for (int d = (int)threadIdx.x; d < n; d += kThreads) state[dst + d] = k[src + d];
@@ -71,7 +74,7 @@ __global__ __launch_bounds__(kThreads)
 void qsa_tail_store_kernel(QSA_TAIL_STORE_PARAMS) {
     if (CH::on) r4d_chain_wait();
     qsa_tail_store_body<E>(k, pos, cu, sidx, state, T, n, ring, seqs, slots, k_ld, s_slot, s_row,
-                           sidx_ld);
+                           sidx_ld, tpar);
     if (CH::on) r4d_chain_done();
 }
 #undef QSA_TAIL_STORE_PARAMS
@@ -87,7 +90,7 @@ void qsa_tail_store_kernel(QSA_TAIL_STORE_PARAMS) {
 static int r4d_qsa_tail_store_bf16_emit(long k, long pos, long cu, long sidx, long state, int T,
                                        int n, int ring, int seqs, int slots, int k_ld, int s_slot,
                                        int s_row, int sidx_ld, bool wide, RadStream stream,
-                                       bool chain) {
+                                       bool chain, long tpar) {
     if (!k || !pos || !cu || !sidx || !state) return R4D_NO(RAD_E_INVAL);
     if (T <= 0 || n <= 0 || ring <= 0 || seqs <= 0 || slots <= 0) return R4D_NO(RAD_E_SHAPE);
     if (!k_ld) k_ld = n;
@@ -97,7 +100,7 @@ static int r4d_qsa_tail_store_bf16_emit(long k, long pos, long cu, long sidx, lo
 #define R4D_QTAIL(CH_, E_)                                                                      \
     R4D_EMIT(stream, (qsa_tail_store_kernel<CH_, E_>), dim3((unsigned)T), dim3(kThreads), 0,    \
              (const E_*)k, (const int32_t*)pos, (const int32_t*)cu, (const int32_t*)sidx,       \
-             (E_*)state, T, n, ring, seqs, slots, k_ld, s_slot, s_row, sidx_ld)
+             (E_*)state, T, n, ring, seqs, slots, k_ld, s_slot, s_row, sidx_ld, (const int32_t*)tpar)
     const int rc = wide ? (chain ? R4D_QTAIL(r4dchain, uint32_t) : R4D_QTAIL(R4dUnchained, uint32_t))
                         : (chain ? R4D_QTAIL(r4dchain, uint16_t) : R4D_QTAIL(R4dUnchained, uint16_t));
 #undef R4D_QTAIL
@@ -106,7 +109,7 @@ static int r4d_qsa_tail_store_bf16_emit(long k, long pos, long cu, long sidx, lo
 
 // ============================================================== the plugin ABI entry point
 
-enum { QT_K = 0, QT_POS = 1, QT_CU = 2, QT_STATE = 3, QT_SIDX = 4 };
+enum { QT_K = 0, QT_POS = 1, QT_CU = 2, QT_STATE = 3, QT_SIDX = 4, QT_TPAR = 5 };
 
 extern "C" int r4d_rad_qsa_tail_store(const RadArgs* a, RadStream stream) {
     const RadTensor* k  = r4d_opt(a, QT_K);
@@ -114,6 +117,8 @@ extern "C" int r4d_rad_qsa_tail_store(const RadArgs* a, RadStream stream) {
     const RadTensor* cu = r4d_opt(a, QT_CU);
     const RadTensor* st = r4d_opt(a, QT_STATE);
     const RadTensor* sx = r4d_opt(a, QT_SIDX);
+    const RadTensor* tp = a->n_t > QT_TPAR ? r4d_opt(a, QT_TPAR) : nullptr;
+    if (tp && tp->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
     if (!k || !po || !cu || !st || !sx) return R4D_NO(RAD_E_INVAL);
     if (k->rank != 2) return R4D_NO(RAD_E_SHAPE);
     /* The state arrives as the group declared it: [slots, heads, ring, n], heads 1
@@ -141,6 +146,6 @@ extern "C" int r4d_rad_qsa_tail_store(const RadArgs* a, RadStream stream) {
                                         r4d_addr(st), (int)T, (int)n, (int)ring, (int)seqs,
                                         (int)st->shape[0], (int)kp, (int)st->stride[0],
                                         (int)st->stride[2], (int)sxp, k->dtype == RAD_F32, stream,
-                                        r4d_geti_or(a, "chain", 0) != 0);
+                                        r4d_geti_or(a, "chain", 0) != 0, r4d_addr(tp));
 }
 

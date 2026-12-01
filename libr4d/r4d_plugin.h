@@ -455,6 +455,8 @@ int64_t r4d_rad_attn_prefill_h256_gqa12_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa12_bf16 (const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_gq_h256_gqa12_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h256_gqa12_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_h256_gqa12_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_ghq_h256_gqa12_bf16(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa12_scratch(const RadArgs*);
 /* Six queries per KV head, head_dim 256, paged block 4: the same QSA layers at four ranks, with
  * the KV head replicated across a rank pair. The verify width is 64/6 = 10 against gqa12's 5,

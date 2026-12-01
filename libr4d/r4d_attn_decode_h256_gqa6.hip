@@ -284,13 +284,21 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                                                    : ctx - 1);
     // A tree verify's row (TREE): a bit per row of the block for itself and each ancestor, and
     // its depth, from which its window is measured. Parents precede children, so the walk ends.
-    const int tbase = ctx - qlen;
+    int tbase = ctx - qlen;
     uint64_t tmask = 0;
     int tdep = 0;
     bool trow = false;
     if (TREE && a.spec_parent && qrow < 64) {
         int pj = s_tpar[qrow];
-        if (pj != -2) {
+        if (pj < -2) {
+            /* Incremental MTP tree round: bit 31 set, bits 21..16 = prev draft slots before
+             * ctx - qlen, bits 15..0 = ancestor bitmask within [ctx - qlen - prev .. ctx - 1]. */
+            const int prev = (int)(((uint32_t)pj >> 16) & 0x3Fu);
+            tbase = ctx - qlen - prev;
+            trow  = true;
+            tmask = (uint64_t)((uint32_t)pj & 0xFFFFu) | (1ull << (prev + qrow));
+            tdep  = __popcll(tmask) - 1;
+        } else if (pj != -2) {
             trow  = true;
             tmask = 1ull << qrow;
             for (int at = qrow; pj >= 0 && pj < at; ) {

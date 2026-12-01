@@ -42,7 +42,8 @@ constexpr int kMaxSeq  = 256;
     E* __restrict__ stage, int32_t* __restrict__ page, int32_t* __restrict__ bpos,              \
     int32_t* __restrict__ nc, int n, int ratio, int ring, int seqs, int max_work, int k_ld,     \
     int s_slot, int s_row, int sidx_ld, int bt_ld, int g_ld,                                    \
-    const int32_t* __restrict__ rope, int rplane, int bstep
+    const int32_t* __restrict__ rope, int rplane, int bstep,                                    \
+    const int32_t* __restrict__ nacc, const int32_t* __restrict__ tpar
 template <typename E>
 __device__ __forceinline__ void qsa_work_body(QSA_WORK_PARAMS) {
 
@@ -50,8 +51,9 @@ __device__ __forceinline__ void qsa_work_body(QSA_WORK_PARAMS) {
     /* Complete blocks per sequence (needed by the scorer and the selection), written by the first
      * `seqs` workgroups instead of a separate launch. */
     if (w < seqs && threadIdx.x == 0) {
-        const int t1 = cu[w + 1];
-        nc[w] = t1 > cu[w] ? (pos[t1 - 1] + 1) / ratio : 0;
+        const int t0_ = cu[w], t1 = cu[w + 1];
+        const int p_end = (t1 > t0_) ? ((tpar && tpar[t0_] == -1) ? pos[t0_] : pos[t1 - 1]) : -1;
+        nc[w] = p_end >= 0 ? (p_end + 1) / ratio : 0;
     }
     if (w >= max_work) return;
 
@@ -62,11 +64,15 @@ __device__ __forceinline__ void qsa_work_body(QSA_WORK_PARAMS) {
     for (int i = 0; i < seqs && i < kMaxSeq; ++i) {
         const int t0 = cu[i], t1 = cu[i + 1];
         if (t1 <= t0) continue;
-        const int p0 = pos[t0], p1 = pos[t1 - 1];
-        /* A block completes this step when its last token, b * ratio + ratio - 1, is in [p0, p1].
-         * Both bounds use non-negative numerators: C division truncates toward zero, so
-         * (p1 - (ratio - 1)) / ratio would be 0, not -1, for p1 < ratio - 1. */
-        const int lo = p0 / ratio;                                  /* ceil((p0-ratio+1)/ratio) */
+        const int p0 = pos[t0];
+        const bool is_tree = tpar && tpar[t0] == -1;
+        const int p1 = is_tree ? p0 : pos[t1 - 1];
+        /* If a preceding tree verify accepted nacc[i] > 1 tokens, any block whose last token fell
+         * in [p0 - (nacc[i] - 1), p0 - 1] was deferred until compaction and is built from the tail
+         * here before qsa_tail_store overwrites it. */
+        const int back = (nacc && nacc[i] > 1) ? (nacc[i] - 1) : 0;
+        const int p_start = p0 > back ? (p0 - back) : 0;
+        const int lo = p_start / ratio;                             /* ceil((p_start-ratio+1)/ratio) */
         const int hi = (p1 + 1) / ratio - 1;                        /* floor((p1-ratio+1)/ratio) */
         const int cnt = hi >= lo ? hi - lo + 1 : 0;
         if (w < run + cnt) { s = i; j = w - run + lo; break; }
@@ -124,7 +130,8 @@ __global__ __launch_bounds__(kThreads)
 void qsa_work_kernel(QSA_WORK_PARAMS) {
     if (CH::on) r4d_chain_wait();
     qsa_work_body<E>(k, pos, cu, state, sidx, bt, stage, page, bpos, nc, n, ratio, ring, seqs,
-                     max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, rope, rplane, bstep);
+                     max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, rope, rplane, bstep,
+                     nacc, tpar);
     if (CH::on) r4d_chain_done();
 }
 #undef QSA_WORK_PARAMS
@@ -147,7 +154,8 @@ static int r4d_qsa_work_bf16_emit(long k, long pos, long cu, long state, long si
                                  long stage, long page, long bpos, long nc, int n, int ratio,
                                  int ring, int seqs, int max_work, int k_ld, int s_slot,
                                  int s_row, int sidx_ld, int bt_ld, int g_ld, long rope,
-                                 int rplane, int bstep, bool wide, RadStream stream, bool chain) {
+                                 int rplane, int bstep, bool wide, RadStream stream, bool chain,
+                                 long nacc, long tpar) {
     if (!k || !pos || !cu || !state || !sidx || !bt || !stage || !page || !bpos || !nc)
         return R4D_NO(RAD_E_INVAL);
     if (n <= 0 || ratio <= 0 || ring < ratio || seqs <= 0 || max_work <= 0 || seqs > kMaxSeq)
@@ -163,7 +171,7 @@ static int r4d_qsa_work_bf16_emit(long k, long pos, long cu, long state, long si
              (const E_*)state, (const int32_t*)sidx, (const int32_t*)bt,                      \
              (E_*)stage, (int32_t*)page, (int32_t*)bpos, (int32_t*)nc, n, ratio, ring,        \
              seqs, max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, (const int32_t*)rope, \
-             rplane, bstep)
+             rplane, bstep, (const int32_t*)nacc, (const int32_t*)tpar)
     const int rc = wide ? (chain ? R4D_QWORK(r4dchain, uint32_t) : R4D_QWORK(R4dUnchained, uint32_t))
                         : (chain ? R4D_QWORK(r4dchain, uint16_t) : R4D_QWORK(R4dUnchained, uint16_t));
 #undef R4D_QWORK
@@ -173,7 +181,7 @@ static int r4d_qsa_work_bf16_emit(long k, long pos, long cu, long state, long si
 // ============================================================== the plugin ABI entry point
 
 enum { QW_K = 0, QW_POS, QW_CU, QW_STATE, QW_SIDX, QW_BT, QW_ROPE, QW_STAGE, QW_PAGE, QW_BPOS,
-       QW_NC };
+       QW_NC, QW_NACC, QW_TPAR };
 
 extern "C" int r4d_rad_qsa_work(const RadArgs* a, RadStream stream) {
     const RadTensor* k  = r4d_opt(a, QW_K);
@@ -187,6 +195,9 @@ extern "C" int r4d_rad_qsa_work(const RadArgs* a, RadStream stream) {
     const RadTensor* pg = r4d_opt(a, QW_PAGE);
     const RadTensor* bp = r4d_opt(a, QW_BPOS);
     const RadTensor* nc = r4d_opt(a, QW_NC);
+    const RadTensor* na = a->n_t > QW_NACC ? r4d_opt(a, QW_NACC) : nullptr;
+    const RadTensor* tp = a->n_t > QW_TPAR ? r4d_opt(a, QW_TPAR) : nullptr;
+    if ((na && na->dtype != RAD_I32) || (tp && tp->dtype != RAD_I32)) return R4D_NO(RAD_E_DTYPE);
     if (!k || !po || !cu || !tl || !sx || !bt || !st || !pg || !bp || !nc)
         return R4D_NO(RAD_E_INVAL);
     if (k->rank != 2 || bt->rank != 2 || st->rank != 2) return R4D_NO(RAD_E_SHAPE);
@@ -243,6 +254,7 @@ extern "C" int r4d_rad_qsa_work(const RadArgs* a, RadStream stream) {
                                   (int)seqs, (int)mw, (int)kp, (int)tl->stride[0],
                                   (int)tl->stride[2], (int)sxp, (int)bp2, (int)sp,
                                   r4d_addr(rp), rp ? (int)rp->shape[1] : 0, (int)bstep,
-                                  k->dtype == RAD_F32, stream, r4d_geti_or(a, "chain", 0) != 0);
+                                  k->dtype == RAD_F32, stream, r4d_geti_or(a, "chain", 0) != 0,
+                                  r4d_addr(na), r4d_addr(tp));
 }
 

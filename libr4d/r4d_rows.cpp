@@ -221,6 +221,20 @@ static const RadOperandSpec oAttnPagedGq[] = {
     { "q8",          RAD_OPD_OUT, 0 },
     { "q8_scale",    RAD_OPD_OUT, 0 },
 };
+static const RadOperandSpec oAttnPagedTreeGq[] = {
+    { "q",           RAD_OPD_IN,  0 },
+    { "kv_cache",    RAD_OPD_IN,  0 },
+    { "block_table", RAD_OPD_IN,  0 },
+    { "seqused",     RAD_OPD_IN,  0 },
+    { "k_descale",   RAD_OPD_IN,  1 },
+    { "v_descale",   RAD_OPD_IN,  1 },
+    { "cu_seqlens",  RAD_OPD_IN,  1 },
+    { "out",         RAD_OPD_OUT, 0 },
+    { "gate",        RAD_OPD_IN,  0 },
+    { "q8",          RAD_OPD_OUT, 0 },
+    { "q8_scale",    RAD_OPD_OUT, 0 },
+    { "spec_parent", RAD_OPD_IN,  0 },
+};
 
 static const RadParamSpec pAttnDense[] = {
     P_INT("M"),
@@ -1507,6 +1521,8 @@ static const RadOperandSpec oQsaWork[] = {
     /* Complete blocks per sequence, needed by the scorer and the selection and computed here on
      * the way, which saves a launch per layer per step. */
     { "nc",    RAD_OPD_OUT, 0 },
+    { "num_accepted", RAD_OPD_IN, 1 },
+    { "spec_parent",  RAD_OPD_IN, 1 },
 };
 
 /* `qsa_tail_store`, a new op whose schema this plugin fixes: it keeps the raw index keys of
@@ -1525,11 +1541,12 @@ static const RadParamSpec pQsaTailStore[] = {
     { "dtype", RAD_P_STR, RAD_REQUIRED },
 };
 static const RadOperandSpec oQsaTailStore[] = {
-    { "k",     RAD_OPD_IN,    0 },
-    { "pos",   RAD_OPD_IN,    0 },
-    { "cu",    RAD_OPD_IN,    0 },
-    { "state", RAD_OPD_INOUT, 0 },
-    { "sidx",  RAD_OPD_IN,    0 },
+    { "k",           RAD_OPD_IN,    0 },
+    { "pos",         RAD_OPD_IN,    0 },
+    { "cu",          RAD_OPD_IN,    0 },
+    { "state",       RAD_OPD_INOUT, 0 },
+    { "sidx",        RAD_OPD_IN,    0 },
+    { "spec_parent", RAD_OPD_IN,    1 },
 };
 
 /* `qsa_select`, a new op whose schema this plugin fixes: it turns the scores into the page-id
@@ -2575,6 +2592,7 @@ static const RadOperandSpec oPleConv[] = {
     { "has_init",     RAD_OPD_IN,     1 },
     { "num_accepted", RAD_OPD_IN,     1 },
     { "y",            RAD_OPD_OUT,    0 },
+    { "spec_parent",  RAD_OPD_IN,     1 },
 };
 /* ple_conv's operands with `b`, a per-channel bias inside the silu, before `y`. */
 static const RadOperandSpec oPleConvBias[] = {
@@ -2675,6 +2693,7 @@ static const RadOperandSpec oNgramIds[] = {
     { "num_accepted", RAD_OPD_IN,     1 },
     { "ids",          RAD_OPD_OUT,    0 },
     { "ahead_ids",    RAD_OPD_OUT,    1 },
+    { "spec_parent",  RAD_OPD_IN,     1 },
 };
 
 /* ngram_ids' hash for each sequence's newest token on a draft head's pass (r4d_ngram_ids.hip). */
@@ -4052,6 +4071,9 @@ static const RadOpSchema kSchemas[] = {
            "attn_paged_gate_quant with gate_had_quant_i8g as the quantiser: int8 codes of the "
            "gated bf16 product behind a `group`-wide Hadamard, for an out projection stored "
            "rotated (dtype i8a8h); `out` holds the unrotated product."),
+    SCHEMA("attn_paged_tree_gate_had_quant", pAttnPagedGq, oAttnPagedTreeGq,
+           "attn_paged_tree with gate_had_quant_i8g in the split-KV merge: tree-masked decode "
+           "attention fused with sigmoid gate, width-128 Hadamard, and int8 quantisation."),
     SCHEMA("attn_dense", pAttnDense, oAttnDense,
            "dense attention over cu_seqlens segments (rows cu/cu_div), with attn_paged's window "
            "rule over a segment's positions and optional blocks of `block` rows that attend "
@@ -5052,6 +5074,15 @@ static const RadConstraint cAttnDecodeH256G12Bf16[] = {
 static const RadConstraint cAttnDecodeGqH256G12Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
     C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnTreeDecodeH256G12Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnTreeDecodeGqH256G12Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 /* Six queries per KV head, head_dim 256, paged block 4 (r4d_attn_paged_h256_gqa6_bs4.hip): the
@@ -8741,6 +8772,26 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa12_bf16, r4d_rad_attn_decode_h256_gqa12_scratch,
   nullptr, nullptr,
   nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
+
+{ "attn_tree_decode_h256_gqa12_bf16kv", "attn_paged_tree", "attn",
+  "paged causal attention over a tree verify, split-KV",
+  "head_dim 256, 12 queries per kv head, paged block 4, q_len <= 10, no window",
+  "bf16 query, bf16 kv cache, i32 parents, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnTreeDecodeH256G12Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_tree_decode_h256_gqa12_bf16, r4d_rad_attn_decode_h256_gqa12_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_tree_decode_ghq_h256_gqa12_bf16kv", "attn_paged_tree_gate_had_quant", "attn",
+  "paged causal tree-verify decode attention with the output gate and rotated int8 quantiser in the merge",
+  "attn_tree_decode_h256_gqa12_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows",
+  "bf16 query, bf16 kv cache, i32 parents, bf16 gated out, int8 rotated codes + f32 scales",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnTreeDecodeGqH256G12Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_tree_decode_ghq_h256_gqa12_bf16, r4d_rad_attn_decode_h256_gqa12_scratch,
+  nullptr, nullptr,
+  nullptr },
 
 /* The TP4 leg of Flash-Next's sparse attention: the gqa12 rows' kernels at the ratio a four-rank
  * world hands a rank (see cAttnPrefillH256G6Bs4Bf16). `gqa` is per rank, so world 2 resolves only
@@ -12719,6 +12770,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa6_i8", "attn_decode_h256_gqa6_bf16kv",
         /* ...and its tree verify at up to six waves (O_TREE instances, the same merge) */
         "attn_tree_decode_h256_gqa6_i8", "attn_tree_decode_h256_gqa6_bf16kv",
+        "attn_tree_decode_h256_gqa12_bf16kv", "attn_tree_decode_ghq_h256_gqa12_bf16kv",
         /* a layer's plain experts beside a quantised table: their bf16 routed GEMM with its run
          * map and the gated product between the pair, up to a decode step's routed slots */
         "moe_gemm_bf16", "silu_mul_bf16",

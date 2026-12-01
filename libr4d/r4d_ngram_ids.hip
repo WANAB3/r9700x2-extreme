@@ -55,7 +55,8 @@ enum { kNgMaxShift = 8, kNgThreads = 256 };
     const int32_t* __restrict__ sidx, const int32_t* __restrict__ hini,                         \
     const int32_t* __restrict__ nacc, int32_t* __restrict__ ids, uint32_t heads,                \
     uint32_t ngram, uint32_t per, uint32_t W, long long eos, uint32_t ids_ld,                   \
-    int32_t* __restrict__ ahead, uint32_t n_ahead, uint32_t ahead_ld
+    int32_t* __restrict__ ahead, uint32_t n_ahead, uint32_t ahead_ld, \
+    const int32_t* __restrict__ tpar
 __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
 
     const uint32_t s   = blockIdx.y;
@@ -87,14 +88,28 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
 
         /* `p` indexes the history `prev ++ this sequence's rows`, so row `lt` sits at `ctx + lt`
          * and every shift is in range without a bounds test. */
-        const uint32_t p = ctx + lt;
         long long sh[kNgMaxShift];
         sh[0] = (long long)tok[t];
         bool cut = false;
-        for (uint32_t k = 1; k < ngram; ++k) {
-            if (cut || sh[k - 1] == eos) { cut = true; sh[k] = eos; continue; }
-            const uint32_t q = p - k;
-            sh[k] = q < ctx ? prev[q] : (long long)tok[bos + (q - ctx)];
+        if (tpar && lt < slen && tpar[t] != -2) {
+            int32_t cur = (int32_t)lt;
+            int32_t back = 0;
+            for (uint32_t k = 1; k < ngram; ++k) {
+                if (cut || sh[k - 1] == eos) { cut = true; sh[k] = eos; continue; }
+                if (cur >= 0) cur = tpar[bos + (uint32_t)cur];
+                if (cur >= 0) sh[k] = (long long)tok[bos + (uint32_t)cur];
+                else {
+                    ++back;
+                    sh[k] = back <= (int32_t)ctx ? prev[ctx - (uint32_t)back] : eos;
+                }
+            }
+        } else {
+            const uint32_t p = ctx + lt;
+            for (uint32_t k = 1; k < ngram; ++k) {
+                if (cut || sh[k - 1] == eos) { cut = true; sh[k] = eos; continue; }
+                const uint32_t q = p - k;
+                sh[k] = q < ctx ? prev[q] : (long long)tok[bos + (q - ctx)];
+            }
         }
 
         /* One mix per n-gram order, extended in place: the (b+2)-gram's mix is the (b+1)-gram's
@@ -153,7 +168,7 @@ template <class CH>
 __global__ __launch_bounds__(kNgThreads)
 void ngram_ids_kernel(NGRAM_IDS_PARAMS) {
     if (CH::on) r4d_chain_wait();
-    ngram_ids_body(tok, state, cu, mult, vsz, off, sidx, hini, nacc, ids, heads, ngram, per, W, eos, ids_ld, ahead, n_ahead, ahead_ld);
+    ngram_ids_body(tok, state, cu, mult, vsz, off, sidx, hini, nacc, ids, heads, ngram, per, W, eos, ids_ld, ahead, n_ahead, ahead_ld, tpar);
     if (CH::on) r4d_chain_done();
 }
 #undef NGRAM_IDS_PARAMS
@@ -255,7 +270,7 @@ void ngram_hint_kernel(NGRAM_HINT_PARAMS) {
 }  // namespace
 
 enum { NG_TOK = 0, NG_STATE, NG_CU, NG_MULT, NG_VSZ, NG_OFF, NG_CIDX, NG_HINIT, NG_NACC, NG_IDS,
-       NG_AHEAD };
+       NG_AHEAD, NG_TPAR };
 
 extern "C" int r4d_rad_ngram_ids(const RadArgs* a, RadStream stream) {
     const RadTensor* tok  = r4d_opt(a, NG_TOK);
@@ -269,6 +284,8 @@ extern "C" int r4d_rad_ngram_ids(const RadArgs* a, RadStream stream) {
     const RadTensor* nacc = r4d_opt(a, NG_NACC);
     const RadTensor* ids  = r4d_opt(a, NG_IDS);
     const RadTensor* ahd  = r4d_opt(a, NG_AHEAD);
+    const RadTensor* tpar = a->n_t > NG_TPAR ? r4d_opt(a, NG_TPAR) : nullptr;
+    if (tpar && tpar->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
     if (!tok || !st || !cu || !mult || !vsz || !off || !ids) return R4D_NO(RAD_E_INVAL);
     if (tok->dtype != RAD_I32 || st->dtype != RAD_I32 || ids->dtype != RAD_I32)
         return R4D_NO(RAD_E_DTYPE);
@@ -324,7 +341,7 @@ extern "C" int r4d_rad_ngram_ids(const RadArgs* a, RadStream stream) {
              (int32_t*)r4d_addr(ids), (uint32_t)heads, (uint32_t)ngram,                          \
              (uint32_t)per, (uint32_t)W, eos, (uint32_t)ids_ld,                                  \
              A > 0 ? (int32_t*)r4d_addr(ahd) : nullptr, (uint32_t)A,                             \
-             (uint32_t)ahead_ld)
+             (uint32_t)ahead_ld, tpar ? (const int32_t*)r4d_addr(tpar) : nullptr)
     const int rc = r4d_geti_or(a, "chain", 0) != 0 && T <= 64 ? R4D_NGI(r4dchain)
                                                                : R4D_NGI(R4dUnchained);
 #undef R4D_NGI

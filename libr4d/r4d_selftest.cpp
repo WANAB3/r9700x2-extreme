@@ -1421,14 +1421,15 @@ static const int32_t kTreeParents16[16] = { -1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 1, 2,
  * its own query over the committed keys and then its root path's, in path order. One sequence,
  * 16 rows at h256/gqa6 -- six waves, past the chain rows' band -- over a context that leaves the
  * block straddling pages. */
-static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dtype) {
+static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dtype,
+                           int64_t gqa = 6, int64_t bs = 16, int64_t q_len = 16, int64_t kv_heads = 2) {
     if (!sel(name)) return;
     const RadKernelInfo* r = find(pl, name);
     char nm[160];
     std::snprintf(nm, sizeof nm, "%s: each row sees the committed keys and its ancestors", name);
     if (!r) { ok(nm, false, "row absent"); return; }
-    const int64_t head_dim = 256, gqa = 6, kv_heads = 2, q_heads = kv_heads * gqa, bs = 16;
-    const int64_t q_len = 16, ctx = 1000 + 9, base = ctx - q_len;
+    const int64_t head_dim = 256, q_heads = kv_heads * gqa;
+    const int64_t ctx = 1000 + 9, base = ctx - q_len;
     const int64_t max_blocks = (ctx + bs - 1) / bs;
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
     const int kvq = kvq_of(kv_dtype);
@@ -1463,7 +1464,7 @@ static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dt
         TF32({ 1, kv_heads }, 1.0f),
         T(nullptr, RAD_I32,  { 2 }),
         T(d_out, RAD_BF16, { q_len, q_heads, head_dim }),
-        TI32({ q_len }, std::vector<int32_t>(kTreeParents16, kTreeParents16 + 16)),
+        TI32({ q_len }, std::vector<int32_t>(kTreeParents16, kTreeParents16 + q_len)),
     };
     if (kvdt == RAD_BF16) { absent(ts[4]); absent(ts[5]); }
     absent(ts[6]);
@@ -37423,6 +37424,7 @@ static void device_phase(const Plugin& pl) {
     /* The tree verify (attn_paged_tree) at Qwen3.8-27B's geometry, on each cache layout. */
     attn_tree_case(pl, "attn_tree_decode_h256_gqa6_i8",     "i8");
     attn_tree_case(pl, "attn_tree_decode_h256_gqa6_bf16kv", "bf16");
+    attn_tree_case(pl, "attn_tree_decode_h256_gqa12_bf16kv", "bf16", 12, 4, 10, 1);
     /* The prefill KV split on every head-256 prefill row, each at a rank's production geometry
      * and every cache layout it has: Qwen3.8-27B (gqa 6, 2 KV heads at TP2), Flash-Next's QSA
      * layers (gqa 12 over 4-token pages, 1 KV head at TP2; gqa 6 over 4-token pages, 1 at TP4),

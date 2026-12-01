@@ -66,7 +66,8 @@ __device__ __forceinline__ float pc_silu(float z) { return z / (1.0f + expf(-z))
     uint16_t* __restrict__ y, const uint16_t* __restrict__ bias, uint32_t n, uint32_t wid,      \
     uint32_t dil, uint32_t hist, uint32_t xld, uint32_t rld, uint32_t yld, uint32_t wld,        \
     long long cs_slot, long long cs_ch, long long cs_tok, long long state_len,                  \
-    const uint16_t* __restrict__ dyn, uint32_t dld, uint32_t hch, float sdiv
+    const uint16_t* __restrict__ dyn, uint32_t dld, uint32_t hch, float sdiv,                   \
+    const int32_t* __restrict__ tpar
 template <bool SILU, bool SCONV>
 __device__ __forceinline__ void ple_conv_body(PLE_CONV_PARAMS) {
 
@@ -103,6 +104,26 @@ __device__ __forceinline__ void ple_conv_body(PLE_CONV_PARAMS) {
     const uint16_t* __restrict__ dc = SCONV && dyn ? dyn + (size_t)bos * dld + (c / hch) * wid : nullptr;
     for (int32_t t = t0; t < t1; ++t) {
         float acc = b0;
+        if (!SCONV && tpar && tpar[bos + t] != -2) {
+            float tv[kPcMaxW];
+            int32_t cur = t;
+            int32_t back = 0;
+            for (int32_t j = (int32_t)wid - 1; j >= 0; --j) {
+                if (j < (int32_t)wid - 1) {
+                    for (uint32_t stp = 0; stp < dil; ++stp) {
+                        if (cur >= 0) cur = tpar[bos + cur];
+                        if (cur < 0) ++back;
+                    }
+                }
+                tv[j] = cur >= 0 ? bf16_to_f32(xc[(size_t)cur * xld])
+                                 : (hc && back <= (int32_t)hist
+                                        ? bf16_to_f32(hc[((int32_t)hist - back) * cs_tok]) : 0.0f);
+            }
+#pragma unroll
+            for (uint32_t j = 0; j < kPcMaxW; ++j) {
+                if (j < wid) acc += tv[j] * wt[j];
+            }
+        } else {
 #pragma unroll
         for (uint32_t j = 0; j < kPcMaxW; ++j) {
             if (j < wid) {
@@ -113,6 +134,7 @@ __device__ __forceinline__ void ple_conv_body(PLE_CONV_PARAMS) {
                 if (SCONV && dc) tap += bf16_to_f32(dc[(size_t)t * dld + (wid - 1 - j)]);
                 acc += v * tap;
             }
+        }
         }
         if (SCONV) {
             const float xr = bf16_to_f32(xc[(size_t)t * xld]);
@@ -369,7 +391,7 @@ void ple_conv_kernel(PLE_CONV_PARAMS) {
     if (CH::on) r4d_chain_wait();
     ple_conv_body<SILU, SCONV>(x, w, cs, cu, resid, sidx, hini, nacc, y, bias, n, wid, dil, hist,
                                xld, rld, yld, wld, cs_slot, cs_ch, cs_tok, state_len, dyn, dld,
-                               hch, sdiv);
+                               hch, sdiv, tpar);
     if (CH::on) r4d_chain_done();
 }
 #undef PLE_CONV_PARAMS
@@ -387,7 +409,9 @@ int conv_launch(const RadArgs* a, RadStream s, bool silu, const RadTensor* x, co
                 const RadTensor* cs, const RadTensor* cu, const RadTensor* resid,
                 const RadTensor* cidx, const RadTensor* hini, const RadTensor* nacc,
                 const RadTensor* y, const RadTensor* b = nullptr,
-                const RadTensor* dyn = nullptr, long long heads = 0, bool sconv = false) {
+                const RadTensor* dyn = nullptr, long long heads = 0, bool sconv = false,
+                const RadTensor* tpar = nullptr) {
+    if (tpar && tpar->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
     if (!x || !w || !cu || !y) return R4D_NO(RAD_E_INVAL);
     if (x->dtype != RAD_BF16 || w->dtype != RAD_BF16 || y->dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
@@ -501,7 +525,8 @@ int conv_launch(const RadArgs* a, RadStream s, bool silu, const RadTensor* x, co
                        (uint32_t)n, (uint32_t)wid, (uint32_t)dil,                                \
                        (uint32_t)hist, (uint32_t)xld, (uint32_t)rld, (uint32_t)yld, (uint32_t)wld, \
                        cs_slot, cs_ch, cs_tok, state_len,                                        \
-                       dyn ? (const uint16_t*)r4d_addr(dyn) : nullptr, (uint32_t)dld, hch, sdiv)
+                       dyn ? (const uint16_t*)r4d_addr(dyn) : nullptr, (uint32_t)dld, hch, sdiv, \
+                       tpar ? (const int32_t*)r4d_addr(tpar) : nullptr)
     if (sconv) { if (chain) R4D_PC(false, true, r4dchain); else R4D_PC(false, true, R4dUnchained); }
     else if (silu) { if (chain) R4D_PC(true, false, r4dchain); else R4D_PC(true, false, R4dUnchained); }
     else           { if (chain) R4D_PC(false, false, r4dchain); else R4D_PC(false, false, R4dUnchained); }
@@ -512,9 +537,11 @@ int conv_launch(const RadArgs* a, RadStream s, bool silu, const RadTensor* x, co
 }  // namespace
 
 extern "C" int r4d_rad_ple_conv(const RadArgs* a, RadStream s) {
+    const RadTensor* tpar = a->n_t > PC_Y + 1 ? r4d_opt(a, PC_Y + 1) : nullptr;
     return conv_launch(a, s, true, r4d_opt(a, PC_X), r4d_opt(a, PC_W), r4d_opt(a, PC_CS),
                        r4d_opt(a, PC_CU), r4d_opt(a, PC_RESID), r4d_opt(a, PC_CIDX),
-                       r4d_opt(a, PC_HINIT), r4d_opt(a, PC_NACC), r4d_opt(a, PC_Y));
+                       r4d_opt(a, PC_HINIT), r4d_opt(a, PC_NACC), r4d_opt(a, PC_Y),
+                       nullptr, nullptr, 0, false, tpar);
 }
 
 extern "C" int r4d_rad_ple_conv_bias(const RadArgs* a, RadStream s) {
