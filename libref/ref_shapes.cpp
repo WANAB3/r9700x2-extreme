@@ -1375,6 +1375,7 @@ int ref_ple_conv_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     o.t_idx({ S }, 0, 1, 0);                         /* has_init */
     o.t_idx({ S }, 0, M, 0);                         /* num_accepted: read at M - 1 */
     o.t(D, { M, n });                                /* y */
+    o.skip();                                        /* spec_parent */
     return o.finish("ple_conv", operand, out);
 }
 
@@ -1471,6 +1472,7 @@ int ref_ngram_ids_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     o.t_idx({ S }, 0, M, 0);                                         /* num_accepted: at M - 1 */
     o.t((uint32_t)RAD_I32, { M, heads });                            /* ids */
     o.skip();                                                        /* ahead_ids */
+    o.skip();                                                        /* spec_parent */
     return o.finish("ngram_ids", operand, out);
 }
 
@@ -2439,6 +2441,7 @@ int ref_qsa_tail_store_shape(const RadParam* p, int n_p, int operand, RadOpdDesc
     o.t_idx({ M + 1 }, 0, -1, (uint32_t)RAD_OPD_F_IDX_CU);        /* cu -- a row a sequence */
     o.t(D, { M, 1, ring, n });                                    /* state */
     o.t_idx({ M, 1 }, M, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);     /* sidx -- a slot each */
+    o.skip();                                                     /* spec_parent */
     return o.finish("qsa_tail_store", operand, out);
 }
 
@@ -2461,6 +2464,8 @@ int ref_qsa_work_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     o.t((uint32_t)RAD_I32, { work });                             /* page */
     o.t((uint32_t)RAD_I32, { work });                             /* bpos */
     o.t((uint32_t)RAD_I32, { S });                                /* nc */
+    o.skip();                                                     /* num_accepted */
+    o.skip();                                                     /* spec_parent */
     return o.finish("qsa_work", operand, out);
 }
 

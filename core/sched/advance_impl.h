@@ -272,12 +272,18 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
          * (RadBatch::draft_out_ids). */
         const int32_t base = S.head - S.acc - aux;
         const int32_t last = aux + S.acc;
+        const bool has_tree_path = S.npath > 0 && S.npath == S.acc && S.npath <= RAD_SCHED_MAX_SPEC
+                                && S.npath < n - aux;
         int32_t* out = adv_i32(a, a.out_off);
         const int32_t row0 = out[k];
         for (int32_t j = 0; j < n; ++j) {
             const int32_t jj = j < last ? j : last;
             const int32_t step_i = jj - aux;
-            const int32_t node = (step_i > 0 && step_i <= S.npath) ? S.path[step_i - 1] : step_i;
+            int32_t node = step_i;
+            if (has_tree_path && step_i > 0 && step_i <= S.npath) {
+                const int32_t p = S.path[step_i - 1];
+                if (p >= 1 && p < n - aux) node = p;
+            }
             if (jj >= aux) {
                 tok[k + j] = a.src[rout + node];
                 out[k + j] = row0 + aux + node;

@@ -11199,10 +11199,10 @@ TEST(the_head_catches_up_on_every_position_a_suffix_step_verified) {
     REQUIRE_EQ(b->n_spec, 8);
     const int32_t ctx0 = f.sch.plan().e[0].ctx_len;
 
-    int rounds = 8;   /* the engine passes the declared depth; the scheduler clamps it to the head's */
+    int rounds = 8;   /* hot sustained suffix step caps to rd=0 (history catch-up + rd 1 only) */
     Scheduler::SerialRow rows[4];
     CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 1);
-    CHECK_EQ(rounds, 3);
+    CHECK_EQ(rounds, 1);
     const RadBatch* hb = f.sch.serial_batch(0, 1);
     REQUIRE(hb != nullptr);
     CHECK(hb->draft_pass < 0);
