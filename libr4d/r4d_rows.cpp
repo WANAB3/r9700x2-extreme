@@ -5047,11 +5047,11 @@ static const RadConstraint cAttnPrefillH256G12Bf16[] = {
 };
 static const RadConstraint cAttnDecodeH256G12Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnDecodeGqH256G12Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 /* Six queries per KV head, head_dim 256, paged block 4 (r4d_attn_paged_h256_gqa6_bs4.hip): the
@@ -5371,7 +5371,7 @@ static const RadConstraint cGdnRecurrentUpdate[] = {
  * cache's depth against the same bound. */
 static const RadConstraint cGdnConvRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4), C_GE("q_len", 1),
-    C_LE("q_len", 8),
+    C_LE("q_len", 10),
 };
 /* The tree fold: a 15-node tree and its anchor row, RU_TMAX records. */
 static const RadConstraint cGdnConvRecurrentUpdateTree[] = {

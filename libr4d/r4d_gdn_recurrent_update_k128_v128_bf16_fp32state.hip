@@ -210,7 +210,7 @@ struct RuConv {
 constexpr unsigned kRuPairCtr = 2048;
 // Max tokens per sequence for the folded convolution (preloaded into registers, static indices).
 // A tree instance (TREE) holds RU_TMAX, a 15-node tree and its anchor row.
-#define RU_CVT 8
+#define RU_CVT 10
 
 // TREE: a tree verify (rad_drafter_tree; the `_tree` ops, docs/OPS.md). Row t of a sequence
 // continues from row par[t] rather than from row t - 1: -1 is the committed state, which a
@@ -315,11 +315,11 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   constexpr int ZPT = (CVT * RU_V + THR - 1) / THR;  // gate values a thread stages
   __shared__ float sab[CV ? 2 * CVT : 1];
   __shared__ unsigned short szg[CV ? CVT * RU_V : 1];
-  float ca_b = 0.0f;
-  unsigned short czg[ZPT];
   const int G = H / Hg;                                 // workgroups that read one key head
-  float cwa[CW], cwb[CW], cba = 0.0f, cbb = 0.0f;
-  unsigned short cha[CS], chb[CS], cxa[CVT], cxb[CVT];
+  /* For !TREE, stage cxa/cha[1..], cxb, ca_b, czg straight into the already-allocated LDS
+   * buffers (cvh, cvv, sab, szg) before anchor replay so RU_CVT=16 stays 0-spill in VGPRs. */
+  unsigned short cha[TREE ? CS : 1], chb[CS];
+  unsigned short cxa[TREE ? CVT : 1], cxb[TREE ? CVT : 1];
   // TREE: each row's parent, staged by one lane ahead of the anchor's barrier (every return
   // before it is uniform across the workgroup); then what the low-rank form reads, staged by the
   // passes ahead of the rows: each row's scales, g, e^g, beta and its parent's path decay, and for
@@ -356,39 +356,43 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       const int off = naccept ? naccept[n] - 1 : 0;
       const int ca = tid < RU_K ? hk * RU_K + tid : (Hg + hk) * RU_K + (tid - RU_K);
       const int cb = (2 * Hg + hv) * RU_V + tid;
-      using CWT = std::conditional_t<CV == 2, float, unsigned short>;
-      const CWT* const cw = (const CWT*)cv.w;
       const unsigned short* xr = cv.x + (size_t)bos * cv.xpitch;
 #pragma unroll
       for (int t = 0; t < CVT; ++t)
-        if (t < T) cxa[t] = xr[(size_t)t * cv.xpitch + ca];
-      {
-        const cp_taps<CWT> w4 = *(const cp_taps<CWT>*)(cw + (size_t)ca * CW);
-        cwa[0] = cp_tap(w4.x); cwa[1] = cp_tap(w4.y); cwa[2] = cp_tap(w4.z); cwa[3] = cp_tap(w4.w);
-        if (cv.b) cba = bf2f(cv.b[ca]);
-      }
+        if (t < T) {
+          const unsigned short v_ = xr[(size_t)t * cv.xpitch + ca];
+          if constexpr (TREE) cxa[t] = v_;
+          else                cvh[(CS - 1 + t) * THR + tid] = v_;
+        }
       spa = cv.cs + (size_t)cslot * cv.cs_seq + (size_t)ca * cv.cs_dim;
+      if constexpr (TREE) {
 #pragma unroll
-      for (int i = 0; i < CS; ++i) cha[i] = spa[(size_t)(off + i) * cv.cs_tok];
+        for (int i = 0; i < CS; ++i) cha[i] = spa[(size_t)(off + i) * cv.cs_tok];
+      } else {
+        cha[0] = spa[(size_t)off * cv.cs_tok];
+#pragma unroll
+        for (int i = 1; i < CS; ++i) cvh[(i - 1) * THR + tid] = spa[(size_t)(off + i) * cv.cs_tok];
+      }
       if (tid < RU_V) {
 #pragma unroll
         for (int t = 0; t < CVT; ++t)
-          if (t < T) cxb[t] = xr[(size_t)t * cv.xpitch + cb];
-        const cp_taps<CWT> w4 = *(const cp_taps<CWT>*)(cw + (size_t)cb * CW);
-        cwb[0] = cp_tap(w4.x); cwb[1] = cp_tap(w4.y); cwb[2] = cp_tap(w4.z); cwb[3] = cp_tap(w4.w);
-        if (cv.b) cbb = bf2f(cv.b[cb]);
+          if (t < T) {
+            const unsigned short v_ = xr[(size_t)t * cv.xpitch + cb];
+            if constexpr (TREE) cxb[t] = v_;
+            else                cvv[t * RU_V + tid] = v_;
+          }
         spb = cv.cs + (size_t)cslot * cv.cs_seq + (size_t)cb * cv.cs_dim;
 #pragma unroll
         for (int i = 0; i < CS; ++i) chb[i] = spb[(size_t)(off + i) * cv.cs_tok];
       }
       if (tid < 2 * T)
-        ca_b = tid < T ? ru_ab<ABF16>(av, (size_t)(bos + tid) * ab_stride + hv)
-                       : ru_ab<ABF16>(bv, (size_t)(bos + tid - T) * ab_stride + hv);
+        sab[tid] = tid < T ? ru_ab<ABF16>(av, (size_t)(bos + tid) * ab_stride + hv)
+                           : ru_ab<ABF16>(bv, (size_t)(bos + tid - T) * ab_stride + hv);
 #pragma unroll
       for (int i = 0; i < ZPT; ++i) {
         const int zi = tid + i * THR;
         if (zi < T * RU_V)
-          czg[i] = zg[(size_t)(bos + zi / RU_V) * zg_pitch + (size_t)hv * RU_V + (zi % RU_V)];
+          szg[zi] = zg[(size_t)(bos + zi / RU_V) * zg_pitch + (size_t)hv * RU_V + (zi % RU_V)];
       }
     }
   }
@@ -513,6 +517,21 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   if (empty) return;
 
   if constexpr (CV) {
+    using CWT = std::conditional_t<CV == 2, float, unsigned short>;
+    const CWT* const cw = (const CWT*)cv.w;
+    const int ca_ = tid < RU_K ? hk * RU_K + tid : (Hg + hk) * RU_K + (tid - RU_K);
+    const int cb_ = (2 * Hg + hv) * RU_V + tid;
+    float cwa[CW], cwb[CW], cba = 0.0f, cbb = 0.0f;
+    {
+      const cp_taps<CWT> w4 = *(const cp_taps<CWT>*)(cw + (size_t)ca_ * CW);
+      cwa[0] = cp_tap(w4.x); cwa[1] = cp_tap(w4.y); cwa[2] = cp_tap(w4.z); cwa[3] = cp_tap(w4.w);
+      if (cv.b) cba = bf2f(cv.b[ca_]);
+    }
+    if (tid < RU_V) {
+      const cp_taps<CWT> w4 = *(const cp_taps<CWT>*)(cw + (size_t)cb_ * CW);
+      cwb[0] = cp_tap(w4.x); cwb[1] = cp_tap(w4.y); cwb[2] = cp_tap(w4.z); cwb[3] = cp_tap(w4.w);
+      if (cv.b) cbb = bf2f(cv.b[cb_]);
+    }
     // gdn_conv_update's token body, one channel per thread, into LDS instead of q, k and v.
     auto conv = [&](const float* wt, float bs, const unsigned short* hist,
                     const unsigned short* xs, unsigned short* dst) {
@@ -563,21 +582,59 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
         }
       }
     };
-    conv(cwa, cba, cha, cxa, (tid < RU_K ? cvq : cvk) + (tid & (RU_K - 1)));
+    if constexpr (TREE) {
+      conv(cwa, cba, cha, cxa, (tid < RU_K ? cvq : cvk) + (tid & (RU_K - 1)));
 #pragma unroll
-    for (int i = 1; i < CS; ++i) cvh[(i - 1) * THR + tid] = cha[i];
+      for (int i = 1; i < CS; ++i) cvh[(i - 1) * THR + tid] = cha[i];
 #pragma unroll
-    for (int t = 0; t < CVT; ++t)
-      if (t < T) cvh[(CS - 1 + t) * THR + tid] = cxa[t];
-    if (tid < RU_V) {
-      conv(cwb, cbb, chb, cxb, cvv + tid);
-      ru_conv_rewrite<CVT>(spb, chb, cxb, T, cv.cs_tok);
-    }
-    if (tid < 2 * T) sab[tid] = ca_b;
+      for (int t = 0; t < CVT; ++t)
+        if (t < T) cvh[(CS - 1 + t) * THR + tid] = cxa[t];
+      if (tid < RU_V) {
+        conv(cwb, cbb, chb, cxb, cvv + tid);
+        ru_conv_rewrite<CVT>(spb, chb, cxb, T, cv.cs_tok);
+      }
+    } else {
+      {
+        float win[CW];
+        win[0] = bf2f(cha[0]);
 #pragma unroll
-    for (int i = 0; i < ZPT; ++i) {
-      const int zi = tid + i * THR;
-      if (zi < T * RU_V) szg[zi] = czg[i];
+        for (int i = 1; i < CS; ++i) win[i] = bf2f(cvh[(i - 1) * THR + tid]);
+        unsigned short* dst = (tid < RU_K ? cvq : cvk) + (tid & (RU_K - 1));
+#pragma unroll
+        for (int t = 0; t < RU_CVT; ++t) {
+          if (t < T) {
+            win[CW - 1] = bf2f(cvh[(CS - 1 + t) * THR + tid]);
+            float acc = cba;
+#pragma unroll
+            for (int i = 0; i < CW; ++i) acc += cwa[i] * win[i];
+            dst[t * RU_K] = f2bf(cp_silu(acc));
+#pragma unroll
+            for (int i = 0; i < CW - 1; ++i) win[i] = win[i + 1];
+          }
+        }
+      }
+      if (tid < RU_V) {
+        constexpr int NH = R4D_GDN_CONV_W - 2;
+#pragma unroll
+        for (int i = 0; i < NH; ++i) spb[(size_t)i * cv.cs_tok] = chb[i + 1];
+        float win[CW];
+#pragma unroll
+        for (int i = 0; i < CS; ++i) win[i] = bf2f(chb[i]);
+#pragma unroll
+        for (int t = 0; t < RU_CVT; ++t) {
+          if (t < T) {
+            const unsigned short raw = cvv[t * RU_V + tid];
+            spb[(size_t)(t + NH) * cv.cs_tok] = raw;
+            win[CW - 1] = bf2f(raw);
+            float acc = cbb;
+#pragma unroll
+            for (int i = 0; i < CW; ++i) acc += cwb[i] * win[i];
+            cvv[t * RU_V + tid] = f2bf(cp_silu(acc));
+#pragma unroll
+            for (int i = 0; i < CW - 1; ++i) win[i] = win[i + 1];
+          }
+        }
+      }
     }
     // All history is consumed (taps are in LDS), so after the barrier this workgroup no longer
     // reads the key head's conv state and may arrive on the counter.
@@ -1082,14 +1139,13 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       __syncthreads();
       if (!cvlast) return;
     }
-    unsigned short rh[CS], rx[CVT];
-    rh[0] = 0;                                  /* never read: the oldest entry is shifted out */
+    constexpr int NH = R4D_GDN_CONV_W - 2;
 #pragma unroll
-    for (int i = 1; i < CS; ++i) rh[i] = cvh[(i - 1) * THR + tid];
+    for (int i = 0; i < NH; ++i)
+      spa[(size_t)i * cv.cs_tok] = cvh[i * THR + tid];
 #pragma unroll
     for (int t = 0; t < CVT; ++t)
-      rx[t] = t < T ? cvh[(CS - 1 + t) * THR + tid] : (unsigned short)0;
-    ru_conv_rewrite<CVT>(spa, rh, rx, T, cv.cs_tok);
+      if (t < T) spa[(size_t)(t + NH) * cv.cs_tok] = cvh[(CS - 1 + t) * THR + tid];
   }
 }
 

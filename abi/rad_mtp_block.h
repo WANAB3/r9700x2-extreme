@@ -51,7 +51,7 @@
 #define RAD_BLK_HD
 #endif
 
-#define RAD_MTP_BLOCK_MAX      RAD_MTP_COUPLE_MAX_ROUNDS   /* g: the chain's longest block */
+#define RAD_MTP_BLOCK_MAX      8                           /* g: the chain's longest block */
 #define RAD_MTP_BLOCK_KEY_STOP 0x424c4b53544f5000ull       /* the h_i uniforms, per block */
 
 /* Summation structure. The device decides a block with one workgroup of RAD_MTP_BLOCK_LANES

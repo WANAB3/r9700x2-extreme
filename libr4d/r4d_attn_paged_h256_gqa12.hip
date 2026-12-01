@@ -7,6 +7,7 @@
 //
 // No head_dim 128 leg: nothing in scope is gqa 12 at 128, so those entry points are not built.
 #define R4D_ATTN_GQA  12
+#define G8_MAX_DECODE_ROWS 128
 #define R4D_ATTN_H128 0
 // KV page of 4 tokens (as in the gqa6-bs4 unit for the same layers at four ranks; 16 elsewhere).
 // The QSA indexer selects 4-token blocks, so a selected block is a page and sparse attention is
