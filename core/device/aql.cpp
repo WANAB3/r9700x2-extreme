@@ -1577,7 +1577,7 @@ struct PlayRun {
          * start early (it touched nothing in flight) adds nothing to the counter, so a chained
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
-        if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
+        if (chain && s->prev_chained && !s->plain_inflight && !done.handle) ordered = false;
         /* Nor behind a collective on a shared card, which covers a chained overlap as well: its
          * prologue waits for blocks that may be the collective's. */
         if (chain && s->peer_inflight && card_shared(s)) ordered = true;

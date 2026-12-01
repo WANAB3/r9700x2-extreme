@@ -2,6 +2,7 @@
 #include "advance_impl.h"
 
 #include "device/device.h"
+#include <cstring>
 
 namespace rad {
 
@@ -37,6 +38,23 @@ int step_compact(const AdvanceArgs& a, RadStream s) {
     }
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
     return rad_step_compact_launch(&a, (void*)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+#else
+    (void)s;
+    return RAD_E_UNSUPPORTED;
+#endif
+}
+
+
+int depth_readback(const DepthReadbackArgs& a, RadStream s) {
+    if (a.n_u32 <= 0) return RAD_OK;
+    if (device_is_host()) {
+        RAD_TRY(rad_stream_sync(s));
+        std::memcpy(a.dst, a.src, (size_t)a.n_u32 * 4);
+        if (a.flag) __atomic_store_n(a.flag, a.seq, __ATOMIC_RELEASE);
+        return RAD_OK;
+    }
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    return rad_depth_readback_launch(&a, (void*)s) == 0 ? RAD_OK : RAD_E_DEVICE;
 #else
     (void)s;
     return RAD_E_UNSUPPORTED;

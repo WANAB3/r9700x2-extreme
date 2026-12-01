@@ -201,6 +201,10 @@ int Engine::step_state_init() {
             (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
             RAD_MEM_HOST_PINNED));
         if (!depth_rb_) return RAD_E_NOMEM;
+        depth_flags_ = static_cast<uint64_t*>(rad_dev_alloc(
+            (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS * (int64_t)sizeof(uint64_t), RAD_MEM_HOST_PINNED));
+        if (!depth_flags_) return RAD_E_NOMEM;
+        std::memset(depth_flags_, 0, (size_t)RAD_MTP_COUPLE_MAX_ROUNDS * sizeof(uint64_t));
         for (RadEvent& e : depth_ev_)
             if (!e) RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
         depth_row_.assign((size_t)n_slot, DraftDepthRow{});
@@ -272,6 +276,8 @@ void Engine::step_state_fini() {
     couple_readback_ = nullptr;
     if (depth_rb_) rad_dev_free(depth_rb_, RAD_MEM_HOST_PINNED);
     depth_rb_ = nullptr;
+    if (depth_flags_) rad_dev_free(depth_flags_, RAD_MEM_HOST_PINNED);
+    depth_flags_ = nullptr;
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
     if (depth_log_) std::fclose(depth_log_);
     depth_log_ = nullptr;
@@ -492,10 +498,20 @@ int Engine::depth_readback_issue(int round, int n) {
     const char* state = static_cast<const char*>(r0.ctx.buf_ptr(couple_state_buf_));
     if (!state) return RAD_E_STATE;
     const int64_t plane = couple_rows_ * (int64_t)sizeof(RadMtpCoupleState);
-    RAD_TRY(rad_memcpy_async(depth_rb_ + (int64_t)(round - 1) * couple_rows_,
-                             state + (int64_t)(round - 1) * plane,
-                             (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), r0.ctx.stream()));
-    RAD_TRY(rad_event_record(depth_ev_[round - 1], r0.ctx.stream()));
+    if (depth_flags_ && !device_is_host() && rad_dev_chain_enabled()) {
+        DepthReadbackArgs da{};
+        da.src   = reinterpret_cast<const uint32_t*>(state + (int64_t)(round - 1) * plane);
+        da.dst   = reinterpret_cast<uint32_t*>(depth_rb_ + (int64_t)(round - 1) * couple_rows_);
+        da.flag  = depth_flags_ + (round - 1);
+        da.seq   = depth_seq_;
+        da.n_u32 = (int32_t)((int64_t)n * (int64_t)sizeof(RadMtpCoupleState) / 4);
+        RAD_TRY(depth_readback(da, r0.ctx.stream()));
+    } else {
+        RAD_TRY(rad_memcpy_async(depth_rb_ + (int64_t)(round - 1) * couple_rows_,
+                                 state + (int64_t)(round - 1) * plane,
+                                 (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), r0.ctx.stream()));
+        RAD_TRY(rad_event_record(depth_ev_[round - 1], r0.ctx.stream()));
+    }
     depth_issued_[round - 1] = true;
     return RAD_OK;
 }
@@ -507,45 +523,68 @@ int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
         const int r = depth_seen_ + 1;
         const bool have = r <= (int)RAD_MTP_COUPLE_MAX_ROUNDS && depth_issued_[r - 1];
         if (have) {
-            RadEvent ev = depth_ev_[r - 1];
+            const bool use_flag = depth_flags_ && !device_is_host() && rad_dev_chain_enabled();
             const auto t0 = std::chrono::steady_clock::now();
-            int q = rad_event_query(ev);
-            if (q < 0) return q;
-            if (q == 0) {
-                /* The ids' copy sits ahead of every draft pass: block for it (the trunk's whole
-                 * forward pass may be in front), then poll, which answers within a microsecond of
-                 * the card where an interrupt takes tens. */
-                if (so.early && depth_seen_ == 0) RAD_TRY(rad_event_sync(tok_end_));
-                const auto t1 = std::chrono::steady_clock::now();
-                bool blocked = false;
-                for (uint32_t spin = 0;; ++spin) {
-                    q = rad_event_query(ev);
-                    if (q != 0) break;
-                    if ((spin & 255u) == 255u &&
-                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1)
-                                .count() > (double)kDepthSpinUs) {
-                        blocked = true;
-                        break;
-                    }
+            int q = 0;
+            if (use_flag) {
+                const uint64_t* fl = depth_flags_ + (r - 1);
+                q = (__atomic_load_n(fl, __ATOMIC_ACQUIRE) >= depth_seq_) ? 1 : 0;
+                if (q == 0) {
+                    if (so.early && depth_seen_ == 0) RAD_TRY(rad_event_sync(tok_end_));
+                    const auto t1 = std::chrono::steady_clock::now();
+                    bool blocked = false;
+                    for (uint32_t spin = 0;; ++spin) {
+                        if (__atomic_load_n(fl, __ATOMIC_ACQUIRE) >= depth_seq_) { q = 1; break; }
+                        if ((spin & 255u) == 255u &&
+                            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1)
+                                    .count() > 250000.0) {
+                            blocked = true;
+                            break;
+                        }
 #if defined(__x86_64__) || defined(__i386__)
-                    __builtin_ia32_pause();
+                        __builtin_ia32_pause();
 #endif
+                    }
+                    if (blocked) {
+                        ++depth_stats_.blocked;
+                        RAD_TRY(rad_stream_sync(ranks_[0]->ctx.stream()));
+                        q = 1;
+                    }
+                    ++depth_stats_.waits;
+                } else {
+                    ++depth_stats_.late;
                 }
-                if (q < 0) return q;
-                if (blocked) ++depth_stats_.blocked;
-                ++depth_stats_.waits;
             } else {
-                /* Already there: the host was behind the card by the time it asked. */
-                ++depth_stats_.late;
+                RadEvent ev = depth_ev_[r - 1];
+                q = rad_event_query(ev);
+                if (q < 0) return q;
+                if (q == 0) {
+                    if (so.early && depth_seen_ == 0) RAD_TRY(rad_event_sync(tok_end_));
+                    const auto t1 = std::chrono::steady_clock::now();
+                    bool blocked = false;
+                    for (uint32_t spin = 0;; ++spin) {
+                        q = rad_event_query(ev);
+                        if (q != 0) break;
+                        if ((spin & 255u) == 255u &&
+                            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1)
+                                    .count() > (double)kDepthSpinUs) {
+                            blocked = true;
+                            break;
+                        }
+#if defined(__x86_64__) || defined(__i386__)
+                        __builtin_ia32_pause();
+#endif
+                    }
+                    if (q < 0) return q;
+                    if (blocked) ++depth_stats_.blocked;
+                    ++depth_stats_.waits;
+                } else {
+                    ++depth_stats_.late;
+                }
+                RAD_TRY(rad_event_sync(ev));
             }
-            /* The wait proper: what a host wait does to the fences of the dispatches that follow
-             * (the copy wrote host memory), and the block when the poll gave up. */
-            RAD_TRY(rad_event_sync(ev));
             const auto t2 = std::chrono::steady_clock::now();
             depth_stats_.wait_us += std::chrono::duration<double, std::micro>(t2 - t0).count();
-            /* The card's cycle by the last step's depth: the host waits for every step's first
-             * statistic, so two of them in a row are one cycle apart. A gap of 30 ms or more is
-             * no decode cycle (an idle engine, or the next request's prefill, in between). */
             if (r == 1) {
                 const double us = std::chrono::duration<double, std::micro>(t2 - depth_e1_).count();
                 if (q == 1 && depth_last_ >= 1 && depth_last_ <= (int)RAD_MTP_COUPLE_MAX_ROUNDS &&
@@ -760,6 +799,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     const bool adepth = depth_cfg_.on && n > 0;
     depth_load_step_ = false;
     if (adepth) {
+        ++depth_seq_;
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {

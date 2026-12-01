@@ -778,6 +778,8 @@ private:
     RadEvent      depth_ev_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     bool          depth_issued_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
+    uint64_t*     depth_flags_ = nullptr;               /* pinned [rounds], system-scope done seq */
+    uint64_t      depth_seq_ = 0;                       /* monotonic sequence per draft step */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
     int           depth_seen_ = 0;                      /* rounds observed this step */

@@ -48,6 +48,54 @@ __global__ __launch_bounds__(kCompactThreads) void r4dchain_step_compact(rad::Ad
     rad_chain_done();
 }
 
+
+template <bool Chained>
+__device__ __forceinline__ void depth_readback_body(const rad::DepthReadbackArgs& a) {
+    /* Single Wave32 per launch: on gfx12 (RDNA4), SCOPE_SYS relaxed stores bypass GL0/GL1/GL2
+     * directly to pinned host RAM over PCIe WITHOUT emitting global_wb/global_inv (which would
+     * flush the entire 64 MiB MALL and stall ~200 us per MTP round). For batch <= 1 (n_u32 <= 64),
+     * load all 60 words into VGPRs first, release the chain immediately so the next MTP round
+     * overlaps the PCIe write, wait only for this wave stores (s_wait_storecnt 0), then publish
+     * the sequence flag in strict PCIe posted-write order. */
+    const int32_t lane = (int32_t)threadIdx.x;
+    if (a.n_u32 <= 64) {
+        uint32_t v0 = (lane < a.n_u32) ? a.src[lane] : 0u;
+        uint32_t v1 = (lane + 32 < a.n_u32) ? a.src[lane + 32] : 0u;
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+        asm volatile("s_wait_loadcnt 0" : "+v"(v0), "+v"(v1) :: "memory");
+#endif
+        if constexpr (Chained) rad_chain_done();
+        if (lane < a.n_u32)
+            __hip_atomic_store(a.dst + lane, v0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (lane + 32 < a.n_u32)
+            __hip_atomic_store(a.dst + lane + 32, v1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else {
+        for (int32_t i = lane; i < a.n_u32; i += 32) {
+            const uint32_t v = a.src[i];
+            __hip_atomic_store(a.dst + i, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        if constexpr (Chained) rad_chain_done();
+    }
+    if (a.flag) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+        asm volatile("s_wait_storecnt 0" ::: "memory");
+#else
+        __threadfence_system();
+#endif
+        if (lane == 0)
+            __hip_atomic_store(a.flag, a.seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+__global__ __launch_bounds__(32) void rad_depth_readback(rad::DepthReadbackArgs a) {
+    depth_readback_body<false>(a);
+}
+
+__global__ __launch_bounds__(32) void r4dchain_depth_readback(rad::DepthReadbackArgs a) {
+    rad_chain_wait();
+    depth_readback_body<true>(a);
+}
+
 }  // namespace
 
 extern "C" int rad_step_compact_launch(const rad::AdvanceArgs* args, void* stream) {
@@ -74,5 +122,14 @@ extern "C" int rad_step_advance_launch(const rad::AdvanceArgs* args, void* strea
     else
         hipLaunchKernelGGL(r4dchain_step_advance, dim3(blocks), dim3(kThreads), 0,
                            (hipStream_t)stream, *args);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_depth_readback_launch(const rad::DepthReadbackArgs* args, void* stream) {
+    if (!args || args->n_u32 <= 0) return 0;
+    if (!rad_dev_chain_enabled())
+        hipLaunchKernelGGL(rad_depth_readback, dim3(1), dim3(32), 0, (hipStream_t)stream, *args);
+    else
+        hipLaunchKernelGGL(r4dchain_depth_readback, dim3(1), dim3(32), 0, (hipStream_t)stream, *args);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }

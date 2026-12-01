@@ -203,7 +203,21 @@ int step_advance(const AdvanceArgs& a, RadStream s);
  * bytes across the whole cache rather than patching a row's few integers. */
 int step_compact(const AdvanceArgs& a, RadStream s);
 
+
+struct DepthReadbackArgs {
+    const uint32_t* src   = nullptr;
+    uint32_t*       dst   = nullptr;
+    uint64_t*       flag  = nullptr;
+    uint64_t        seq   = 0;
+    int32_t         n_u32 = 0;
+};
+
+int depth_readback(const DepthReadbackArgs& a, RadStream s);
+
 }  /* namespace rad */
+
+extern "C" int rad_depth_readback_launch(const rad::DepthReadbackArgs* args, void* stream);
+
 
 /* The launcher in advance.hip: one kernel onto `stream` through hipLaunchKernel. */
 extern "C" int rad_step_advance_launch(const rad::AdvanceArgs* args, void* stream);

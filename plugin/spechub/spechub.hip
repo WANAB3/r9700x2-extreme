@@ -21,16 +21,114 @@
 
 namespace {
 
-/* One thread a row: both ops are row-local and the M is the number of sampled positions. */
-__global__ void propose(RadMtpCoupleProposeCall c) {
-    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row < c.M) rad_mtp_couple_propose_row(c, row);
+/* One warp (32 lanes) per row: lanes 0..7 compute the 8 FP64 exp() values in parallel in registers
+ * (0 B private scratch, vs 240 B stack spill in the 1-thread form), then lane 0 accumulates the
+ * normalizer in exact ascending candidate order 0..7 so every bit matches the host reference. */
+__device__ __forceinline__ void propose_warp_row(const RadMtpCoupleProposeCall& c, int64_t row) {
+    const int lane = (int)threadIdx.x;
+    RadMtpCoupleState* dst = reinterpret_cast<RadMtpCoupleState*>(
+        c.state + (c.round - 1) * c.st_round + row * c.st_row);
+    const RadMtpCoupleDraw draw = *reinterpret_cast<const RadMtpCoupleDraw*>(c.draw + row * c.ld_draw);
+    int32_t* idx = c.idx + row * c.ld_idx;
+    const float* val = c.val + row * c.ld_val;
+
+    const int32_t id = (lane < 8) ? idx[lane] : -1;
+    const float   v  = (lane < 8) ? val[lane] : -INFINITY;
+
+    const bool need_q = (draw.mode == 1 || draw.mode == 0) && (draw.card == c.card[row]);
+    bool bad = false;
+    bool live = false;
+    if (need_q && lane < 8 && id >= 0) {
+        if (id >= c.vocab || v != v || v == INFINITY) bad = true;
+        else if (v != -INFINITY) live = true;
+    }
+    /* Duplicate check among live lanes < 8 (matching rad_mtp_couple_build_q). */
+    const uint32_t live_mask = (uint32_t)__ballot(live) & 0xffu;
+    if (need_q && live) {
+        for (int j = 0; j < 8; ++j) {
+            const int32_t oid = __shfl(id, j);
+            if (j < lane && ((live_mask >> j) & 1u) && oid == id) bad = true;
+        }
+    }
+    const bool any_bad = (__ballot(bad) & 0xffu) != 0u;
+    const bool valid = need_q && !any_bad && (live_mask != 0u);
+
+    /* Max over live lanes 0..7. */
+    float mx = live ? v : -INFINITY;
+    mx = fmaxf(mx, __shfl_xor(mx, 4));
+    mx = fmaxf(mx, __shfl_xor(mx, 2));
+    mx = fmaxf(mx, __shfl_xor(mx, 1));
+    const float top = __shfl(mx, 0);
+
+    /* 8-way parallel strict FP64 exp() across lanes 0..7! */
+    const double w_lane = (valid && live) ? ::exp((double)v - (double)top) : 0.0;
+
+    /* Gather exact ascending order on lane 0 without any stack arrays. */
+    double w0 = __shfl(w_lane, 0), w1 = __shfl(w_lane, 1), w2 = __shfl(w_lane, 2), w3 = __shfl(w_lane, 3);
+    double w4 = __shfl(w_lane, 4), w5 = __shfl(w_lane, 5), w6 = __shfl(w_lane, 6), w7 = __shfl(w_lane, 7);
+    int32_t i0 = __shfl(id, 0), i1 = __shfl(id, 1), i2 = __shfl(id, 2), i3 = __shfl(id, 3);
+    int32_t i4 = __shfl(id, 4), i5 = __shfl(id, 5), i6 = __shfl(id, 6), i7 = __shfl(id, 7);
+
+    if (lane == 0) {
+        /* Clear whole struct directly in global/L1 memory (zero local stack spill). */
+        uint32_t* raw = reinterpret_cast<uint32_t*>(dst);
+#pragma unroll
+        for (size_t k = 0; k < sizeof(RadMtpCoupleState) / 4; ++k) raw[k] = 0u;
+        dst->draw = draw;
+        dst->round = c.round;
+        dst->x = i0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) dst->ids[k] = -1;
+
+        int cnt = 0;
+        if (valid) {
+            double sum = 0.0;
+            if ((live_mask >> 0) & 1u) sum += w0;
+            if ((live_mask >> 1) & 1u) sum += w1;
+            if ((live_mask >> 2) & 1u) sum += w2;
+            if ((live_mask >> 3) & 1u) sum += w3;
+            if ((live_mask >> 4) & 1u) sum += w4;
+            if ((live_mask >> 5) & 1u) sum += w5;
+            if ((live_mask >> 6) & 1u) sum += w6;
+            if ((live_mask >> 7) & 1u) sum += w7;
+            auto emit = [&](int bit, int32_t tid_i, double wi) {
+                if ((live_mask >> bit) & 1u) {
+                    const double q = wi / sum;
+                    if (q > 0.0) { dst->ids[cnt] = tid_i; dst->q[cnt] = q; ++cnt; }
+                }
+            };
+            emit(0, i0, w0); emit(1, i1, w1); emit(2, i2, w2); emit(3, i3, w3);
+            emit(4, i4, w4); emit(5, i5, w5); emit(6, i6, w6); emit(7, i7, w7);
+            dst->count = cnt;
+        }
+        if (draw.mode == 1) {
+            if (cnt > 0) {
+                const double u = rad_spechub_uniform(draw.seed, draw.base,
+                                                     RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)c.round);
+                double total = 0.0;
+                for (int k = 0; k < cnt; ++k) total += dst->q[k];
+                double rem = u * total;
+                int pick = cnt - 1;
+                for (int k = 0; k < cnt; ++k) { rem -= dst->q[k]; if (rem < 0.0) { pick = k; break; } }
+                dst->x = dst->ids[pick];
+                dst->status = 1;
+                idx[0] = dst->x;
+            } else {
+                dst->status = -1;
+            }
+        }
+    }
 }
 
-__global__ void r4dchain_spechub_propose(RadMtpCoupleProposeCall c) {
+__global__ __launch_bounds__(32) void propose(RadMtpCoupleProposeCall c) {
+    const int64_t row = (int64_t)blockIdx.x;
+    if (row < c.M) propose_warp_row(c, row);
+}
+
+__global__ __launch_bounds__(32) void r4dchain_spechub_propose(RadMtpCoupleProposeCall c) {
     r4d_chain_wait();
-    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row < c.M) rad_mtp_couple_propose_row(c, row);
+    const int64_t row = (int64_t)blockIdx.x;
+    if (row < c.M) propose_warp_row(c, row);
     r4d_chain_done();
 }
 
@@ -595,7 +693,7 @@ int rad_mine_mtp_couple_propose_launch(const RadArgs* a, RadStream stream) {
     if (rc != RAD_OK) return rc;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && c.M <= 64;
     return R4D_EMIT(stream, (chain ? r4dchain_spechub_propose : propose),
-                    dim3((unsigned)((c.M + 63) / 64)), dim3(64), 0, c);
+                    dim3((unsigned)c.M), dim3(32), 0, c);
 }
 
 /* ------------------------------------------------------------------ traversal verification

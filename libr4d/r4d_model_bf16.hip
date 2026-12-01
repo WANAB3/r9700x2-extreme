@@ -115,7 +115,7 @@ __global__ __launch_bounds__(kThreads) void r4dchain_embed_lookup(R4D_EL_PARAMS)
 // software form in r4d_fp8_wmma.h), the scale product rounds once in f32, and f32_to_bf16 rounds
 // to nearest even. An id outside [0, n_vocab) after the offset writes a zero row.
 template <uint32_t V, bool Q>
-__global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
+__device__ __forceinline__ void embed_lookup_q_body(
     const int32_t* __restrict__ tok, const void* __restrict__ wte, const void* __restrict__ sc,
     uint32_t sc_f32, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd, int32_t n_vocab,
     int32_t vocab_off, uint32_t x_ld) {
@@ -153,6 +153,24 @@ __global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
     } else {
         dst[0] = f32_to_bf16(v[0] * s);
     }
+}
+
+template <uint32_t V, bool Q>
+__global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
+    const int32_t* __restrict__ tok, const void* __restrict__ wte, const void* __restrict__ sc,
+    uint32_t sc_f32, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd, int32_t n_vocab,
+    int32_t vocab_off, uint32_t x_ld) {
+    embed_lookup_q_body<V, Q>(tok, wte, sc, sc_f32, x, M, n_embd, n_vocab, vocab_off, x_ld);
+}
+
+template <uint32_t V, bool Q>
+__global__ __launch_bounds__(kThreads) void r4dchain_embed_lookup_q(
+    const int32_t* __restrict__ tok, const void* __restrict__ wte, const void* __restrict__ sc,
+    uint32_t sc_f32, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd, int32_t n_vocab,
+    int32_t vocab_off, uint32_t x_ld) {
+    r4d_chain_wait();
+    embed_lookup_q_body<V, Q>(tok, wte, sc, sc_f32, x, M, n_embd, n_vocab, vocab_off, x_ld);
+    r4d_chain_done();
 }
 
 // ---------------------------------------------------------------------------- gather_rows
@@ -1146,13 +1164,14 @@ static int embed_lookup_bf16_emit(long tok, long wte, long x, int M, int n_embd,
  * 8 bytes); otherwise one entry per thread. */
 static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, const void* sc,
                                bool sc_f32, uint16_t* x, long long M, int n_embd, int n_vocab,
-                               int vocab_off, long long x_ld, RadStream stream) {
+                               int vocab_off, long long x_ld, RadStream stream, bool chain = false) {
     const bool quad = n_embd % 4 == 0 && x_ld % 4 == 0 && r4d_aligned(x, 8) &&
                       r4d_aligned(wte, q ? 4 : 8);
     const uint64_t threads = (uint64_t)M * (uint64_t)(quad ? n_embd / 4 : n_embd);
     const dim3 grid((uint32_t)((threads + kThreads - 1) / kThreads));
 #define R4D_ELQ(V, Q)                                                                             \
-    R4D_EMIT(stream, (embed_lookup_q_kernel<V, Q>), grid, dim3(kThreads), 0, tok, wte, sc,      \
+    R4D_EMIT(stream, (chain ? r4dchain_embed_lookup_q<V, Q> : embed_lookup_q_kernel<V, Q>),      \
+             grid, dim3(kThreads), 0, tok, wte, sc,                                               \
              (uint32_t)(sc_f32 ? 1u : 0u), x, (uint32_t)M, (uint32_t)n_embd, (int32_t)n_vocab,   \
              (int32_t)vocab_off, (uint32_t)x_ld)
     const int rc = quad ? (q ? R4D_ELQ(4, true) : R4D_ELQ(4, false))
@@ -2092,10 +2111,11 @@ extern "C" int r4d_rad_embed_lookup_q(const RadArgs* a, RadStream stream) {
     if (x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || r4d_numel(tok) < M) return R4D_NO(RAD_E_SHAPE);
 
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return embed_lookup_q_emit((const int32_t*)r4d_addr(tok), (const void*)r4d_addr(wte), q,
                                sc ? (const void*)r4d_addr(sc) : nullptr,
                                sc && sc->dtype == RAD_F32, (uint16_t*)r4d_addr(x), M,
-                               (int)n_embd, (int)n_vocab, (int)voff, x_ld, stream) == 0
+                               (int)n_embd, (int)n_vocab, (int)voff, x_ld, stream, ch) == 0
                ? RAD_OK : RAD_E_DEVICE;
 }
 
