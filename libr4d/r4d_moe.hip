@@ -3698,7 +3698,7 @@ __global__ __launch_bounds__(NW * kWave) void router_gemm_topk_scatter_kernel(
 #pragma unroll
         for (int e = 0; e < 8; e++) slot[e * (int)kWave + (int)lane] = acc[e];
     }
-    __syncthreads();
+    lds_barrier();
     /* The reduction, as in r4d_gemm_bf16_nt_m64_kernel: splits in ascending order from 0.f, and
      * the language's float-to-bf16 conversion (not f32_to_bf16, which differs on NaN). */
     for (uint32_t idx = tid; idx < nti * 256u; idx += NW * kWave) {
@@ -3722,7 +3722,7 @@ __global__ __launch_bounds__(NW * kWave) void router_gemm_topk_scatter_kernel(
     __shared__ unsigned int s_arrived;
     if (tid == 0)
         s_arrived = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-    __syncthreads();
+    lds_barrier();
     if (s_arrived + 1u == gridDim.x * gridDim.y) {
         if (tid == 0) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __threadfence();
@@ -3895,6 +3895,10 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
      * as many 16-column tiles per block as fill those waves at its split. */
     const uint32_t nw = M <= 8 ? 8u : M <= 16 ? 16u : 32u;
     long long tpb = (long long)nw / cr.sk;
+    const long long my = (M + 15) / 16;
+    const long long target_x = std::max(1LL, 32LL / my);
+    const long long spread_tpb = std::max(1LL, (ntiles + target_x - 1) / target_x);
+    if (tpb > spread_tpb) tpb = spread_tpb;
     if (tpb < 1) tpb = 1;
     if (tpb > ntiles) tpb = ntiles;
     const long long nrb = (ntiles + tpb - 1) / tpb;
