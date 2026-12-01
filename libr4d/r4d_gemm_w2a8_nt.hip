@@ -35,6 +35,7 @@
 #include <hip/hip_fp16.h>
 #include <cstdint>
 #include <stdexcept>
+#include <cstdlib>
 
 #define R4D_GEMM_W2A8_KPB   128      // K per packed block: 8 k steps, 16 bytes per lane
 #define WAVE32 32
@@ -236,6 +237,159 @@ void r4d_gemm_w2a8_nt_kernel(R4D_GEMM_W2A8_NT_PARAMS) {
 }
 #undef R4D_GEMM_W2A8_NT_PARAMS
 
+// Dedicated M == 1 fast path (bit-exact with r4d_gemm_w2a8_nt_body<1, NPW, NT> at SK=1):
+// Zero LDS, zero __syncthreads(), scalar Asum[g*16], 1-float acc[NPW], double-buffered Wq/Ws prefetch.
+template <int NPW, bool NT, int BOUNDS, class CH>
+__global__ __launch_bounds__(BOUNDS)
+void r4d_gemm_w2a8_nt_m1_kernel(
+    const signed char* __restrict__ A, const float* __restrict__ Ascale,
+    const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
+    const float* __restrict__ Asum, __hip_bfloat16* __restrict__ C, int K, int N, int WV) {
+  if (CH::on) r4d_chain_wait_vec();
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int nt0 = (blockIdx.x * WV + wave) * NPW;
+  const int n0 = nt0 * 16;
+  if (n0 < N) {
+    r4d_w2_ga2 pa = (r4d_w2_ga2)(const uint2v*)(A + 8 * (lane >> 4));
+    const int kpb = K / R4D_GEMM_W2A8_KPB;
+    const int nsz = K / R4D_GEMM_W2A8_GROUP;
+    const int groups = K / R4D_GEMM_W2A8_GROUP;
+    const int ntlast = N / 16 - 1;
+    r4d_w2_gw4 pw[NPW];
+    r4d_w2_gu1 ps[NPW];
+#pragma unroll
+    for (int j = 0; j < NPW; j++) {
+      const int t = (nt0 + j) < ntlast ? (nt0 + j) : ntlast;
+      pw[j] = (r4d_w2_gw4)(const uint4v*)(Wq) + (size_t)(t * kpb) * WAVE32 + lane;
+      ps[j] = (r4d_w2_gu1)(const unsigned*)(Ws) + (size_t)(t * nsz) * 16 + (lane & 15);
+    }
+
+    float acc[NPW];
+#pragma unroll
+    for (int j = 0; j < NPW; j++) acc[j] = 0.f;
+
+    uint4v wv_cur[NPW];
+    unsigned sz_cur[NPW];
+#pragma unroll
+    for (int j = 0; j < NPW; j++) {
+      wv_cur[j] = NT ? __builtin_nontemporal_load(&pw[j][0]) : pw[j][0];
+      sz_cur[j] = ps[j][0];
+    }
+
+    for (int g = 0; g < groups; g++) {
+      uint4v wv_nxt[NPW];
+      unsigned sz_nxt[NPW];
+      if (g + 1 < groups) {
+        const size_t ow = (size_t)(g + 1) * WAVE32;
+        const size_t os = (size_t)(g + 1) * 16;
+#pragma unroll
+        for (int j = 0; j < NPW; j++) {
+          wv_nxt[j] = NT ? __builtin_nontemporal_load(&pw[j][ow]) : pw[j][ow];
+          sz_nxt[j] = ps[j][os];
+        }
+      }
+
+      float sc[NPW], scz[NPW];
+#pragma unroll
+      for (int j = 0; j < NPW; j++) {
+        const unsigned sz = sz_cur[j];
+        sc[j] = __half2float(__ushort_as_half((unsigned short)(sz & 0xFFFFu)));
+        const float nz = __half2float(__ushort_as_half((unsigned short)(sz >> 16)));
+        scz[j] = -sc[j] * (64.f * (-nz - 1024.f));
+      }
+      const float asum0 = Asum[(size_t)g * 16];
+
+      v8i g_acc[NPW];
+#pragma unroll
+      for (int d = 0; d < 4; d++) {
+        v2i bf[NPW][2];
+#pragma unroll
+        for (int j = 0; j < NPW; j++) w2_dequant(wv_cur[j][d], bf[j][0], bf[j][1]);
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+          const int u = 2 * d + h;
+          const v2i afrag = w2_fragA(pa, u);
+#pragma unroll
+          for (int j = 0; j < NPW; j++)
+            g_acc[j] = (u == 0) ? w2_mmai(afrag, bf[j][h], (v8i)(0))
+                                : w2_mmai(afrag, bf[j][h], g_acc[j]);
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < NPW; j++) {
+        const float a = fmaf((float)g_acc[j][0], sc[j], acc[j]);
+        acc[j] = fmaf(asum0, scz[j], a);
+      }
+      pa += R4D_GEMM_W2A8_GROUP / 8;
+      if (g + 1 < groups) {
+#pragma unroll
+        for (int j = 0; j < NPW; j++) {
+          wv_cur[j] = wv_nxt[j];
+          sz_cur[j] = sz_nxt[j];
+        }
+      }
+    }
+
+    if (lane < 16) {
+      const float as = Ascale[0];
+#pragma unroll
+      for (int j = 0; j < NPW; j++) {
+        const int n = n0 + j * 16 + lane;
+        if (n < N) C[n] = (__hip_bfloat16)(acc[j] * as * 0.015625f);
+      }
+    }
+  }
+  if (CH::on) r4d_chain_done();
+}
+
+static bool gemm_w2a8_nt_m1_try(long a, long ascale, long wq, long ws, long asum, long c,
+                                int M, int K, int N, long stream, bool chain) {
+  if (M != 1 || (K % R4D_GEMM_W2A8_GROUP) != 0) return false;
+  static const int mode = [] {
+    const char* e = std::getenv("R4D_W2A8_M1");
+    return (e && *e) ? std::atoi(e) : 7;
+  }();
+  if (mode <= 0) return false;
+  // Modes:
+  //  1: WV=4, NPW=2, NT=false (uses 64MB Infinity Cache across serial draft rounds!)
+  //  2: WV=4, NPW=2, NT=true
+  //  3: WV=4, NPW=1, NT=false
+  //  4: WV=8, NPW=1, NT=false
+  //  5: WV=4, NPW=4, NT=false
+  //  6: WV=8, NPW=2, NT=false
+  //  7: WV=8, NPW=1, NT=true
+  int WV = 4, NPW = 2, NT = 0;
+  if (mode == 2)      { WV = 4; NPW = 2; NT = 1; }
+  else if (mode == 3) { WV = 4; NPW = 1; NT = 0; }
+  else if (mode == 4) { WV = 8; NPW = 1; NT = 0; }
+  else if (mode == 5) { WV = 4; NPW = 4; NT = 0; }
+  else if (mode == 6) { WV = 8; NPW = 2; NT = 0; }
+  else if (mode == 7) { WV = 8; NPW = 1; NT = 1; }
+  const int ntiles = N / 16, ncols = WV * NPW;
+  dim3 grid((ntiles + ncols - 1) / ncols), block(WV * WAVE32);
+  auto Ap = (const signed char*)a;
+  auto Asp = (const float*)ascale;
+  auto Wp = (const unsigned*)wq;
+  auto Sp = (const unsigned*)ws;
+  auto Sump = (const float*)asum;
+  auto Cp = (__hip_bfloat16*)c;
+  hipStream_t st = (hipStream_t)stream;
+#define LM1(NP_, NT_, B_)                                                                        \
+  do {                                                                                           \
+    if (chain)                                                                                   \
+      hipLaunchKernelGGL((r4d_gemm_w2a8_nt_m1_kernel<NP_, NT_, B_, r4dchain>),                   \
+                         grid, block, 0, st, Ap, Asp, Wp, Sp, Sump, Cp, K, N, WV);               \
+    else                                                                                         \
+      hipLaunchKernelGGL((r4d_gemm_w2a8_nt_m1_kernel<NP_, NT_, B_, R4dUnchained>),               \
+                         grid, block, 0, st, Ap, Asp, Wp, Sp, Sump, Cp, K, N, WV);               \
+  } while (0)
+  if (NPW == 1)      { if (NT) LM1(1, true, 512);  else LM1(1, false, 512); }
+  else if (NPW == 2) { if (NT) LM1(2, true, 512);  else LM1(2, false, 512); }
+  else               { if (NT) LM1(4, true, 256);  else LM1(4, false, 256); }
+#undef LM1
+  return true;
+}
+
 static void gemm_w2a8_nt_emit(long a, long ascale, long wq, long ws, long asum, long c,
                               int M, int K, int N, int WV, int SK, int MB, int NPW, int NT,
                               long stream, bool chain) {
@@ -251,6 +405,7 @@ static void gemm_w2a8_nt_emit(long a, long ascale, long wq, long ws, long asum, 
   if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_w2a8_nt: MB must be 1..4");
   if (NPW != 1 && NPW != 2 && NPW != 4)
     throw std::runtime_error("r4d gemm_w2a8_nt: NPW must be 1, 2 or 4");
+  if (gemm_w2a8_nt_m1_try(a, ascale, wq, ws, asum, c, M, K, N, stream, chain)) return;
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
   dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
