@@ -6482,6 +6482,57 @@ int Engine::start() {
     }
     init_draft_head_shortlist();
     seal_base_weights();
+    /* Pre-fill idle KV and decode-arena loan slots with the hottest overflow experts (ranked by
+     * MoveUnit::profile_share from --expert-profile) before serving the first request, so step #1
+     * starts at peak VRAM residency instead of paying 5-7 ms/step of cold PCIe misses. */
+    if (!cfg_.deterministic && (lending_ || arena_rows_.size() > 1)) {
+        const auto t_pf0 = std::chrono::steady_clock::now();
+        if (lending_) {
+            loan_last_ns_ = 0;
+            loan_tick(/*idle=*/false);
+        }
+        if (arena_rows_.size() > 1) {
+            const int small_lv = arena_level(1);
+            arena_floor_ = arena_rows_[(size_t)small_lv];
+            arena_last_ = arena_floor_;
+            arena_floor_ns_ = rad_mono_ns();
+            for (auto& r : ranks_) {
+                const int64_t want = r->arena_lent[(size_t)small_lv];
+                if (want > r->mover.loan(Mover::kLendArena)) {
+                    if (rad_dev_set(r->device) == RAD_OK)
+                        (void)r->mover.set_loan(Mover::kLendArena, want);
+                }
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+        }
+        bool any_filled = false;
+        for (auto& r : ranks_) {
+            if (!r->heat.enabled() || r->mover.flex_offered_bytes() <= 0) continue;
+            if (rad_dev_set(r->device) == RAD_OK) {
+                if (r->mover.idle_tick(&r->heat) == RAD_OK) any_filled = true;
+            }
+        }
+        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+        if (any_filled) {
+            (void)drain_streams();
+            for (auto& r : ranks_) {
+                if (rad_dev_set(r->device) == RAD_OK) (void)r->mover.retire_completed(&r->heat);
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            (void)drain_streams();
+            uint64_t tot_promo = 0;
+            for (auto& r : ranks_) {
+                if (rad_dev_set(r->device) == RAD_OK) (void)r->mover.retire_completed(&r->heat);
+                tot_promo += r->mover.stats().promotions;
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_pf0).count();
+            RAD_INFO("startup loan prefill: promoted %llu overflow expert(s) across %zu rank(s) "
+                     "into lent KV/arena VRAM in %.1f ms",
+                     (unsigned long long)tot_promo, ranks_.size(), ms);
+        }
+    }
     /* Bringup done: everything this engine loads is loaded. From here the stuck-exit watchdog
      * treats a device that advances nothing as a hang; before here it treats it as a slow load
      * (device.h's dev_engine_ready). */

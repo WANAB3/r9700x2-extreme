@@ -593,6 +593,7 @@ public:
     /* retire() then balance() for an idle rank, so a loan made while idle is filled before the
      * next request. Call only while the rank thread is parked. */
     int idle_tick(HeatEngine* heat);
+    int retire_completed(HeatEngine* heat) { return retire(heat); }
     /* The swaps the heat engine proposed this step (all classes), once a step before they are
      * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as a
      * running mean over about kTurnMean steps. */

@@ -1586,7 +1586,9 @@ int Engine::step_loop() {
                 hold_point(&step_watch);
                 continue;
             }
-            expire_tick(rad_mono_ns());
+            const uint64_t idle_now = rad_mono_ns();
+            expire_tick(idle_now);
+            arena_tick(idle_now);
             loan_tick(/*idle=*/true);
             xflex_tick(/*busy=*/false);
             /* A request (or a cancel, a park, a quiet call) wakes the wait at once; otherwise it
@@ -2733,7 +2735,8 @@ int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_
  * step's size. */
 void Engine::arena_tick(uint64_t now_ns) {
     if (arena_rows_.size() <= 1) return;
-    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > 2000000000ull) {
+    const uint64_t hold_ns = sched_.prefill_continues() ? 2000000000ull : 250000000ull;
+    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > hold_ns) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }

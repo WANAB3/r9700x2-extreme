@@ -1318,6 +1318,16 @@ int Mover::lend_from(int lender, const std::vector<LoanStrip>& strips) {
         }
         for (const Cut& k : cuts[c]) { cp.flex_ptr.push_back(k.p); l.need.push_back(k.need); }
         cp.lent.push_back(std::move(l));
+        if (cp.n_turn == 0 && cp.n_work == 0 && cfg_.turnover_slots > 0 && !cp.flex_ptr.empty()) {
+            /* When --expert-pin-top filled all static VRAM (n_shadow == 0), the slab still swaps
+             * through its lent flex slots; grant adaptive turnover slots (capped to 1/8 of flex
+             * capacity) so swaps do not starve on a full loan. */
+            const int64_t cap = std::max<int64_t>((int64_t)cp.flex_ptr.size() / 8, 1);
+            cp.n_turn = std::min<int64_t>(cfg_.turnover_slots, cap);
+            cp.turn_now = cfg_.turnover_adaptive
+                              ? std::min<int64_t>(cp.n_turn, std::max(cfg_.turnover_floor, 0))
+                              : cp.n_turn;
+        }
         n_new += (int64_t)cuts[c].size();
         bytes_new += (int64_t)cuts[c].size() * cp.stride;
     }
@@ -1568,26 +1578,32 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
 
 int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
     if (room <= 0) return RAD_OK;
-    struct Cand { float h; int32_t layer; int32_t unit; };
+    struct Cand { float h; float prof; int32_t layer; int32_t unit; };
     std::vector<Cand> cand;
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         const UnitState& us = unit_[(size_t)u];
         if (us.klass != (int32_t)klass || us.tier != Tier::HostPinned || us.pool_slot < 0) continue;
         if (!plan_->units[(size_t)u].movable) continue;
         if (heat && heat->busy(u)) continue;
-        cand.push_back(Cand{ heat ? heat->heat(u) : 0.0f, plan_->units[(size_t)u].layer, u });
+        cand.push_back(Cand{ heat ? heat->heat(u) : 0.0f,
+                             plan_->units[(size_t)u].profile_share,
+                             plan_->units[(size_t)u].layer, u });
     }
-    std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.h > b.h; });
+    std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+        if (a.h != b.h) return a.h > b.h;
+        return a.prof > b.prof;
+    });
 
-    /* Hottest first; on an exact tie, the layer with the fewest resident units. Every promotion
-     * here is issued before any retires, so the heat engine's resident count does not move during
-     * the batch and `added` tracks it instead; otherwise a fill of a cold slab (all heats zero)
-     * would put the whole batch into whichever layer was thinnest at the start. */
+    /* Hottest first (live heat, then --expert-profile share); on an exact tie, the layer with
+     * the fewest resident units. Every promotion here is issued before any retires, so the heat
+     * engine's resident count does not move during the batch and `added` tracks it instead;
+     * otherwise a fill of a cold slab (all heats zero) would put the whole batch into whichever
+     * layer was thinnest at the start. */
     std::unordered_map<int32_t, int32_t> added;
     int64_t issued = 0;
     for (size_t i = 0; i < cand.size() && issued < room;) {
         size_t j = i;
-        while (j < cand.size() && cand[j].h == cand[i].h) ++j;
+        while (j < cand.size() && cand[j].h == cand[i].h && cand[j].prof == cand[i].prof) ++j;
         std::map<int32_t, std::vector<int32_t>> by_layer;            /* one heat, per layer */
         for (size_t k = j; k-- > i;) by_layer[cand[k].layer].push_back(cand[k].unit);
         using Key = std::pair<int32_t, int32_t>;                      /* (residents, layer) */
@@ -1703,9 +1719,13 @@ int Mover::balance(HeatEngine* heat) {
                 if (heat && heat->busy(u)) continue;
                 drop_cand_.push_back({ heat ? heat->heat(u) : 0.0f, u });
             }
-            /* The coldest first, and on a tie the lower unit, so the choice is the same every run. */
-            auto colder = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-                return a.first != b.first ? a.first < b.first : a.second < b.second;
+            /* The coldest first (live heat, then --expert-profile share), and on a tie the lower unit. */
+            auto colder = [this](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                if (a.first != b.first) return a.first < b.first;
+                const float pa = plan_->units[(size_t)a.second].profile_share;
+                const float pb = plan_->units[(size_t)b.second].profile_share;
+                if (pa != pb) return pa < pb;
+                return a.second < b.second;
             };
             const size_t k = std::min(drop_cand_.size(), (size_t)short_by);
             std::partial_sort(drop_cand_.begin(), drop_cand_.begin() + (ptrdiff_t)k, drop_cand_.end(),
