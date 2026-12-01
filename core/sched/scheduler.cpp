@@ -1305,17 +1305,32 @@ int Scheduler::draft_ngram(SchedReq& s, int depth, int* match) const {
                               LookupGate::kLongMatch);
 }
 
-/* --draft-suffix: SuffixDecoding's chain for the sequence's committed history (suffix.h). */
-int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
-    if (match) *match = -1;
+static float suffix_min_expect() {
+    static const float v = []() {
+        const char* e = std::getenv("RADIANCE_SUFFIX_MIN_EXPECT");
+        if (!e || !*e) return 6.0f;
+        const float d = (float)std::strtod(e, nullptr);
+        return d >= 0.0f ? d : 6.0f;
+    }();
+    return v;
+}
+
+/* --draft-suffix: SuffixDecoding's chain for the sequence's committed history (suffix.h).
+ * Probes up to 2x draft_suffix_max (<= RAD_SCHED_MAX_SPEC) so callers know whether the verbatim
+ * run continues past the next verify step (lookahead), eliminating 1-token exit stalls. */
+int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match, float* expect) {
+    if (match)  *match = -1;
+    if (expect) *expect = 0.0f;
     if (!s.req) return 0;
     const Request& r = *s.req;
     const TokenSeq seq = history_of(r);
+    const int probe_max = std::min(std::max(cfg_.draft_suffix_max * 2, cfg_.draft_suffix_max),
+                                   (int)RAD_SCHED_MAX_SPEC);
     const SuffixIndex::Out o =
-        s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match,
-                            std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC),
+        s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match, probe_max,
                             cfg_.draft_suffix_min_score, out);
-    if (match && o.n > 0) *match = o.match;
+    if (match  && o.n > 0) *match  = o.match;
+    if (expect && o.n > 0) *expect = o.expect;
     return o.n;
 }
 
@@ -2614,12 +2629,21 @@ const RadBatch* Scheduler::step() {
             const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
             if (cfg_.draft_suffix && can_spec) {
                 int32_t buf[RAD_SCHED_MAX_SPEC];
-                const int np = suffix_propose(s, buf);
-                if (np > 0) {
-                    std::copy(buf, buf + np, s.draft);
-                    s.n_draft = np;
+                float exp_acc = 0.0f;
+                const int np = suffix_propose(s, buf, nullptr, &exp_acc);
+                const int smax = std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC);
+                const int use_n = std::min(np, smax);
+                const float min_exp = suffix_min_expect();
+                if ((use_n >= 4 && exp_acc >= min_exp) || (use_n >= 2 && s.n_draft <= 1)) {
+                    std::copy(buf, buf + use_n, s.draft);
+                    s.n_draft = use_n;
                     s.draft_tree = false;
                     suffix = true;
+                    /* Lookahead: keep suffix_hot (skipping MTP rounds 2..9 behind this step) ONLY
+                     * if the verbatim run continues past this verify window (+4 tokens). */
+                    s.suffix_hot = (np >= smax + 4 && exp_acc >= min_exp + 2.0f);
+                } else {
+                    s.suffix_hot = false;
                 }
             }
             if (suffix) ngram = true;
@@ -3661,7 +3685,10 @@ int Scheduler::commit(StepResult& res) {
         /* --draft-suffix: does the history now end in a pattern that recurred? (step_next_locked) */
         if (cfg_.draft_suffix && e.produces_token && r.state == ReqState::Running) {
             int32_t buf[RAD_SCHED_MAX_SPEC];
-            s.suffix_hot = r.may_speculate && suffix_propose(s, buf) > 0;
+            float exp_acc = 0.0f;
+            const int np = r.may_speculate ? suffix_propose(s, buf, nullptr, &exp_acc) : 0;
+            const int smax = std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC);
+            s.suffix_hot = np >= smax + 3 && exp_acc >= suffix_min_expect() + 2.0f;
         } else {
             s.suffix_hot = false;
         }
@@ -3944,6 +3971,18 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
             if (need_max <= 0) may_draft = false;
             else if (*rounds > need_max) *rounds = (int)need_max;
         }
+    }
+    if (may_draft && cfg_.draft_suffix && *rounds > 1) {
+        bool any_prod = false, all_hot = true;
+        for (const StepEntry& e : plan_.e) {
+            if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+            const SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req || s.req->state != ReqState::Running || !s.running || !s.req->may_speculate)
+                continue;
+            any_prod = true;
+            if (!e.suffix || !s.suffix_hot) { all_hot = false; break; }
+        }
+        if (any_prod && all_hot) *rounds = 1;
     }
 
     int n_draft_rows = 0;

@@ -757,7 +757,7 @@ private:
     int draft_ngram(SchedReq& s, int depth, int* match = nullptr) const;
     /* --draft-suffix: the suffix proposal for `s`'s next step, over its committed history, into
      * `out` (RAD_SCHED_MAX_SPEC entries). Returns its length, 0 for none. */
-    int suffix_propose(SchedReq& s, int32_t* out, int* match = nullptr);
+    int suffix_propose(SchedReq& s, int32_t* out, int* match = nullptr, float* expect = nullptr);
     /* The same lookup into `out` rather than s.draft, the match counted up to `match_cap`; never the
      * oracle's ids. For the hybrid, which must not touch a head's published proposal until it
      * takes the lookup's. */
