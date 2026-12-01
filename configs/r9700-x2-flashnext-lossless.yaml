@@ -12,6 +12,9 @@
 #   export RADIANCE_API_KEY="your-secret-key"
 #   export HIP_VISIBLE_DEVICES=0,1
 #   export RADIANCE_HOME="$PWD/build/radiance_home"
+#   export RADIANCE_MTP_TREE=1          # zero-sync tail-grafted serial MTP tree (exact RheoSampling)
+#   # Optional English-heavy lossless MTP draft-head shortlist (leave unset for mixed JP+EN):
+#   # export RADIANCE_DRAFT_HEAD_VOCAB="102400,16384"
 #   ./build/bin/radiance --config configs/r9700-x2-flashnext-lossless.yaml
 
 server:
@@ -58,6 +61,11 @@ models:
     draft-depth-max-greedy: 9
     draft-depth-stop: 0.60
     draft-depth-stop-greedy: 0.75
+    # Issue-ahead-safe 2x-lookahead hybrid suffix (skips wasted MTP rounds on verbatim runs;
+    # keep draft-suffix-max <= 9 so all 36 GDN layers stay fused inside RU_CVT=10):
+    draft-suffix: on
+    draft-suffix-max: 9
+    draft-suffix-min-match: 12
     reasoning-effort: medium
     reasoning-effort-map:
       high: xhigh

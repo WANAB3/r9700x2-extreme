@@ -1053,12 +1053,12 @@ namespace {
 
 struct SerialTreeCfg {
     bool   rheo        = true;   /* RheoSampling (Thm 8) vs Gumbel-top-k siblings */
-    int    max_w       = 3;      /* max branching factor at grafted node (2=1 sib, 3=2 sibs) */
+    int    max_w       = 2;      /* max branching factor at grafted node (2=1 sib, 3=2 sibs) */
     int    max_b       = 6;      /* max total draft nodes after graft (verify = 1 + max_b) */
     int    max_d       = 2;      /* only graft onto short low-confidence chains (base_d <= max_d) */
-    double bq          = 0.22;   /* min 2nd-slot priority to graft 1st sibling */
+    double bq          = 0.28;   /* min 2nd-slot priority to graft 1st sibling */
     double b3          = 0.14;   /* min 3rd-slot priority to graft 2nd sibling */
-    double fq          = 0.52;   /* node top-1 < fq to be eligible for grafting */
+    double fq          = 0.45;   /* node top-1 < fq to be eligible for grafting */
     int    qsa_max     = 2051;   /* fall back to chain when bpos+2+N > qsa_max */
     bool   greedy_tree = false;  /* sampled-only by default (100% bit-exact greedy SHAs) */
     bool   root_only   = true;   /* graft at root u==0 (reach = 1.0) */

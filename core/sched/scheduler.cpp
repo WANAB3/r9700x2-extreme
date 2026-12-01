@@ -3639,6 +3639,9 @@ int Scheduler::commit(StepResult& res) {
                     ++m_.suffix_steps;
                     m_.suffix_rows += e.n_spec;
                     m_.suffix_accepted += a;
+                    s.suffix_streak = (a >= 6) ? (s.suffix_streak + 1) : 0;
+                } else {
+                    s.suffix_streak = 0;
                 }
                 /* --draft-min-accept: the block drafter's steps only; a prompt-lookup or suffix
                  * proposal is accepted on different text by a different rule. */
@@ -3980,7 +3983,7 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
             if (!s.req || s.req->state != ReqState::Running || !s.running || !s.req->may_speculate)
                 continue;
             any_prod = true;
-            if (!e.suffix || !s.suffix_hot) { all_hot = false; break; }
+            if (!e.suffix || !s.suffix_hot || s.suffix_streak < 1) { all_hot = false; break; }
         }
         if (any_prod && all_hot) *rounds = 1;
     }

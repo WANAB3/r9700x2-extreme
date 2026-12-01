@@ -11199,10 +11199,10 @@ TEST(the_head_catches_up_on_every_position_a_suffix_step_verified) {
     REQUIRE_EQ(b->n_spec, 8);
     const int32_t ctx0 = f.sch.plan().e[0].ctx_len;
 
-    int rounds = 8;   /* hot sustained suffix step caps to rd=0 (history catch-up + rd 1 only) */
+    int rounds = 8;   /* first suffix step (streak 0) keeps full head rounds; streak >= 1 caps to 1 */
     Scheduler::SerialRow rows[4];
     CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 1);
-    CHECK_EQ(rounds, 1);
+    CHECK_EQ(rounds, 3);
     const RadBatch* hb = f.sch.serial_batch(0, 1);
     REQUIRE(hb != nullptr);
     CHECK(hb->draft_pass < 0);

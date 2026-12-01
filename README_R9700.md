@@ -2,26 +2,38 @@
 
 Branch: `mod/r9700-extreme` (based on `v2.4.0` + `v2.4.1` kvstream park→restore fix)
 
-This branch optimizes single-stream speculative decode throughput of **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** with **zero quality degradation** (`tp-wire: exact`, `kv-cache-dtype: bf16`, `state-cache-dtype: f32`, `--draft-coupling on`).
+This branch optimizes single-stream speculative decode throughput of **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** with **zero quality degradation** (`tp-wire: exact`, `kv-cache-dtype: bf16`, `state-cache-dtype: f32`, `--draft-coupling on`, `--draft-verify traversal`).
 
 ## Verified Results (2× Radeon AI PRO R9700 + Ryzen 9 9950X3D + 128 GiB DDR5-5600)
 
-All measurements use the exact same model (`qwen3.8-next-flash-uncensored-iqr-v4.rad`), `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `state-cache-dtype=f32`, `ngram-placement=ram`, `host-pool-mib=11264`, 5-round medians across `code` / `prose` / `jp` (256 tokens each) plus sustained 1024-token and ~13K–14K prefill + sparse QSA decode tests (stock R9700 `COMPUTE` DPM profile, no GPU undervolting, balanced CPU EPP):
+All measurements use the exact same model (`qwen3.8-next-flash-uncensored-iqr-v4.rad`), `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `state-cache-dtype=f32`, `ngram-placement=ram`, `host-pool-mib=11264`, `prefix-cache-mib=6144`, `max-num-seqs=2`, `gpu-headroom-mib=32`, stock R9700 `COMPUTE` DPM profile (no GPU undervolting), balanced CPU EPP, display cable unplugged:
 
 ### End-to-End vs Stock Radiance 2.4.0
 
-| Metric | Stock Radiance 2.4.0 (`spec=3`) | `mod/r9700-extreme` (`spec=9, max=8/9`) | Gain |
+| Metric | Stock Radiance 2.4.0 (`spec=3`) | `mod/r9700-extreme` Round 4 (`spec=9, tree=1, hybrid-suffix=9/12`) | Gain |
 |---|---:|---:|---:|
-| **Greedy (`T=0.0`) avg** | `286.37 tok/s` | **`339.95 tok/s`** (`474.2 / 288.9 / 256.8`) | **`+53.58 tok/s` (+18.7%)** |
-| **Bench (`T=0.7, top_p=0.95`) avg** | `292.85 tok/s` | **`328.42 tok/s`** (`472.6 / 259.3 / 253.3`) | **`+35.57 tok/s` (+12.1%)** |
-| **Prod (`T=0.6, top_p=0.95, top_k=20`) avg** | `~293.0 tok/s` | **`310.20 tok/s`** (`450.1 / 247.3 / 233.2`) | **`+17.2 tok/s` (+5.9%)** |
-| **Sustained 1024-tok (`T=0.6` / `T=0.0`)** | — | **`367.59` / `343.77 tok/s`** | `2.82 s` / `3.01 s` wall |
-| **Long-context (~13K–14K) QSA decode** | `~210 tok/s` | **`248.97 tok/s`** (peak `285.7 tok/s`, prefill `7,823 tok/s`) | Seamless QSA handoff |
-| **Added quality loss vs stock IQR-V4** | baseline | **0.00%** (see Verification below) | Strictly lossless |
+| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` | **`341.75–342.46 tok/s`** (`482.1 / 291.3 / 251.8`) | **`+55.4 tok/s` (+19.3%)** |
+| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | **`318.85 tok/s`** (`451.9 / 260.8 / 243.8`) | **`+25.9 tok/s` (+8.8%)** |
+| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`567.47` w/o suffix; `541.06` stock suffix) | **`597.62 tok/s`** (`596.7 / 598.5`, peak `616.5` @ `min-match=8`) | **`+30.2 tok/s` (+5.3%)** vs off / **`+56.6 tok/s`** vs stock suffix |
+| **Verbatim Code Refactor / JSON Edit (`T=0.6`, 5-seed)** | — (`538.23` w/o suffix) | **`595.07 tok/s`** (`590.2 / 600.0`) | **`+56.84 tok/s` (+10.6%)** |
+| **Sustained 1024-tok (`T=0.0` / `T=0.6` 5-seed)** | — | **`293.28` / `298.02 tok/s`** (peak `317.1 tok/s`, `3.54 s` wall) | 100% bit-exact SHA |
+| **Long-context (15,040 tok) Prefill + QSA Decode** | `~210 tok/s` decode | **`257.40 tok/s`** (`r1: 270.4 / r2: 244.4`), prefill **`7,492–7,604 tok/s`** (`~2.0 s` TTFT) | Seamless QSA handoff, 2/2 exact SHAs |
+| **Added quality loss vs stock IQR-V4** | baseline | **0.00%** (8/8 bit-identical greedy SHAs + exact RheoSampling traversal verify) | Strictly lossless |
+
+### Back-to-Back Round 4 A/B (20 Seeds / 60 General Prod Requests + Edit + Long-Ctx)
+
+Measured back-to-back on the exact same binary, model, and boot (`off` already includes Round 4 Mod #4 LDS barriers; all greedy outputs across `code`, `prose`, `jp`, `py_refactor`, `json_copy`, `sustained_1024`, `long15k.r1`, `long15k.r2` are **8/8 SHA-256 bit-identical**):
+
+| Config | General Greedy (3/3 SHAs) | General Prod 20-seed (`code / prose / jp`) | Verbatim Edit Greedy (2/2 SHAs) | Verbatim Edit `T=0.6` 5-seed | `d=2` Throughput `(1+acc)/cyc` | False Suffix Triggers on General |
+|---|---:|---:|---:|---:|---:|---:|
+| **`off`** (`tree=0, suffix=off`, LDS-bar base) | `342.46` (`482.7 / 291.9 / 252.8`) | `317.32` (`455.2 / 257.4 / 239.4`) | `567.47` (`553.0 / 582.0`) | `538.23` (`528.6 / 547.9`) | `189.24 tok/s` (`0.772 / 9.364 ms`) | `0` |
+| **`suf12`** (`tree=0, suffix=9/12, streak>=1`) | `341.76` (`482.1 / 291.3 / 252.0`) | `317.08` (`453.8 / 257.5 / 240.0`) | **`597.97`** (`+30.50`) | **`595.06`** (`+56.83`) | `189.42 tok/s` (`0.772 / 9.355 ms`) | **`0`** (`488` steps, `90.0%` acc on edit) |
+| **`final_prod`** (`RADIANCE_MTP_TREE=1` `w=2,bq=0.28,fq=0.45` + `suf12`) | `341.75` (`482.1 / 291.3 / 251.8`) | **`318.85` (`+1.53` vs `off`, `+1.77` vs `suf12`)** (`451.9 / 260.8 / 243.8`) | **`597.62`** (`+30.15`) | **`595.07`** (`+56.84`) | **`191.70 tok/s` (`+2.46` / `+1.30%`)** (`0.828 / 9.536 ms`) | **`0`** |
+| `tree_w3` (`w=3, bq=0.22, fq=0.52` + `suf12`) | `342.07` (`482.7 / 291.5 / 252.0`) | `317.67` (`+0.35`) (`452.8 / 258.3 / 242.0`) | `598.63` (`+31.16`) | `595.20` (`+56.97`) | `191.02 tok/s` (`0.893 / 9.908 ms`) | `0` |
 
 ### Back-to-Back Round 3 Kernel A/B (Identical Host State & Config, `seed=42`)
 
-Measured back-to-back on the same host state (`max-num-seqs=2`, `gpu-headroom-mib=32`, balanced EPP, `seed=42`, 3/3 SHA-256 bit-identical greedy outputs `b4091360221c / b7d3c20fa1ba / 49c264ede8e2`):
+Measured back-to-back on the same host state (`max-num-seqs=2`, `gpu-headroom-mib=32`, balanced EPP, `seed=42`, 3/3 SHA-256 bit-identical greedy outputs):
 
 | Stage | Greedy (`T=0.0`) | Prod (`T=0.6, s42`) | Depth-9 cycle (`cyc[9]`) | Long-ctx QSA decode |
 |---|---:|---:|---:|---:|
@@ -68,23 +80,60 @@ Every change in this branch is modular, configurable, and passes `r4d_selftest` 
     - At `n_expert=512` (32 N-tiles), `tpb = nw / cr.sk` packed `2..4` tiles per block (`16` blocks at `M<=8`, only `8` blocks at `M=9..10`), leaving 50–75% of R9700's 32 WGPs idle on all 48 MoE layers.
     - Spreading `tpb` to target 32 workgroups while preserving `cr.sk` (bit-identical reduction order) + switching two LDS-only `__syncthreads()` to `lds_barrier()` cuts **`-217 µs/step` at depth 9**, **`-113 µs/step` at depth 8**, and **`-38..-61 µs/step` at depths 2..7** (`r4d_selftest --case router_gemm_topk_scatter_bf16` 100% byte-identical).
 
+### Round 4 (Algorithmic + Boundary + Tree/Suffix Optimizations)
+13. **LDS-only barriers Round 2** (`libr4d/r4d_hc_bf16.hip`, `libr4d/r4d_moe_iqr.hip`, `libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip`)
+    - Converts 29 verified LDS-only `__syncthreads()` to `s_waitcnt lgkmcnt(0); s_barrier` (preserving all global/atomic barriers), cutting a monotonic **`-101..-189 µs/step`** across depths `2..8` with 100% byte-identical `r4d_selftest` and bit-identical greedy outputs.
+14. **Zero-sync tail-grafted serial MTP tree + exact RheoSampling traversal verify** (`libr4d/r4d_attn_paged_gqa8.hip`, `libr4d/r4d_attn_decode_h256_gqa6.hip`, `libr4d/r4d_ngram_ids.hip`, `libr4d/r4d_ple_conv_bf16.hip`, `libr4d/r4d_qsa_work_bf16.hip`, `libr4d/r4d_qsa_tail_store_bf16.hip`, `arch/common/rad_block_attn_gated_q.h`, `arch/common/rad_block_ple.h`, `arch/common/rad_qsa.h`, `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`, `core/sched/advance.h`, `core/sched/advance_impl.h`, `core/engine_draft.cpp`, `core/sample/sampler.cpp`, `core/runtime/ctx.h`)
+    - Adds `attn_tree_decode_h256_gqa12_bf16kv` (+ fused `ghq`), incremental tree masks (`pj < -2`), tree-safe `ngram_ids` / `ple_conv` / `qsa_work` / `qsa_tail_store`, and `ADV_POOL_QSA_TAIL` compaction (`kAdvMaxPools=7`, `712 <= 768` B AQL arg slot; `kTapes=96`).
+    - Per-step `plan.spec_is_tree` keeps `spec_parent = nullptr` on all chain and `>2051` long-context steps (`0.000%` overhead on chain steps and bit-identical 15K long-context SHAs).
+    - Zero-round, zero-sync `ADV_GRAFT=9` lets adaptive MTP finish untouched; when a sampled (`T > 0`) chain stops short (`base_d <= 2`) with low root confidence (`q0 < 0.45`) and strong runner-up (`p1 >= 0.28`), a 1-thread GPU kernel appends 1 RheoSampling sibling leaf at root `u = 0` (`reach = 1.0`), verified by GPU `spechub_mtp_trav_verify` with exact target law preservation (`P(U=y) = Q(y) + Q(top-m) Q_t(y)`).
+    - Enabled via `RADIANCE_MTP_TREE=1` (default `graft:root=1,d=2,w=2,bq=0.28,fq=0.45,gtree=0`): lifts `d=2` throughput `189.24 → 191.70 tok/s` (`+2.46 tok/s`) and 20-seed `T=0.6` average `317.08 → 318.85 tok/s` (`+1.77 tok/s`, `prose +3.4`, `jp +4.4`).
+15. **Issue-ahead-safe 2×-lookahead hybrid suffix (`--draft-suffix on`)** (`core/sched/scheduler.h`, `core/sched/scheduler.cpp`)
+    - Fixes stock `--draft-suffix` (which ran 8–9 MTP draft rounds only to discard them during verbatim runs and stalled `issue_ahead` on weak matches).
+    - Probes `2 × draft_suffix_max` (`18`) tokens to detect sustained verbatim runs, gates `s.suffix_hot` on expected acceptance (`RADIANCE_SUFFIX_MIN_EXPECT`, default `6.0`) and `min-match: 12`, tracks `s.suffix_streak` (previous suffix step accepted `>= 6`), and caps `serial_begin()` to `*rounds = 1` (`rd = 0` history catch-up only, saving `~5–6 ms/step`) only during proven sustained verbatim runs while ramping MTP back up one step before run exit.
+    - Keeps `draft-suffix-max: 9` so all 36 GDN layers stay fused inside `RU_CVT=10`.
+    - Result: **0 false triggers** and **8/8 bit-identical greedy SHAs** on general workloads, while boosting verbatim code refactor / JSON edit by **`+30.2 tok/s` greedy (`597.6 tok/s`)** and **`+56.8 tok/s` at `T=0.6` (`595.1 tok/s`, 90.0% suffix acceptance)**.
+16. **Opt-in lossless hot-vocab MTP draft-head shortlist** (`core/engine_bringup.cpp`, `libr4d/r4d_draft_shortlist.h`, `libr4d/r4d_gemm_w2a8_nt.hip`, `libr4d/r4d_rowtopk_bf16.hip`)
+    - Enabled via `RADIANCE_DRAFT_HEAD_VOCAB=<N0[,N1]>|bal:<N_per_rank>` (off by default). Trims the 2-bit MTP draft head matvec to the hot vocabulary slice while preserving exact full-vocab target verification (`--draft-coupling on`).
+    - On 10-seed `T=0.6` A/B testing, `102400,16384` boosted English (`prose +8.9 tok/s`, `code +6.8 tok/s`) while lowering Japanese (`-11.1 tok/s`) because JP tokens sit higher in Qwen's 248K vocab. Kept **OFF by default** for mixed JP+EN serving; recommended as an opt-in booster for English/code-only deployments.
+
+## Environment Variables (Round 4 Controls)
+
+| Variable | Default | Description |
+|---|---|---|
+| `RADIANCE_MTP_TREE` | unset (`0`) | Set `1` to enable zero-sync tail-grafted serial MTP tree (`graft:root=1,d=2,w=2,bq=0.28,fq=0.45,gtree=0`). Custom params: `graft:w=2,d=2,bq=0.28,fq=0.45,gtree=0`. |
+| `RADIANCE_DRAFT_HEAD_VOCAB` | unset (full 248K) | Opt-in lossless hot-vocab MTP draft head slice (e.g. `102400,16384` for English/code-only speedup; leave unset for mixed JP+EN). |
+| `RADIANCE_SUFFIX_MIN_EXPECT` | `6.0` | Minimum expected accepted tokens for hybrid `--draft-suffix` to replace the MTP chain. |
+| `RADIANCE_MTP_M1` | `1` | Set `0` to disable zero-LDS `M==1` `mtp_enter` matvec for bit-exact stock draft-head regression checks. |
+
 ## Verification Proof
 
-- **Unit tests (100% pass)**:
+- **Unit tests (100% pass, 0 failures)**:
+  - `tests/advance_test`: 54,822 checks / 17 cases
+  - `tests/sched_test`: 560,909 checks / 293 cases
+  - `tests/ref_test`: 172,348 checks / 384 cases
   - `tests/config_test`: 3,645 checks / 81 cases
   - `tests/mtp_couple_plan_test`: 100 checks / 7 cases
-  - `tests/spechub_couple_test`: 100% pass
+  - `tests/spechub_couple_test`: 4,085,986 checks / 9 cases
   - `tests/spechub_device_test`: 4,456 checks / 7 cases (`couple_verify` private segment 144 B, `trav_verify` 0 B)
-  - `tests/mtp_rrs_test`: 37,626,911 checks / 27 cases (proves exact target distribution under adaptive depth + traversal verify)
-- **`r4d_selftest` (100% byte-identical / pass)**:
-  - `hc_read_e4m3`, `mtp_enter`, `attn_decode_h256_gqa12_bf16kv`, `attn_decode_gq_h256_gqa12_bf16kv`, `attn_decode_ghq_h256_gqa12_bf16kv`, `router_gemm_topk_scatter_bf16`, `gemm_w2a8_nt`, `gdn_conv_recurrent_update_had`, and 2-GPU `ar_oneshot_2rank_exact`, `ar_hc_write`, `ar_gather_hc_write` (including 20 µs late-push tests)
+  - `tests/mtp_rrs_test`: 37,626,902 checks / 27 cases (proves exact target distribution under adaptive depth + traversal verify + suffix chains)
+  - `tests/mtp_block_test`, `tests/spechub_accept_test`, `tests/spechub_cooperative_test`, `tests/spechub_dflash_couple_test`, `tests/spechub_wiring_test`, `tests/sample_test` (9,727 checks), `tests/shipped_plugins_test` (1,406 checks), `tests/r4d_ar_links_test`, `tests/abi_layout_test`, `tests/engine_quiet_test`
+- **`r4d_selftest` (18/18 suites 100% byte-identical / pass)**:
+  - `gdn_conv_recurrent_update_had`, `gdn_conv_recurrent_update_tree_k128_v128_bf16`, `gdn_conv_recurrent_update_had_tree_k128_v128_bf16`, `hc_read_e4m3`, `moe_gemm_iqr`, `attn_tree_decode_h256_gqa12_bf16kv`, `attn_tree_decode_h256_gqa6_bf16kv`, `attn_decode_h256_gqa12_bf16kv`, `attn_decode_gq_h256_gqa12_bf16kv`, `attn_decode_ghq_h256_gqa12_bf16kv`, `ngram_ids_i32`, `qsa_work_bf16`, `qsa_tail_store_bf16`, `router_gemm_topk_scatter_bf16`, `gemm_w2a8_nt`, and 2-GPU `ar_oneshot_2rank_exact`, `ar_hc_write`, `ar_gather_hc_write` (including 20 µs late-push tests)
 - **End-to-end parity**:
-  - Round 3 changes are **3/3 SHA-256 bit-identical** (`b4091360221c / b7d3c20fa1ba / 49c264ede8e2`) to Round 2 on greedy decode (`spec=9`) and byte-identical in `r4d_selftest`.
+  - **8/8 greedy SHA-256 bit-identical** between `off` and `final_prod` (`code: b4091360221c`, `prose: 75add69e4c64`, `jp: f0c1967a30d5`, `py_refactor: 633a31cf2f3d`, `json_copy: e21dd923840e`, `sustained_1024: 262dfe3130a2`, `long15k.r1: 9e45b49988da`, `long15k.r2: 766c992c49bc`).
+  - QSA exactness boundary crossing (`ctx 1982 → 2078` crossing `qsa_exact_to = 2051`) verified with `0` errors and bit-identical greedy SHA (`699557b768ce`).
   - `spec=0` trunk output is bit-identical to stock Radiance 2.4.0; `spec=3 fixed` with `RADIANCE_MTP_M1=0` is 3/3 SHA-256 bit-identical to stock Radiance 2.4.0.
 
 ## Tested & Rejected Approaches (Saved Here for Other R9700 Modders)
 
-The following ideas were benchmarked and intentionally **reverted** because they were flat or slower on 2× R9700:
+The following ideas were benchmarked and intentionally **reverted** or **kept off by default** because they were flat, slower, or language-skewed on 2× R9700:
+- **Multi-round synchronous serial MTP trees (`v1`/`v2`, 4.8–6.6 nodes, 3–4 rounds)**: on 512-expert top-10 MoE with 5.34 GiB cold experts in host RAM, each extra verify row costs `~300 µs`, tree verify/compact has a `~305–400 µs` fixed overhead, and any mid-step CPU-GPU sync stalls `issue_ahead` by `0.5–1.5 ms`. Lifted `jp` (`+13.8 tok/s`) but hurt `code`/`prose`; replaced by zero-sync `ADV_GRAFT` (`w=2`).
+- **2-sibling root graft (`w=3, bq=0.22, fq=0.52`) & mid-chain graft (`root=0, d=3`)**: 2 extra MoE rows (`+1,155 µs/graft`) nearly ate the acceptance gain (`+0.35 tok/s` vs `+1.53 tok/s` for 1-sibling `w=2, bq=0.28, fq=0.45`).
+- **Host pool / arena tweaks (`host-pool-mib: 18432`, `arena32`, `xprefetch` at `tp=2`)**: raising host-pool-mib or shrinking arena regressed decode by `-1.0..-2.8 tok/s`; `xprefetch` adds `+11 µs`/dispatch DMA overhead at `tp > 1`.
+- **`RADIANCE_DRAFT_HEAD_VOCAB=102400,16384` enabled by default**: wins `+6.8..+8.9 tok/s` on English/code but costs `-11.1 tok/s` on Japanese (higher token IDs in Qwen's 248K vocab). Kept opt-in.
+- **`draft-suffix-min-match: 8` without `suffix_streak` gate**: prompt-echoing in Japanese Q&A (`10` echoed prompt tokens) caused 1-shot false positives (`accepted=0`, `-13.5 tok/s`). Fixed by `min-match: 12` + `s.suffix_streak >= 1`.
+- **`draft-suffix-max > 9`**: breaks GDN `RU_CVT=10` fusion (`q_len <= 10`) across all 36 GDN layers; always keep `<= 9`.
 - `RU_CVT=16` in GDN recurrent update: `27.8 KiB` LDS dropped WGP occupancy 3→2 WG/WGP (`-2.5 tok/s`).
 - Un-staging `szg` + `ru_rebind` k/q re-reads in GDN recurrent update (`256→243` VGPR, `10→0` spills): added unhidden per-token global `zg` loads at `<1 WG/WGP` (`24` value heads on `32` WGPs), losing `-5.25 tok/s`.
 - Shrinking `hc_read_fused_kernel` (`M=1..8`) static LDS `6.4→0.3 KiB` to fit 3 WG/WGP (`62.4 KiB / 64 KiB` LDS): left only `2.5 KiB` free per WGP, blocking `r4dchain` co-residency of neighboring `ar_gather_hc_write` (`4.4 KiB`) and `moe_gu` (`8.7 KiB`) (`-0.71 tok/s`).
@@ -94,7 +143,7 @@ The following ideas were benchmarked and intentionally **reverted** because they
 - Tightening `nt` (`ar_reg_nt`) below `1024` in 2-rank AR register kernels: asymmetric SIMD wave distribution (`+36..69 µs` at depths 2–3).
 - `iqr_m16_rtb_kernel` (`KW=1/2, RTB=4` in `r4d_gemm_iqr.hip`): pre-chain `D::fetch` clogged `hc_up_w`'s quantize/rotate tail (`-15..-25 tok/s`).
 - Run-aligned 4-wave grid (`HC_ALIGN`) & `TPW=2` in `r4d_moe_iqr.hip`, `down_dec G=2/4` in `r4d_moe.hip`: pushed 3-row runs out of `dot_run` into WMMA+LDS (`-6.3 tok/s`) or raised VGPR pressure (`-1.4 tok/s`).
-- `draft-suffix: on` (SuffixDecoding): disabled GPU issue-ahead where Flash-Next MTP depth-9 already accepts ~8.9/9 (`-2.7 tok/s` greedy, `-70 tok/s` on verbatim class rewrite).
+- Stock `draft-suffix: on` (without Mod #5 2×-lookahead + `*rounds = 1` cap): ran and discarded 8–9 MTP draft rounds during verbatim copies (`-70 tok/s` vs Mod #5).
 - `draft-depth-lag: 0`: `+200..400 µs/step` slower at every depth (`-8.4 tok/s`).
 - `q_len <= 16` (`spec >= 10`) on MoE-512: increased distinct routed experts (`top_k=10/row`) and host-pool misses; `q_len <= 10` (`spec=8/9`) is the Pareto optimum.
 - Fused `attn_paged_gate_had_quant` *without* `r4dchain`: lost `-3.6 to -5.2 tok/s` until `r4dchain_attn_splitkv_combine[_vec]_gq` was added.
@@ -114,5 +163,8 @@ sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
 export RADIANCE_API_KEY="change-me"
 export HIP_VISIBLE_DEVICES=0,1
 export RADIANCE_HOME="$PWD/build/radiance_home"
+export RADIANCE_MTP_TREE=1
+# Optional English/code-only booster (leave unset for mixed JP+EN):
+# export RADIANCE_DRAFT_HEAD_VOCAB="102400,16384"
 ./build/bin/radiance --config configs/r9700-x2-flashnext-lossless.yaml
 ```
