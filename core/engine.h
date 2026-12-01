@@ -454,6 +454,8 @@ private:
                          std::vector<RadFileProfile>* out) const;
     int load_weights();
     void seal_base_weights();
+    void init_draft_head_shortlist();
+    void clear_draft_head_shortlist();
     /* After a page-in: every weight with a byte in `spans` (memory the page-in mapped back empty,
      * dev_page_refilled) is read from the container and laid out again at its current address,
      * through the load's sweep and relayout pool. */

@@ -5414,6 +5414,377 @@ int Engine::configure_kv() {
  * part, runs beside other engines'. */
 static std::mutex g_bringup_mu;
 
+
+/* ================================================================== draft-head hot-vocab shortlist */
+/* Compacts the 2-bit MTP draft head (mtp.draft_head.weight/scale) to a per-rank frequency/script-
+ * prioritised vocabulary subset (RADIANCE_DRAFT_HEAD_VOCAB, e.g. "32768" or "40960,16384") so the
+ * compacted weights fit inside RDNA4's 64 MiB Infinity Cache across serial draft rounds. Exact
+ * logit_rerank against lm_head and exact full-vocab RRS target verification keep output quality
+ * 100% lossless. */
+void Engine::clear_draft_head_shortlist() {
+    if (!reg_) return;
+    using ClearFn = void (*)(int);
+    ClearFn fn = nullptr;
+    for (const Plugin& pl : reg_->plugins()) {
+        if (!pl.handle) continue;
+        fn = reinterpret_cast<ClearFn>(dlsym(pl.handle, "r4d_clear_draft_head_shortlist"));
+        if (fn) break;
+    }
+    if (!fn) return;
+    for (const auto& r : ranks_)
+        if (r) fn(r->device);
+}
+
+void Engine::init_draft_head_shortlist() {
+    const char* env = std::getenv("RADIANCE_DRAFT_HEAD_VOCAB");
+    if (!env || !*env || !reg_ || !vocab_ || !vocab_->ready() || ranks_.empty()) return;
+
+    const bool balanced = (std::strncmp(env, "bal:", 4) == 0);
+    const char* spec = balanced ? (env + 4) : env;
+
+    std::vector<int> targets;
+    {
+        const char* cur = spec;
+        while (*cur) {
+            char* end = nullptr;
+            long v = std::strtol(cur, &end, 10);
+            if (end == cur) break;
+            targets.push_back((int)v);
+            while (*end == ' ' || *end == ',') ++end;
+            cur = end;
+        }
+    }
+    if (targets.empty()) return;
+    bool any_pos = false;
+    for (int v : targets) if (v > 0) any_pos = true;
+    if (!any_pos) return;
+
+    using SetFn = int (*)(int, const void*, const void*, int, int, int, const int*, int);
+    SetFn set_fn = nullptr;
+    for (const Plugin& pl : reg_->plugins()) {
+        if (!pl.handle) continue;
+        set_fn = reinterpret_cast<SetFn>(dlsym(pl.handle, "r4d_set_draft_head_shortlist"));
+        if (set_fn) break;
+    }
+    if (!set_fn) return;
+
+    Tokenizer tok;
+    if (tok.init(vocab_) != RAD_OK) return;
+    const int32_t n_vocab_tok = vocab_->n_tokens();
+
+    auto decode_utf8 = [](const std::string& str, bool& all_ascii, bool& has_kana,
+                          bool& has_cjk, int& n_cp) {
+        all_ascii = true;
+        has_kana  = false;
+        has_cjk   = false;
+        n_cp      = 0;
+        const unsigned char* b = reinterpret_cast<const unsigned char*>(str.data());
+        const size_t len = str.size();
+        size_t i = 0;
+        while (i < len) {
+            uint32_t cp = 0;
+            unsigned char c = b[i];
+            if (c < 0x80u) {
+                cp = c; ++i;
+            } else {
+                all_ascii = false;
+                if ((c & 0xE0u) == 0xC0u && i + 1 < len) {
+                    cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(b[i + 1] & 0x3Fu);
+                    i += 2;
+                } else if ((c & 0xF0u) == 0xE0u && i + 2 < len) {
+                    cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(b[i + 1] & 0x3Fu) << 6) |
+                         (uint32_t)(b[i + 2] & 0x3Fu);
+                    i += 3;
+                } else if ((c & 0xF8u) == 0xF0u && i + 3 < len) {
+                    cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(b[i + 1] & 0x3Fu) << 12) |
+                         ((uint32_t)(b[i + 2] & 0x3Fu) << 6) | (uint32_t)(b[i + 3] & 0x3Fu);
+                    i += 4;
+                } else {
+                    cp = 0xFFFDu; ++i;
+                }
+            }
+            ++n_cp;
+            if ((cp >= 0x3000u && cp <= 0x30FFu) || (cp >= 0xFF00u && cp <= 0xFFEFu) ||
+                (cp >= 0x2000u && cp <= 0x27FFu))
+                has_kana = true;
+            if ((cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu))
+                has_cjk = true;
+        }
+    };
+
+    if (balanced && ranks_.size() == 2) {
+        using PrebuiltFn = int (*)(int, const void*, const void*,
+                                   int, int, int, bool,
+                                   const void*, const void*, const int*, int);
+        PrebuiltFn prebuilt_fn = nullptr;
+        for (const Plugin& pl : reg_->plugins()) {
+            if (!pl.handle) continue;
+            prebuilt_fn = reinterpret_cast<PrebuiltFn>(dlsym(pl.handle, "r4d_set_draft_head_shortlist_prebuilt"));
+            if (prebuilt_fn) break;
+        }
+        if (prebuilt_fn) {
+            void *wq_ptrs[2] = {}, *ws_ptrs[2] = {};
+            int64_t full_Ns[2] = {}, Ks[2] = {}, voffs[2] = {};
+            bool ok = true;
+            for (int ri = 0; ri < 2; ++ri) {
+                Rank& r = *ranks_[ri];
+                const Program& prog = r.program;
+                rad_weight w_dh = 0, w_dhs = 0;
+                for (size_t wi = 1; wi < prog.weights.size(); ++wi) {
+                    const WeightInfo& w = prog.weights[wi];
+                    if (w.name == "mtp.draft_head.weight") {
+                        w_dh = (rad_weight)wi;
+                        full_Ns[ri] = w.stored_shape[0];
+                        Ks[ri]      = w.stored_shape[1];
+                    } else if (w.name == "mtp.draft_head.scale") {
+                        w_dhs = (rad_weight)wi;
+                    }
+                }
+                voffs[ri] = (int64_t)r.index * full_Ns[ri];
+                for (const OpInfo& oi : prog.ops) {
+                    if (oi.op != "row_topk") continue;
+                    long long pn = 0, po = 0;
+                    if (!oi.base.get_i("N", &pn) || pn != full_Ns[ri]) continue;
+                    if (oi.base.get_i("vocab_off", &po)) voffs[ri] = (int64_t)po;
+                    break;
+                }
+                if (!w_dh || !w_dhs || full_Ns[ri] <= 0 || Ks[ri] <= 0) { ok = false; break; }
+                wq_ptrs[ri] = r.ctx.weight_ptr(w_dh);
+                ws_ptrs[ri] = r.ctx.weight_ptr(w_dhs);
+                if (!wq_ptrs[ri] || !ws_ptrs[ri]) { ok = false; break; }
+            }
+            if (ok && full_Ns[0] == full_Ns[1] && Ks[0] == Ks[1] && voffs[0] == 0 && voffs[1] == full_Ns[0]) {
+                const int64_t full_N = full_Ns[0];
+                const int64_t total_V = 2 * full_N;
+                int n_per_rank = (int)std::min<int64_t>(targets[0], full_N);
+                n_per_rank = (n_per_rank / 16) * 16;
+                const int n_total = 2 * n_per_rank;
+                if (n_per_rank > 0 && n_per_rank < full_N) {
+                    struct ScoredG { uint64_t key; int32_t gid; };
+                    std::vector<ScoredG> scored;
+                    scored.reserve((size_t)total_V);
+                    uint32_t r0_en_ord = 0, cjk_ord = 0, r1_asc_ord = 0, other_ord = 0;
+                    for (int32_t gid = 0; gid < (int32_t)total_V; ++gid) {
+                        uint32_t tier = 6, sub = (uint32_t)gid;
+                        if (gid < n_vocab_tok) {
+                            const uint8_t ty = vocab_->type(gid);
+                            if (ty == RAD_TT_CONTROL || ty == RAD_TT_USER_DEFINED || vocab_->is_eog(gid)) {
+                                tier = 0; sub = (uint32_t)gid;
+                            } else if (gid < 256 || vocab_->token_byte(gid) >= 0) {
+                                tier = 1; sub = (uint32_t)gid;
+                            } else {
+                                const std::string piece = tok.piece(gid, false);
+                                bool all_ascii = true, has_kana = false, has_cjk = false;
+                                int n_cp = 0;
+                                decode_utf8(piece, all_ascii, has_kana, has_cjk, n_cp);
+                                if (has_kana) {
+                                    tier = 2; sub = (uint32_t)gid;
+                                } else if (has_cjk && n_cp == 1) {
+                                    tier = 3; sub = (uint32_t)gid;
+                                } else if (has_cjk && gid >= 245000) {
+                                    tier = 3; sub = 0x100000u + (uint32_t)gid;
+                                } else if (gid < full_N && !has_cjk) {
+                                    /* All rank-0 English/code/typography tokens in BPE merge order. */
+                                    tier = 4; sub = r0_en_ord++;
+                                } else if (has_cjk) {
+                                    tier = 5; sub = cjk_ord++;
+                                } else if (all_ascii) {
+                                    tier = 5; sub = 0x100000u + r1_asc_ord++;
+                                } else {
+                                    tier = 6; sub = other_ord++;
+                                }
+                            }
+                        } else {
+                            tier = 7; sub = (uint32_t)gid;
+                        }
+                        scored.push_back({((uint64_t)tier << 32) | (uint64_t)sub, gid});
+                    }
+                    std::nth_element(scored.begin(), scored.begin() + n_total, scored.end(),
+                                     [](const ScoredG& a, const ScoredG& b) { return a.key < b.key; });
+                    std::vector<int> all_hot((size_t)n_total);
+                    for (int i = 0; i < n_total; ++i) all_hot[(size_t)i] = scored[(size_t)i].gid;
+                    std::sort(all_hot.begin(), all_hot.end());
+                    std::vector<int> h0, h1;
+                    h0.reserve((size_t)n_per_rank);
+                    h1.reserve((size_t)n_per_rank);
+                    for (int i = 0; i < n_total; ++i) {
+                        if ((i & 1) == 0) h0.push_back(all_hot[(size_t)i]);
+                        else              h1.push_back(all_hot[(size_t)i]);
+                    }
+                    const size_t full_wq_b = (size_t)full_N * (size_t)Ks[0] / 4u;
+                    const size_t full_ws_b = (size_t)full_N * (size_t)(Ks[0] / 128) * 4u;
+                    const size_t hot_wq_b  = (size_t)n_per_rank * (size_t)Ks[0] / 4u;
+                    const size_t hot_ws_b  = (size_t)n_per_rank * (size_t)(Ks[0] / 128) * 4u;
+                    auto* p_wq0 = (uint8_t*)rad_dev_alloc(full_wq_b, RAD_MEM_HOST_PINNED);
+                    auto* p_ws0 = (uint32_t*)rad_dev_alloc(full_ws_b, RAD_MEM_HOST_PINNED);
+                    auto* p_wq1 = (uint8_t*)rad_dev_alloc(full_wq_b, RAD_MEM_HOST_PINNED);
+                    auto* p_ws1 = (uint32_t*)rad_dev_alloc(full_ws_b, RAD_MEM_HOST_PINNED);
+                    int rc0 = RAD_E_NOMEM, rc1 = RAD_E_NOMEM;
+                    if (p_wq0 && p_ws0 && p_wq1 && p_ws1) {
+                        bool d2h_ok = true;
+                        if (rad_dev_set(ranks_[0]->device) != RAD_OK ||
+                            rad_memcpy_async(p_wq0, wq_ptrs[0], (int64_t)full_wq_b, ranks_[0]->ctx.stream()) != RAD_OK ||
+                            rad_memcpy_async(p_ws0, ws_ptrs[0], (int64_t)full_ws_b, ranks_[0]->ctx.stream()) != RAD_OK ||
+                            rad_stream_sync(ranks_[0]->ctx.stream()) != RAD_OK) d2h_ok = false;
+                        if (d2h_ok && (rad_dev_set(ranks_[1]->device) != RAD_OK ||
+                            rad_memcpy_async(p_wq1, wq_ptrs[1], (int64_t)full_wq_b, ranks_[1]->ctx.stream()) != RAD_OK ||
+                            rad_memcpy_async(p_ws1, ws_ptrs[1], (int64_t)full_ws_b, ranks_[1]->ctx.stream()) != RAD_OK ||
+                            rad_stream_sync(ranks_[1]->ctx.stream()) != RAD_OK)) d2h_ok = false;
+                        if (d2h_ok) {
+                            std::vector<uint8_t>  out_wq(hot_wq_b);
+                            std::vector<uint32_t> out_ws(hot_ws_b / 4u);
+                            const size_t kpb = (size_t)(Ks[0] / 128);
+                            auto pack_host = [&](const std::vector<int>& gids) {
+                                for (int dst = 0; dst < n_per_rank; ++dst) {
+                                    const int gid = gids[(size_t)dst];
+                                    const bool in1 = (gid >= full_N);
+                                    const size_t src = (size_t)(in1 ? (gid - full_N) : gid);
+                                    const uint8_t*  sq = in1 ? p_wq1 : p_wq0;
+                                    const uint32_t* ss = in1 ? p_ws1 : p_ws0;
+                                    const size_t dt = (size_t)(dst >> 4), dr = (size_t)(dst & 15);
+                                    const size_t st = src >> 4, sr = src & 15;
+                                    for (size_t kb = 0; kb < kpb; ++kb) {
+                                        const size_t d16 = ((dt * kpb + kb) * 32u + dr) * 16u;
+                                        const size_t s16 = ((st * kpb + kb) * 32u + sr) * 16u;
+                                        std::memcpy(out_wq.data() + d16, sq + s16, 16u);
+                                        std::memcpy(out_wq.data() + d16 + 16u * 16u, sq + s16 + 16u * 16u, 16u);
+                                        out_ws[(dt * kpb + kb) * 16u + dr] = ss[(st * kpb + kb) * 16u + sr];
+                                    }
+                                }
+                            };
+                            pack_host(h0);
+                            rc0 = prebuilt_fn(ranks_[0]->device, wq_ptrs[0], ws_ptrs[0],
+                                              (int)Ks[0], (int)full_N, (int)voffs[0], true,
+                                              out_wq.data(), out_ws.data(), h0.data(), n_per_rank);
+                            pack_host(h1);
+                            rc1 = prebuilt_fn(ranks_[1]->device, wq_ptrs[1], ws_ptrs[1],
+                                              (int)Ks[1], (int)full_N, (int)voffs[1], true,
+                                              out_wq.data(), out_ws.data(), h1.data(), n_per_rank);
+                        }
+                    }
+                    if (p_wq0) rad_dev_free(p_wq0, RAD_MEM_HOST_PINNED);
+                    if (p_ws0) rad_dev_free(p_ws0, RAD_MEM_HOST_PINNED);
+                    if (p_wq1) rad_dev_free(p_wq1, RAD_MEM_HOST_PINNED);
+                    if (p_ws1) rad_dev_free(p_ws1, RAD_MEM_HOST_PINNED);
+                    if (rc0 == RAD_OK && rc1 == RAD_OK) {
+                        const double mib = (double)((size_t)n_per_rank * (size_t)Ks[0] / 4u) / (1024.0 * 1024.0);
+                        RAD_INFO("draft head cross-rank balanced shortlist active: %d global hot tokens "
+                                 "(%d/rank, %.1f%% of %lld, %.2f MiB/rank, cache=%s)",
+                                 n_total, n_per_rank, 100.0 * (double)n_total / (double)total_V,
+                                 (long long)total_V, mib, mib <= 42.0 ? "InfinityCache" : "HBM");
+                        (void)rad_dev_set(ranks_[0]->device);
+                        return;
+                    }
+                    RAD_WARN("draft head cross-rank shortlist failed (rc0=%d rc1=%d); clearing", rc0, rc1);
+                    clear_draft_head_shortlist();
+                }
+            }
+        }
+    }
+
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Rank& r = *ranks_[ri];
+        const int want_raw = targets[std::min(ri, targets.size() - 1)];
+        if (want_raw <= 0) continue;
+
+        const Program& prog = r.program;
+        rad_weight w_dh = 0, w_dhs = 0;
+        int64_t full_N = 0, K = 0;
+        for (size_t wi = 1; wi < prog.weights.size(); ++wi) {
+            const WeightInfo& w = prog.weights[wi];
+            if (w.name == "mtp.draft_head.weight") {
+                w_dh   = (rad_weight)wi;
+                full_N = w.stored_shape[0];
+                K      = w.stored_shape[1];
+            } else if (w.name == "mtp.draft_head.scale") {
+                w_dhs = (rad_weight)wi;
+            }
+        }
+        if (!w_dh || !w_dhs || full_N <= 0 || K <= 0) continue;
+
+        int64_t vocab_off = (int64_t)r.index * full_N;
+        for (const OpInfo& oi : prog.ops) {
+            if (oi.op != "row_topk") continue;
+            long long pn = 0, po = 0;
+            if (!oi.base.get_i("N", &pn) || pn != full_N) continue;
+            if (oi.base.get_i("vocab_off", &po)) vocab_off = (int64_t)po;
+            break;
+        }
+
+        int n_hot = (int)std::min<int64_t>(want_raw, full_N);
+        n_hot = (n_hot / 16) * 16;
+        if (n_hot <= 0 || n_hot >= full_N) continue;
+
+        void* wq_ptr = r.ctx.weight_ptr(w_dh);
+        void* ws_ptr = r.ctx.weight_ptr(w_dhs);
+        if (!wq_ptr || !ws_ptr) continue;
+
+        struct Scored { uint64_t key; int32_t loc; };
+        std::vector<Scored> scored;
+        scored.reserve((size_t)full_N);
+        uint32_t ascii_ord = 0, cjk_ord = 0, other_ord = 0;
+        const bool is_rank0 = (vocab_off == 0);
+        for (int32_t loc = 0; loc < (int32_t)full_N; ++loc) {
+            const int32_t gid = (int32_t)(vocab_off + loc);
+            uint32_t tier = 5;
+            uint32_t sub  = (uint32_t)loc;
+            if (gid >= 0 && gid < n_vocab_tok) {
+                const uint8_t ty = vocab_->type(gid);
+                if (ty == RAD_TT_CONTROL || ty == RAD_TT_USER_DEFINED || vocab_->is_eog(gid)) {
+                    tier = 0; sub = (uint32_t)loc;
+                } else if (gid < 256 || vocab_->token_byte(gid) >= 0) {
+                    tier = 1; sub = (uint32_t)loc;
+                } else {
+                    const std::string piece = tok.piece(gid, false);
+                    bool all_ascii = true, has_kana = false, has_cjk = false;
+                    int n_cp = 0;
+                    decode_utf8(piece, all_ascii, has_kana, has_cjk, n_cp);
+                    if (has_kana) {
+                        tier = 2; sub = (uint32_t)loc;
+                    } else if (has_cjk && n_cp == 1) {
+                        tier = 3; sub = (uint32_t)loc;
+                    } else if (!is_rank0 && has_cjk && gid >= 245000) {
+                        /* Qwen3.8 places Japanese 2-char Kanji compounds at the high end of rank 1. */
+                        tier = 3; sub = 0x100000u + (uint32_t)loc;
+                    } else if (is_rank0 && !has_cjk) {
+                        /* On rank 0 keep all English/code/typography BPE tokens in merge order first. */
+                        tier = 4; sub = ascii_ord++;
+                    } else if (has_cjk) {
+                        tier = is_rank0 ? 5 : 4;
+                        sub = cjk_ord++;
+                    } else if (all_ascii) {
+                        tier = 4; sub = 0x100000u + ascii_ord++;
+                    } else {
+                        tier = 5; sub = other_ord++;
+                    }
+                }
+            } else {
+                tier = 6; sub = (uint32_t)loc;
+            }
+            scored.push_back({((uint64_t)tier << 32) | (uint64_t)sub, loc});
+        }
+        std::nth_element(scored.begin(), scored.begin() + n_hot, scored.end(),
+                         [](const Scored& a, const Scored& b) { return a.key < b.key; });
+        std::vector<int> hot_local((size_t)n_hot);
+        for (int i = 0; i < n_hot; ++i) hot_local[(size_t)i] = scored[(size_t)i].loc;
+        std::sort(hot_local.begin(), hot_local.end());
+
+        const int rc = set_fn(r.device, wq_ptr, ws_ptr, (int)K, (int)full_N, (int)vocab_off,
+                              hot_local.data(), n_hot);
+        if (rc == RAD_OK) {
+            const double mib = (double)((size_t)n_hot * (size_t)K / 4u) / (1024.0 * 1024.0);
+            RAD_INFO("rank %d: draft head shortlist active: %d / %lld rows (%.1f%%, %.2f MiB, "
+                     "vocab_off=%lld, cache=%s)",
+                     r.index, n_hot, (long long)full_N, 100.0 * (double)n_hot / (double)full_N,
+                     mib, (long long)vocab_off, mib <= 42.0 ? "InfinityCache" : "HBM");
+        } else {
+            RAD_WARN("rank %d: draft head shortlist failed (%s); keeping full %lld rows",
+                     r.index, rad_strerror(rc), (long long)full_N);
+        }
+    }
+    if (!ranks_.empty()) (void)rad_dev_set(ranks_[0]->device);
+}
+
 void Engine::seal_base_weights() {
     /* Base weights remain reconstructible from their container. Runtime adapter factors
      * and slot tables occupy the separate persistent arena; that mutable arena keeps its
@@ -6107,6 +6478,7 @@ int Engine::start() {
             RAD_INFO("card %d settled at %s free, against %s",
                      r->device, humanb(got).c_str(), asked.c_str());
     }
+    init_draft_head_shortlist();
     seal_base_weights();
     /* Bringup done: everything this engine loads is loaded. From here the stuck-exit watchdog
      * treats a device that advances nothing as a hang; before here it treats it as a slow load

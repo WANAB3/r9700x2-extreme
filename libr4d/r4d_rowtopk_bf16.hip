@@ -50,6 +50,7 @@
 #include "r4d_lm_row.h"
 #include "r4d_chain.h"
 #include "r4d_iqr.h"
+#include "r4d_draft_shortlist.h"
 #include <hip/hip_bf16.h>
 #include <cstdint>
 
@@ -213,7 +214,7 @@ __global__ __launch_bounds__(R4D_TOPK_WAVE * R4D_TOPK_WPB) void r4dchain_rowtopk
 template <int PT>
 __device__ __forceinline__ void r4d_rowtopk_stage2_body(
     const unsigned long long* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
-    float* __restrict__ OP, int off, int R, int n) {
+    float* __restrict__ OP, const int* __restrict__ lut, int off, int R, int n) {
   const int m = blockIdx.x;
   const int lane = threadIdx.x;
 
@@ -242,11 +243,13 @@ __device__ __forceinline__ void r4d_rowtopk_stage2_body(
     if (lane == 0) {
       // A zero key is an empty slot, not a real column.
       const float v = w ? tk_val(w) : -INFINITY;
+      const int raw_col = w ? (int)tk_idx(w) : 0;
+      const int col = (w && lut) ? lut[raw_col] : raw_col;
       OV[(size_t)m * R + r] = v;
-      OI[(size_t)m * R + r] = w ? (int)tk_idx(w) + off : 0;
+      OI[(size_t)m * R + r] = w ? col + off : 0;
       if (OP) {
         float* const q = OP + ((size_t)m * R + r) * 2;
-        const int id = w ? (int)tk_idx(w) + off : -1;
+        const int id = w ? col + off : -1;
         __builtin_memcpy(q, &id, sizeof(int));
         q[1] = v;
       }
@@ -256,15 +259,15 @@ __device__ __forceinline__ void r4d_rowtopk_stage2_body(
 template <int PT>
 __global__ __launch_bounds__(R4D_TOPK_WAVE) void r4d_rowtopk_stage2_kernel(
     const unsigned long long* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
-    float* __restrict__ OP, int off, int R, int n) {
-    r4d_rowtopk_stage2_body<PT>(P, OV, OI, OP, off, R, n);
+    float* __restrict__ OP, const int* __restrict__ lut, int off, int R, int n) {
+    r4d_rowtopk_stage2_body<PT>(P, OV, OI, OP, lut, off, R, n);
 }
 template <int PT>
 __global__ __launch_bounds__(R4D_TOPK_WAVE) void r4dchain_rowtopk_stage2(
     const unsigned long long* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
-    float* __restrict__ OP, int off, int R, int n) {
+    float* __restrict__ OP, const int* __restrict__ lut, int off, int R, int n) {
     r4d_chain_wait_vec();
-    r4d_rowtopk_stage2_body<PT>(P, OV, OI, OP, off, R, n);
+    r4d_rowtopk_stage2_body<PT>(P, OV, OI, OP, lut, off, R, n);
     r4d_chain_done();
 }
 
@@ -286,7 +289,8 @@ int r4d_rowtopk_bf16_chunks(int N, int NCH) {
 // so ranks can agree on a global top-R without gathering the plane.
 static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi, long outp,
                                      int M, int N, int R, int RC, int NCH, int PT1, int off,
-                                     RadStream stream, bool chain = false) {
+                                     RadStream stream, bool chain = false,
+                                     const int* lut = nullptr) {
   int emit_rc = RAD_OK;
   // R <= PT2 is what makes stage 2 exact for any candidates; a real limit, so checked, not
   // clamped.
@@ -313,7 +317,7 @@ static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi,
                                                : r4d_rowtopk_stage2_kernel<PT>), dim3(M),         \
                                dim3(R4D_TOPK_WAVE), 0,                                             \
                                (const unsigned long long*)partial, (float*)outv, (int*)outi,      \
-                               (float*)outp, off, R, nch * RC)
+                               (float*)outp, lut, off, R, nch * RC)
   const int rc2 = R <= 8 ? R4D_TK_S2(8) : R <= 16 ? R4D_TK_S2(16) : R4D_TK_S2(R4D_TOPK_PT2);
 #undef R4D_TK_S2
   return rc2;
@@ -668,11 +672,30 @@ extern "C" int r4d_rad_rowtopk(const RadArgs* a, RadStream stream) {
         if (r4d_numel(pairs) < M * R * 2) return R4D_NO(RAD_E_SHAPE);
     }
 
+    int N_eff = (int)N;
+    int NCH_eff = NCH;
+    int off_eff = (int)off;
+    const int* lut = nullptr;
+    {
+        int dev = 0;
+        if (hipGetDevice(&dev) == hipSuccess) {
+            const R4dDraftShortlist* sl = r4d_draft_shortlist_slot(dev);
+            if (sl && sl->n_hot > 0 && (int)N == sl->full_N && (int)off == sl->vocab_off) {
+                N_eff = sl->n_hot;
+                lut   = sl->hot_lut;
+                if (sl->global_ids) off_eff = 0;
+                int scaled = (int)(((long long)NCH * (long long)N_eff + (long long)N - 1) / (long long)N);
+                if (scaled < 1) scaled = 1;
+                if (r4d_rowtopk_bf16_chunks(N_eff, scaled) <= nch) NCH_eff = scaled;
+            }
+        }
+    }
     /* The chained forms at decode heights, where the row resolved with `chain`. */
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return rowtopk_bf16_sharded_emit(r4d_addr(x), (long)(uintptr_t)a->scratch, r4d_addr(val),
                                      r4d_addr(idx), pairs ? r4d_addr(pairs) : 0,
-                                     (int)M, (int)N, (int)R, RC, NCH, PT1, (int)off, stream, ch);
+                                     (int)M, N_eff, (int)R, RC, NCH_eff, PT1, off_eff, stream, ch,
+                                     lut);
 }
 
 /* ------------------------------------------------------------------ row_topk_merge

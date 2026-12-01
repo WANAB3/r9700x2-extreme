@@ -466,6 +466,11 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         if (q2) last = op_dmerge ? op_dmerge : op_drerank ? op_drerank : op_dtopk;
         if (op_couple[0]) last = op_couple[depth - 1];
         if (rad_op_reads(b, last, &w.hin, 1) < 0) return RAD_E_INVAL;
+        if (q2 && op_dmerge && op_drerank && w.hout) {
+            /* Keep w.hout live through op_dmerge so cross-rank balanced shortlist can run
+             * gather->merge->rerank->gather->merge without aliasing w.dgath onto w.hout. */
+            if (rad_op_reads(b, op_dmerge, &w.hout, 1) < 0) return RAD_E_INVAL;
+        }
     }
     return RAD_OK;
 }
@@ -594,14 +599,30 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_dlogits, L, brows(w.dq, L), brows(w.ds, L), RAD_W(w_dh), RAD_W(w_dhs),
                     brows(w.dlog, L), RAD_B(w.dsum), RAD_NONE);
         if (op_dmerge) {
+            static const bool cross_bal = [] {
+                const char* e = std::getenv("RADIANCE_DRAFT_HEAD_VOCAB");
+                return e && std::strncmp(e, "bal:", 4) == 0;
+            }();
             RAD_ISSUE_N(c, op_dtopk, L, brows(w.dlog, L), brows(w.didx, L), brows(w.dval, L),
                         brows(w.dpair, L));
-            /* In place over all three, so the gather and merge carry exact values. */
-            if (op_drerank)
+            if (cross_bal && op_drerank) {
+                /* Cross-rank 50/50 balanced hot-vocab draft head: gather coarse top-8 from both
+                 * halves, merge to global coarse top-8, rescore owned ids against exact lm_head
+                 * (unowned ids become -1 pads), gather exact pairs, merge to exact global top-8. */
+                RAD_ISSUE(c, op_dgather, brows(w.dpair, L), brows(w.dgath, L));
+                RAD_ISSUE_N(c, op_dmerge, L, brows(w.dgath, L), brows(w.didx, L), brows(w.dval, L));
                 RAD_ISSUE_N(c, op_drerank, L, brows(w.hout, L), RAD_W(w_lm), brows(w.didx, L),
                             brows(w.didx, L), brows(w.dval, L), brows(w.dpair, L));
-            RAD_ISSUE(c, op_dgather, brows(w.dpair, L), brows(w.dgath, L));
-            RAD_ISSUE_N(c, op_dmerge, L, brows(w.dgath, L), brows(w.didx, L), brows(w.dval, L));
+                RAD_ISSUE(c, op_dgather, brows(w.dpair, L), brows(w.dgath, L));
+                RAD_ISSUE_N(c, op_dmerge, L, brows(w.dgath, L), brows(w.didx, L), brows(w.dval, L));
+            } else {
+                /* In place over all three, so the gather and merge carry exact values. */
+                if (op_drerank)
+                    RAD_ISSUE_N(c, op_drerank, L, brows(w.hout, L), RAD_W(w_lm), brows(w.didx, L),
+                                brows(w.didx, L), brows(w.dval, L), brows(w.dpair, L));
+                RAD_ISSUE(c, op_dgather, brows(w.dpair, L), brows(w.dgath, L));
+                RAD_ISSUE_N(c, op_dmerge, L, brows(w.dgath, L), brows(w.didx, L), brows(w.dval, L));
+            }
         } else {
             RAD_ISSUE_N(c, op_dtopk, L, brows(w.dlog, L), brows(w.didx, L), brows(w.dval, L),
                         RAD_NONE);   /* the `pairs` slot, absent: operands are positional */

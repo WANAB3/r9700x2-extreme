@@ -31,6 +31,8 @@
 #include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_gdn_wmma.h"
+#include "r4d_draft_shortlist.h"
+#include <mutex>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
@@ -343,12 +345,14 @@ void r4d_gemm_w2a8_nt_m1_kernel(
 }
 
 static bool gemm_w2a8_nt_m1_try(long a, long ascale, long wq, long ws, long asum, long c,
-                                int M, int K, int N, long stream, bool chain) {
+                                int M, int K, int N, long stream, bool chain,
+                                bool force_cached = false) {
   if (M != 1 || (K % R4D_GEMM_W2A8_GROUP) != 0) return false;
-  static const int mode = [] {
+  static const int env_mode = [] {
     const char* e = std::getenv("R4D_W2A8_M1");
-    return (e && *e) ? std::atoi(e) : 7;
+    return (e && *e) ? std::atoi(e) : -1;
   }();
+  const int mode = (env_mode >= 0) ? env_mode : (force_cached ? 4 : 7);
   if (mode <= 0) return false;
   // Modes:
   //  1: WV=4, NPW=2, NT=false (uses 64MB Infinity Cache across serial draft rounds!)
@@ -392,7 +396,7 @@ static bool gemm_w2a8_nt_m1_try(long a, long ascale, long wq, long ws, long asum
 
 static void gemm_w2a8_nt_emit(long a, long ascale, long wq, long ws, long asum, long c,
                               int M, int K, int N, int WV, int SK, int MB, int NPW, int NT,
-                              long stream, bool chain) {
+                              long stream, bool chain, bool force_cached = false) {
   if (M < 1) throw std::runtime_error("r4d gemm_w2a8_nt: M must be >= 1");
   if (N % 16) throw std::runtime_error("r4d gemm_w2a8_nt: N must be a multiple of 16");
   if (K % (SK * R4D_GEMM_W2A8_GROUP))
@@ -405,7 +409,8 @@ static void gemm_w2a8_nt_emit(long a, long ascale, long wq, long ws, long asum, 
   if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_w2a8_nt: MB must be 1..4");
   if (NPW != 1 && NPW != 2 && NPW != 4)
     throw std::runtime_error("r4d gemm_w2a8_nt: NPW must be 1, 2 or 4");
-  if (gemm_w2a8_nt_m1_try(a, ascale, wq, ws, asum, c, M, K, N, stream, chain)) return;
+  if (gemm_w2a8_nt_m1_try(a, ascale, wq, ws, asum, c, M, K, N, stream, chain, force_cached)) return;
+  if (force_cached) NT = 0;
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
   dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
@@ -465,11 +470,172 @@ extern "C" int r4d_rad_gemm_w2a8(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     if (c.mb < 1 || c.mb > 4) return R4D_NO(RAD_E_SHAPE);
     if (c.npw != 1 && c.npw != 2 && c.npw != 4) return R4D_NO(RAD_E_SHAPE);
+    long wq_addr = r4d_addr(g.b);
+    long ws_addr = r4d_addr(g.bscale);
+    int  N_eff   = (int)g.N;
+    bool force_cached = false;
+    {
+        int dev = 0;
+        if (hipGetDevice(&dev) == hipSuccess) {
+            const R4dDraftShortlist* sl = r4d_draft_shortlist_slot(dev);
+            if (sl && sl->n_hot > 0 && sl->orig_wq == g.b->data && sl->orig_ws == g.bscale->data &&
+                (int)g.N == sl->full_N && (int)g.K == sl->K) {
+                wq_addr = (long)(uintptr_t)sl->hot_wq;
+                ws_addr = (long)(uintptr_t)sl->hot_ws;
+                N_eff   = sl->n_hot;
+                force_cached = ((size_t)N_eff * (size_t)g.K / 4u) <= (42u << 20);
+            }
+        }
+    }
     R4D_TRY("gemm_w2a8_nt",
-        gemm_w2a8_nt_emit(r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale),
+        gemm_w2a8_nt_emit(r4d_addr(g.a), r4d_addr(g.ascale), wq_addr, ws_addr,
                           r4d_addr(g.asum), r4d_addr(g.y),
-                          (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb, c.npw, c.nt,
-                          (long)(uintptr_t)s, r4d_geti_or(a, "chain", 0) != 0 && g.M <= 64));
+                          (int)g.M, (int)g.K, N_eff, c.wv, c.sk, c.mb, c.npw, c.nt,
+                          (long)(uintptr_t)s, r4d_geti_or(a, "chain", 0) != 0 && g.M <= 64,
+                          force_cached));
     return RAD_OK;
 }
 
+// ============================================================== hot-vocabulary shortlist compaction
+namespace {
+constexpr int kR4dShortlistDevs = 16;
+R4dDraftShortlist g_shortlist[kR4dShortlistDevs];
+std::mutex        g_shortlist_mu;
+
+__global__ void r4d_w2a8_compact_rows_kernel(
+    const uint4v* __restrict__ src_wq, const unsigned* __restrict__ src_ws,
+    uint4v* __restrict__ dst_wq, unsigned* __restrict__ dst_ws,
+    const int* __restrict__ lut, int n_hot, int kpb) {
+  const int dst = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (dst >= n_hot) return;
+  const int src = lut[dst];
+  const size_t dst_t = (size_t)(dst >> 4), dst_r = (size_t)(dst & 15);
+  const size_t src_t = (size_t)(src >> 4), src_r = (size_t)(src & 15);
+  for (int kb = 0; kb < kpb; ++kb) {
+    const size_t ds = (dst_t * (size_t)kpb + (size_t)kb) * 32u + dst_r;
+    const size_t ss = (src_t * (size_t)kpb + (size_t)kb) * 32u + src_r;
+    dst_wq[ds]      = src_wq[ss];
+    dst_wq[ds + 16] = src_wq[ss + 16];
+    dst_ws[(dst_t * (size_t)kpb + (size_t)kb) * 16u + dst_r] =
+        src_ws[(src_t * (size_t)kpb + (size_t)kb) * 16u + src_r];
+  }
+}
+
+void shortlist_free_locked(R4dDraftShortlist& sl) {
+  if (sl.hot_wq)  { (void)hipFree(sl.hot_wq);  sl.hot_wq  = nullptr; }
+  if (sl.hot_ws)  { (void)hipFree(sl.hot_ws);  sl.hot_ws  = nullptr; }
+  if (sl.hot_lut) { (void)hipFree(sl.hot_lut); sl.hot_lut = nullptr; }
+  sl = R4dDraftShortlist{};
+}
+} // namespace
+
+R4dDraftShortlist* r4d_draft_shortlist_slot(int dev) {
+  if (dev < 0 || dev >= kR4dShortlistDevs) return nullptr;
+  return &g_shortlist[dev];
+}
+
+extern "C" void r4d_clear_draft_head_shortlist(int dev) {
+  if (dev < 0 || dev >= kR4dShortlistDevs) return;
+  std::lock_guard<std::mutex> lk(g_shortlist_mu);
+  int prev = 0;
+  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  if (hipSetDevice(dev) == hipSuccess) shortlist_free_locked(g_shortlist[dev]);
+  if (have_prev) (void)hipSetDevice(prev);
+}
+
+extern "C" int r4d_set_draft_head_shortlist(int dev, const void* wq, const void* ws,
+                                            int K, int full_N, int vocab_off,
+                                            const int* hot_local, int n_hot) {
+  if (dev < 0 || dev >= kR4dShortlistDevs || !wq || !ws || !hot_local) return RAD_E_INVAL;
+  if (K <= 0 || (K % R4D_GEMM_W2A8_KPB) != 0) return RAD_E_SHAPE;
+  if (full_N <= 0 || n_hot <= 0 || n_hot > full_N || (n_hot % 16) != 0) return RAD_E_SHAPE;
+  for (int i = 0; i < n_hot; ++i) {
+    if (hot_local[i] < 0 || hot_local[i] >= full_N) return RAD_E_INVAL;
+    if (i > 0 && hot_local[i] <= hot_local[i - 1]) return RAD_E_INVAL;
+  }
+  std::lock_guard<std::mutex> lk(g_shortlist_mu);
+  int prev = 0;
+  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  if (hipSetDevice(dev) != hipSuccess) return RAD_E_DEVICE;
+  R4dDraftShortlist& sl = g_shortlist[dev];
+  shortlist_free_locked(sl);
+
+  const size_t wq_bytes  = (size_t)n_hot * (size_t)K / 4u;
+  const size_t ws_bytes  = (size_t)n_hot * (size_t)(K / R4D_GEMM_W2A8_GROUP) * sizeof(unsigned);
+  const size_t lut_bytes = (size_t)n_hot * sizeof(int);
+  if (hipMalloc(&sl.hot_wq, wq_bytes) != hipSuccess ||
+      hipMalloc(&sl.hot_ws, ws_bytes) != hipSuccess ||
+      hipMalloc(&sl.hot_lut, lut_bytes) != hipSuccess) {
+    shortlist_free_locked(sl);
+    if (have_prev) (void)hipSetDevice(prev);
+    return RAD_E_NOMEM;
+  }
+  if (hipMemcpy(sl.hot_lut, hot_local, lut_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+    shortlist_free_locked(sl);
+    if (have_prev) (void)hipSetDevice(prev);
+    return RAD_E_DEVICE;
+  }
+  const int kpb = K / R4D_GEMM_W2A8_KPB;
+  hipLaunchKernelGGL(r4d_w2a8_compact_rows_kernel, dim3((unsigned)((n_hot + 255) / 256)),
+                     dim3(256), 0, 0,
+                     (const uint4v*)wq, (const unsigned*)ws,
+                     (uint4v*)sl.hot_wq, sl.hot_ws, sl.hot_lut, n_hot, kpb);
+  if (hipDeviceSynchronize() != hipSuccess) {
+    shortlist_free_locked(sl);
+    if (have_prev) (void)hipSetDevice(prev);
+    return RAD_E_DEVICE;
+  }
+  sl.full_N    = full_N;
+  sl.n_hot     = n_hot;
+  sl.K         = K;
+  sl.vocab_off = vocab_off;
+  sl.orig_wq   = wq;
+  sl.orig_ws   = ws;
+  if (have_prev) (void)hipSetDevice(prev);
+  return RAD_OK;
+}
+
+
+extern "C" int r4d_set_draft_head_shortlist_prebuilt(
+    int dev, const void* orig_wq, const void* orig_ws,
+    int K, int full_N, int vocab_off, bool global_ids,
+    const void* host_wq, const void* host_ws, const int* hot_ids, int n_hot) {
+  if (dev < 0 || dev >= kR4dShortlistDevs || !orig_wq || !orig_ws ||
+      !host_wq || !host_ws || !hot_ids) return RAD_E_INVAL;
+  if (K <= 0 || (K % R4D_GEMM_W2A8_KPB) != 0) return RAD_E_SHAPE;
+  if (full_N <= 0 || n_hot <= 0 || n_hot > full_N || (n_hot % 16) != 0) return RAD_E_SHAPE;
+  std::lock_guard<std::mutex> lk(g_shortlist_mu);
+  int prev = 0;
+  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  if (hipSetDevice(dev) != hipSuccess) return RAD_E_DEVICE;
+  R4dDraftShortlist& sl = g_shortlist[dev];
+  shortlist_free_locked(sl);
+
+  const size_t wq_bytes  = (size_t)n_hot * (size_t)K / 4u;
+  const size_t ws_bytes  = (size_t)n_hot * (size_t)(K / R4D_GEMM_W2A8_GROUP) * sizeof(unsigned);
+  const size_t lut_bytes = (size_t)n_hot * sizeof(int);
+  if (hipMalloc(&sl.hot_wq, wq_bytes) != hipSuccess ||
+      hipMalloc(&sl.hot_ws, ws_bytes) != hipSuccess ||
+      hipMalloc(&sl.hot_lut, lut_bytes) != hipSuccess) {
+    shortlist_free_locked(sl);
+    if (have_prev) (void)hipSetDevice(prev);
+    return RAD_E_NOMEM;
+  }
+  if (hipMemcpy(sl.hot_wq, host_wq, wq_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+      hipMemcpy(sl.hot_ws, host_ws, ws_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+      hipMemcpy(sl.hot_lut, hot_ids, lut_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+      hipDeviceSynchronize() != hipSuccess) {
+    shortlist_free_locked(sl);
+    if (have_prev) (void)hipSetDevice(prev);
+    return RAD_E_DEVICE;
+  }
+  sl.full_N     = full_N;
+  sl.n_hot      = n_hot;
+  sl.K          = K;
+  sl.vocab_off  = vocab_off;
+  sl.global_ids = global_ids;
+  sl.orig_wq    = orig_wq;
+  sl.orig_ws    = orig_ws;
+  if (have_prev) (void)hipSetDevice(prev);
+  return RAD_OK;
+}
