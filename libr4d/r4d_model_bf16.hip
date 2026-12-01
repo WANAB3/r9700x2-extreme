@@ -2215,6 +2215,42 @@ extern "C" int r4d_rad_softmax2(const RadArgs* a, RadStream stream) {
  * one [T, 5 * n_embd] row. */
 enum { CS_X = 0, CS_Y };
 
+__device__ __forceinline__ void copy2d_bytes_body(
+    const unsigned char* __restrict__ src, unsigned char* __restrict__ dst,
+    long long x_ld_b, long long y_ld_b, long long row_b, long long M, int vec16) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    if (vec16) {
+        const long long row16 = row_b >> 4;
+        const long long total16 = M * row16;
+        for (long long i = tid; i < total16; i += stride) {
+            const long long r = i / row16;
+            const long long c = i - r * row16;
+            const int4* sp = (const int4*)(src + r * x_ld_b);
+            int4* dp = (int4*)(dst + r * y_ld_b);
+            dp[c] = sp[c];
+        }
+    } else {
+        const long long row2 = row_b >> 1;
+        const long long total2 = M * row2;
+        for (long long i = tid; i < total2; i += stride) {
+            const long long r = i / row2;
+            const long long c = i - r * row2;
+            const uint16_t* sp = (const uint16_t*)(src + r * x_ld_b);
+            uint16_t* dp = (uint16_t*)(dst + r * y_ld_b);
+            dp[c] = sp[c];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void r4dchain_copy2d_bytes(
+    const unsigned char* __restrict__ src, unsigned char* __restrict__ dst,
+    long long x_ld_b, long long y_ld_b, long long row_b, long long M, int vec16) {
+    r4d_chain_wait();
+    copy2d_bytes_body(src, dst, x_ld_b, y_ld_b, row_b, M, vec16);
+    r4d_chain_done();
+}
+
 extern "C" int r4d_rad_cast(const RadArgs* a, RadStream s) {
     const RadTensor* x = r4d_opt(a, CS_X);
     const RadTensor* y = r4d_opt(a, CS_Y);
@@ -2234,7 +2270,24 @@ extern "C" int r4d_rad_cast(const RadArgs* a, RadStream s) {
      * while the source holds the live rows, so the source need only have at least as many. */
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
 
-    return r4d_p2p_copy2d(r4d_addr(y), r4d_addr(x), y_ld * es, x_ld * es, n * es, M,
+    const long long row_b = n * es;
+    const long long x_ld_b = x_ld * es;
+    const long long y_ld_b = y_ld * es;
+    if (r4d_geti_or(a, "chain", 0) != 0 && M * row_b <= 1048576LL) {
+        const long xa = r4d_addr(x), ya = r4d_addr(y);
+        const int vec16 = ((xa & 15) == 0 && (ya & 15) == 0 && (row_b & 15) == 0 &&
+                           (x_ld_b & 15) == 0 && (y_ld_b & 15) == 0) ? 1 : 0;
+        const long long elems = vec16 ? (M * (row_b >> 4)) : (M * (row_b >> 1));
+        int nb = (int)((elems + 255) / 256);
+        if (nb < 1) nb = 1;
+        if (nb > 64) nb = 64;
+        const int rc = R4D_EMIT(s, r4dchain_copy2d_bytes, dim3(nb), dim3(256), 0,
+                                (const unsigned char*)xa, (unsigned char*)ya,
+                                x_ld_b, y_ld_b, row_b, M, vec16);
+        if (rc != RAD_OK) return rc;
+        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+    return r4d_p2p_copy2d(r4d_addr(y), r4d_addr(x), y_ld_b, x_ld_b, row_b, M,
                           (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 

@@ -16,6 +16,8 @@
 
 #include "spechub.h"
 #include "../../libr4d/r4d_emit.h"
+#include "../../libr4d/r4d_args.h"
+#include "../../libr4d/r4d_chain.h"
 
 namespace {
 
@@ -23,6 +25,13 @@ namespace {
 __global__ void propose(RadMtpCoupleProposeCall c) {
     const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (row < c.M) rad_mtp_couple_propose_row(c, row);
+}
+
+__global__ void r4dchain_spechub_propose(RadMtpCoupleProposeCall c) {
+    r4d_chain_wait();
+    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < c.M) rad_mtp_couple_propose_row(c, row);
+    r4d_chain_done();
 }
 
 /* One workgroup a row, 128 threads. The weight and residual planes are in LDS: 16 KiB of FP64 at
@@ -584,7 +593,9 @@ int rad_mine_mtp_couple_propose_launch(const RadArgs* a, RadStream stream) {
     RadMtpCoupleProposeCall c{};
     const int rc = rad_mtp_couple_propose_args(a, &c);
     if (rc != RAD_OK) return rc;
-    return R4D_EMIT(stream, propose, dim3((unsigned)((c.M + 63) / 64)), dim3(64), 0, c);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && c.M <= 64;
+    return R4D_EMIT(stream, (chain ? r4dchain_spechub_propose : propose),
+                    dim3((unsigned)((c.M + 63) / 64)), dim3(64), 0, c);
 }
 
 /* ------------------------------------------------------------------ traversal verification

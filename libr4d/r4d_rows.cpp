@@ -12671,7 +12671,8 @@ extern "C" int rad_kernel_chain(int i) {
          * merge, the pick) and its all-gather, and DFlash2's draft head, row top-k, merge and
          * selector */
         "sample_temp_f32", "sample_topk_f32", "sample_merge_topk_f32", "sample_pick_f32",
-        "ar_gather_4rank", "gemm_w8a8_nt_m64", "rowtopk_bf16", "rowtopk_merge",
+        "ar_gather_2rank", "ar_gather_4rank", "cast_bf16_bf16", "cast_f32_f32",
+        "gemm_w8a8_nt_m64", "rowtopk_bf16", "rowtopk_merge",
         "dflash_select_bf16", "dflash_tree_bf16",
         /* the weight read beside a collective (its blocks add before reading, r4d_prefetch.hip) */
         "prefetch",
@@ -12708,6 +12709,8 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and those layers' decode attention and its merge at Flash-Next's two geometries,
          * every cache layout (the forms with a gate folded into the merge stay plain) */
         "attn_decode_h256_gqa12_bf16kv", "attn_decode_h256_gqa12_i8",
+        "attn_decode_ghq_h256_gqa12_bf16kv", "attn_decode_gq_h256_gqa12_bf16kv",
+        "attn_decode_ghq_h256_gqa12_i8", "attn_decode_gq_h256_gqa12_i8",
         "attn_decode_h256_gqa6_bs4_bf16kv", "attn_decode_h256_gqa6_bs4_i8",
         "attn_decode_h256_gqa12_i4r", "attn_decode_h256_gqa6_bs4_i4r",
         "attn_decode_h256_gqa12_i6r", "attn_decode_h256_gqa6_bs4_i6r",
