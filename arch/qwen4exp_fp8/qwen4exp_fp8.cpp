@@ -1998,17 +1998,22 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
      * request crosses the bound. `sel` is 2 within the bound and 0 past it or where it is
      * unknown, which is where the blocks fall back to the rounded bound the core keys. */
     uint64_t sel = 0;
+    uint64_t mtp_skip_qsa = 0;
     if (used_max_h && batch->kv && m.kv_full && m.qsacfg.budget > 0 && m.qsacfg.ratio > 0)
         for (int i = 0; i < batch->n_kv_groups; ++i)
             if (batch->kv[i].group == m.kv_full) {
-                if (used_max_h[i] > 0 &&
-                    used_max_h[i] <= m.qsacfg.budget + m.qsacfg.ratio - 1) sel = 2;
+                const int64_t exact_to = m.qsacfg.budget + m.qsacfg.ratio - 1;
+                if (used_max_h[i] > 0 && used_max_h[i] <= exact_to) {
+                    sel = 2;
+                    if (batch->draft_pass > 0 && exact_to > 32 && used_max_h[i] + 32 <= exact_to)
+                        mtp_skip_qsa = 4;
+                }
                 break;
             }
     /* A decode pass, a speculative verify or an MTP draft included, issues every launch at the
      * step's keyed context bound (RadArgs::kv_used_max_h), never the live maximum, so the core's
      * key holds its geometry. */
-    if (batch->phase == RAD_PHASE_DECODE) return 1 | sel;
+    if (batch->phase == RAD_PHASE_DECODE) return 1 | sel | mtp_skip_qsa;
     /* Mixed batches split the query rows into decode and prefill subsets before attention, which
      * read the live maximum. The whole-batch host summary cannot key those subset geometries
      * exactly, nor a drafter's or a verify's rows inside a prefill pass. */

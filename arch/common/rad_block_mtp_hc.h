@@ -535,8 +535,21 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     }
 
     /* The indexer runs first because the attention reads its selection; `w.h` is already final,
-     * written by the connection above. */
-    qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch));
+     * written by the connection above. On ephemeral speculative draft rounds (r > 0) well below
+     * the QSA exactness bound (tight + 32 <= qsa_exact_to), neither this round nor any remaining
+     * draft round reads kv_bk/kv_tail, and the next step's history pass (r < 0) rewrites every
+     * committed position cleanly before any future step observes it. */
+    const int qsa_u = attn.qsa_use(batch);
+    bool skip_ephemeral_qsa = false;
+    if (r > 0 && qsa_u == kQsaUnread && attn.qsa_exact_to > 32) {
+        const RadKVGroupBatch* kvb = kv_batch(batch, attn.kv);
+        if (kvb && !kvb->stream && batch->kv && batch->kv_used_max_h) {
+            const int64_t tight = batch->kv_used_max_h[kvb - batch->kv];
+            if (tight > 0 && tight + 32 <= attn.qsa_exact_to) skip_ephemeral_qsa = true;
+        }
+    }
+    if (!skip_ephemeral_qsa)
+        qsa.step(c, attn.w.h, batch, qsa_win_cu, qsa_u);
     attn.step(c, batch);
 
     hc_attn.write(c, T, 0, T);
