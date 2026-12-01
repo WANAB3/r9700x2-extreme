@@ -983,14 +983,14 @@ __device__ __forceinline__ void hc_read_a_body(const unsigned short* __restrict_
             acc = wave_sum(acc);
             if (lane == 0) s_part[wave][c] = acc;
         }
-        __syncthreads();
+        hc_lds_barrier();
         if (tid < HCP) {
             float ss = 0.0f;
             for (int k = 0; k < kWaves; ++k) ss += s_part[k][tid];
             s_scale[tid] = __frsqrt_rn(ss / (float)n + eps);
             if (pub && scaleout) scaleout[r * kHcMax + tid] = s_scale[tid];
         }
-        __syncthreads();
+        hc_lds_barrier();
 #pragma unroll
         for (int c = 0; c < HCP; ++c) {
             const float sc = s_scale[c];
@@ -1000,7 +1000,7 @@ __device__ __forceinline__ void hc_read_a_body(const unsigned short* __restrict_
                 sN[tid + (long)e * kThreads] = f2bf(bfw_f(hv[e]) * sc * (wv[e] + wadd));
             }
         }
-        __syncthreads();
+        hc_lds_barrier();
     } else {
     constexpr int kPreSs = 8;      // n / kThreads is 10 a stream at this shape, and 12 spills
     for (int c = 0; c < hc; ++c) {
@@ -1436,7 +1436,7 @@ __device__ __forceinline__ void hc_up_mix_body(const void* __restrict__ upv, lon
             }
         }
     }
-    __syncthreads();
+    hc_lds_barrier();
 
     /* Row t of this workgroup's slice of W_up is sub-stream t / ipb of channel i0 + t % ipb. The
      * E4M3 form takes each row four threads at a time, as in hc_up_kernel. */
@@ -1460,7 +1460,7 @@ __device__ __forceinline__ void hc_up_mix_body(const void* __restrict__ upv, lon
             }
         }
     }
-    __syncthreads();
+    hc_lds_barrier();
 
     const float inv_hc = 1.0f / (float)hc;
     if (one) {
@@ -1505,7 +1505,7 @@ __device__ __forceinline__ void hc_up_mix_body(const void* __restrict__ upv, lon
     if (tid == 0)
         s_arrived = __hip_atomic_fetch_add(&ctr[slot], 1u, __ATOMIC_ACQ_REL,
                                            __HIP_MEMORY_SCOPE_AGENT);
-    __syncthreads();
+    hc_lds_barrier();
     if (s_arrived + 1u != (unsigned)nb) return;
     if (tid == 0)
         __hip_atomic_store(&ctr[slot], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -1746,7 +1746,7 @@ __device__ __forceinline__ void hc_read_g_down_body(
     if (tid == 0)
         s_last = __hip_atomic_fetch_add(&tctr[t], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT)
                  + 1u == (unsigned)hc;
-    __syncthreads();
+    hc_lds_barrier();
     if (!s_last) return;
     /* Every wave: a workgroup's waves may sit on both CUs of a WGP, each with its own cache. The
      * reset goes after the payload, so this acquire waits for no store. */
@@ -1925,14 +1925,14 @@ __device__ __forceinline__ void hc_read_s_down_body(
 #pragma unroll
         for (int e = 0; e < 8; ++e) s_red[wave][col][16 * mt + 8 * hh + e] = P[mt][e];
     }
-    __syncthreads();
+    hc_lds_barrier();
     if (tid < RM) {
         float q = 0.0f;
         for (int k = 0; k < kWaves; ++k) q += s_ss[k][tid];
         s_sc[tid] = __frsqrt_rn(q / (float)kHcGN + eps);
         if (t == 0 && scaleout && tid < rows) scaleout[(long)tid * kHcMax + c] = s_sc[tid];
     }
-    __syncthreads();
+    hc_lds_barrier();
     const long pstride = (long)rows * kHcGTile;
     float* const pt = part + (long)t * hc * pstride;
     for (int i = tid; i < rows * kHcGTile; i += kThreads) {
@@ -2045,7 +2045,7 @@ __device__ __forceinline__ void hc_up_w_body(
 #pragma unroll
         for (int a = 0; a < 2; ++a)
             Npre[a][c] = nbf(bfw_f(a ? (hv2[c] >> 16) : (hv2[c] & 0xffffu)) * sc[c] * wv[a][c]);
-    __syncthreads();
+    hc_lds_barrier();
 
     /* ---- the up product: per quarter five WMMA steps, folded with the quarter's scale */
     float U[8];
@@ -2091,7 +2091,7 @@ __device__ __forceinline__ void hc_up_w_body(
     const unsigned slot = (unsigned)(i0 / kUpTB);
     if (tid == 0)
         s_arrived = __hip_atomic_fetch_add(&ctr[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-    __syncthreads();
+    hc_lds_barrier();
     if (s_arrived + 1u != (unsigned)nb) return;
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     const long base = (i0 / kUpTB) * kUpTB;
@@ -2187,7 +2187,7 @@ void hc_read_fused_kernel(const unsigned short* __restrict__ h, const float* __r
     __shared__ unsigned s_ticket;
     if (threadIdx.x == 0)
         s_ticket = __hip_atomic_fetch_add(&sync[0], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    __syncthreads();
+    hc_lds_barrier();
     const unsigned tk = s_ticket;
     if (tk < na) {
         hc_read_a_body<true, HCP, PER>(h, w, downv, dld, injw, dbuf, inj, scale, rows, n, hc, lr,

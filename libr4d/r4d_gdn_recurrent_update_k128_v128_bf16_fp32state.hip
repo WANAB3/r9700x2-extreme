@@ -56,6 +56,14 @@
 typedef float ru_f4 __attribute__((ext_vector_type(4)));
 typedef _Float16 ru_h8 __attribute__((ext_vector_type(8)));
 
+// LDS-only workgroup barrier: avoids draining in-flight VMEM loads/stores across barriers
+// that only synchronize shared memory (wsum, srot, spart, sscl, Gram tables, s_pair, cvlast).
+__device__ __forceinline__ void ru_lds_barrier() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 // SDT is the state cache's element type (0 = fp32, 1 = fp16); all arithmetic is fp32. At eight
 // sequences x eight candidates a call is ~68 us, of which ~45 us is 24 MB of state traffic at 88%
 // of achievable bandwidth; halving the state width saves about a third.
@@ -667,7 +675,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       spart[tid * 2] = ssq;
       spart[tid * 2 + 1] = ssk;
     }
-    __syncthreads();
+    ru_lds_barrier();
     if (tid < T) {
       // Same order as the STG=0 exchange: own half plus the other half.
       const float ssq = spart[tid * 4]     + spart[tid * 4 + 2];
@@ -675,7 +683,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       sscl[tid * 2]     = __frsqrt_rn(ssq + 1e-6f) * scale;
       sscl[tid * 2 + 1] = __frsqrt_rn(ssk + 1e-6f);
     }
-    __syncthreads();
+    ru_lds_barrier();
   }
 
   if constexpr (TREE) {
@@ -719,7 +727,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       seg[tid] = __expf(g);
       sbt[tid] = 1.0f / (1.0f + __expf(-sab[T + tid]));
     }
-    __syncthreads();
+    ru_lds_barrier();
     // The coefficients: thread (a, X) walks X's root path from its parent. Reaching a, the decay
     // between them and the two normalised products; never reaching it, zero. Thread (X, X): the
     // decay of the parent's whole path, and the row's own normalised k.q.
@@ -739,7 +747,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
         sgkq[tid] = c * sgkq[tid] * sqs[gj];
       }
     }
-    __syncthreads();
+    ru_lds_barrier();
 
     // ---- pass 1: every row's u, its record and its output before the norm. No barrier: the
     // record stores of all rows are in flight together and are waited on once.
@@ -819,7 +827,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       ss += r4d_xor_lane<2>(ss);  ss += r4d_xor_lane<1>(ss);
       if (ln == 0) swq[t * (THR / 32) + wv] = ss;
     }
-    __syncthreads();
+    ru_lds_barrier();
 
     // ---- pass 2: the gated norm of every row, its bf16 output, and the wave's part of its amax.
     for (int t = 0; t < T; ++t) {
@@ -846,7 +854,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     // ---- pass 3: the out projection's codes, as the chain's epilogue forms them over `o`
     // (NORM 4's below, shared with the chain).
     if (NORM != 4 && oq) {
-      __syncthreads();
+      ru_lds_barrier();
       if constexpr (NORM == 3) {
         // had_quant_act_i8g's rotation: a row's 128 values in one wave, a wave a row at a time.
         for (int t = wv; t < T; t += THR / 32) {
@@ -982,7 +990,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       sq += r4d_xor_lane<16>(sq); sq += r4d_xor_lane<8>(sq); sq += r4d_xor_lane<4>(sq);
       sq += r4d_xor_lane<2>(sq);  sq += r4d_xor_lane<1>(sq);
       if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = sq;
-      __syncthreads();
+      ru_lds_barrier();
       float tot = 0.0f;
 #pragma unroll
       for (int i = 0; i < THR / 32; ++i) tot += wsum[i];
@@ -990,7 +998,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       const unsigned short zr = CV ? szg[t * RU_V + row]
                                    : zg[(size_t)tok * zg_pitch + (size_t)hv * RU_V + row];
       on *= sc * nw[row] * ru_act(bf2f(zr), nact);
-      __syncthreads();                 // wsum is reused by the next token
+      ru_lds_barrier();                 // wsum is reused by the next token
     }
 
     const unsigned short ob = f2bf(on);
@@ -1013,7 +1021,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       const int tb = t % RB;
       if (half == 0) srot[tb * RU_V + row] = ob;
       if (tb == RB - 1 || t == T - 1) {
-        __syncthreads();
+        ru_lds_barrier();
         const int rw = tid >> 5, rl = tid & 31;
         if (rw <= tb) {
           const int rtok = tok - tb + rw;
@@ -1032,7 +1040,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
             pk |= ((uint32_t)(int)rintf(fminf(fmaxf(rv[j] * inv, -127.0f), 127.0f)) & 0xFFu) << (8 * j);
           *(uint32_t*)(oq + (size_t)rtok * oq_pitch + (size_t)hv * RU_V + 4 * rl) = pk;
         }
-        __syncthreads();             // srot is reused by the next block of tokens
+        ru_lds_barrier();             // srot is reused by the next block of tokens
       }
     }
     if ((NORM == 1 || NORM == 2) && oq) {
@@ -1042,7 +1050,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       mv = fmaxf(mv, r4d_xor_lane<4>(mv));  mv = fmaxf(mv, r4d_xor_lane<2>(mv));
       mv = fmaxf(mv, r4d_xor_lane<1>(mv));
       if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = mv;
-      __syncthreads();
+      ru_lds_barrier();
       float amax = 0.0f;
 #pragma unroll
       for (int i = 0; i < THR / 32; ++i) amax = fmaxf(amax, wsum[i]);
@@ -1058,7 +1066,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
         }
         oq[(size_t)tok * oq_pitch + (size_t)hv * RU_V + row] = code;
       }
-      __syncthreads();               // wsum is reused by the next token
+      ru_lds_barrier();               // wsum is reused by the next token
     }
 
     if (!ANC) {
@@ -1091,7 +1099,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       unsigned int* const pc = cv.ctr + kRuPairCtr + (size_t)n * (H / 2) + (hv >> 1);
       if (tid == 0)
         s_pair = __hip_atomic_fetch_add(pc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-      __syncthreads();
+      ru_lds_barrier();
       if (s_pair == 1u) {
         if (tid == 0) __hip_atomic_store(pc, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __threadfence();
@@ -1108,7 +1116,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
             m = r4d_wave_max(m);
             if (pl == 0) wsum[pw] = m;
           }
-          __syncthreads();
+          ru_lds_barrier();
           if (tid < 64) {
             const float m = fmaxf(wsum[0], wsum[1]);
             const float qs = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
@@ -1120,7 +1128,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
               pk |= ((uint32_t)(int)rintf(fminf(fmaxf(rv[j] * inv, -127.0f), 127.0f)) & 0xFFu) << (8 * j);
             *(uint32_t*)(oq + (size_t)tok * oq_pitch + (size_t)(hp + pw) * RU_V + 4 * pl) = pk;
           }
-          __syncthreads();             // wsum is reused by the next token
+          ru_lds_barrier();             // wsum is reused by the next token
         }
       }
     }
@@ -1136,7 +1144,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
           __hip_atomic_store(cv.ctr + (size_t)n * Hg + hk, 0u, __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_AGENT);
       }
-      __syncthreads();
+      ru_lds_barrier();
       if (!cvlast) return;
     }
     constexpr int NH = R4D_GDN_CONV_W - 2;

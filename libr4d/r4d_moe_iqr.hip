@@ -409,7 +409,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
         float o = r4d_pick(lane < 16u, v[0], v[1]);
         if constexpr (KW > 1u) {
             red(wave)[lane] = o;
-            __syncthreads();
+            lds_barrier();
             if (kph != 0u) return;
             o = 0.0f;
 #pragma unroll
@@ -503,7 +503,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
         __builtin_amdgcn_wave_barrier();
 #pragma unroll
         for (uint32_t t = 0; t < 8; ++t) red(wave)[t * kWave + lane] = out[0][t];
-        __syncthreads();
+        lds_barrier();
         if (kph != 0u) return;
 #pragma unroll
         for (uint32_t t = 0; t < 8; ++t) {
@@ -616,7 +616,7 @@ __global__ __launch_bounds__(256) void moe_iqr_packmap_kernel(
     }
     /* the tail of dropped slots, carried as one more "expert" so the scan places it too */
     if (tid == 0) s_cnt[n_expert] = T > live ? (T - live + CAP - 1) / CAP : 0u;
-    __syncthreads();
+    lds_barrier();
     /* the exclusive scan over the n_expert + 1 counts, NT at a time */
     uint32_t carry = 0;
     for (uint32_t b = 0, tl = 0; b <= n_expert; b += NT, ++tl) {
@@ -636,7 +636,7 @@ __global__ __launch_bounds__(256) void moe_iqr_packmap_kernel(
         carry += (uint32_t)tot;
     }
     if (tid == 0) map[0] = carry < cap ? carry : cap;    /* the count, clamped to the grid */
-    __syncthreads();
+    lds_barrier();
 #pragma unroll
     for (uint32_t i = 0; i < kTiles; ++i) {
         const uint32_t e = tid + i * NT;
