@@ -312,7 +312,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     for (int t = 0; t < NKS; ++t) acc[t] = (v8f){0,0,0,0,0,0,0,0};
 
     const int vg = lane >> 3, vj = lane & 7;
-    uint4 vreg[VREGS];
+    uint4 vreg[GPREV ? VREGS : 1];
 
     // ---- fp8_v4 / k6_v4: V's int4 codes into sV16 ([dim][key]) as the prefill kernel stages them
     // (r4d_attn_prefill_h256_gqa6.hip: a key pair's 8 dims a thread, two code words and the pair's
@@ -430,6 +430,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     };
 
     auto fetchV = [&](int k0, const int* blks) {
+        if constexpr (!GPREV) return;
         #pragma unroll
         for (int r = 0; r < VREGS; ++r) {
             const int idx = warp + r * NWARPS;
@@ -451,6 +452,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     };
 
     auto storeV = [&]() {
+        if constexpr (!GPREV) return;
         #pragma unroll
         for (int r = 0; r < VREGS; ++r) {
             const int idx = warp + r * NWARPS;
@@ -485,6 +487,68 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
         }
     };
 
+    // When GPREV == 0 (e.g. NWARPS 1-4 on bf16 h256 where VREGS=4..16), holding all VREGS uint4s
+    // live beside acc[16] and qf[16] spills up to 48 VGPRs per thread to private scratch. Stream
+    // V loads and LDS stores in 2-uint4 batches (8 VGPRs) to eliminate scratch traffic cleanly.
+    auto streamV = [&](int k0, const int* blks) {
+        constexpr int DG = HEAD_DIM / (KVP ? 32 : 64);
+        constexpr int BS_V = (VREGS >= 2) ? 2 : 1;
+        #pragma unroll 1
+        for (int r0 = 0; r0 < VREGS; r0 += BS_V) {
+            uint4 vv[BS_V];
+            #pragma unroll
+            for (int j = 0; j < BS_V; ++j) {
+                const int r = r0 + j;
+                const int idx = warp + r * NWARPS;
+                if (r < VREGS && (NTR % NWARPS == 0 || idx < NTR)) {
+                    const int kg = idx / DG, dg = idx - kg * DG;
+                    int kk = min(k0 + kg * 8 + vj, ctx - 1);
+                    if (WIN && kk < wlo0) kk = wlo0;
+                    const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
+                    const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+                    const size_t o = (size_t)blk * a.kv_block_stride
+                                   + (size_t)kvc * a.kv_head_stride
+                                   + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
+                    const void* ptr = KVP ? (const void*)((const uint16_t*)a.kv + o)
+                                          : (const void*)((const uint8_t*)a.kv + o);
+                    vv[j] = __builtin_bit_cast(uint4, load_tr_b128(ptr));
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < BS_V; ++j) {
+                const int r = r0 + j;
+                const int idx = warp + r * NWARPS;
+                if (r < VREGS && (NTR % NWARPS == 0 || idx < NTR)) {
+                    const int kg = idx / DG, dg = idx - kg * DG;
+                    const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
+                    const uint4 v = vv[j];
+                    if (KVP) {
+                        uint16_t* dst = &sV16[(d0 + vj) * VSTR + kg * 8];
+                        *(uint2*)(dst)     = make_uint2(D::from_bf16w(v.x), D::from_bf16w(v.y));
+                        *(uint2*)(dst + 4) = make_uint2(D::from_bf16w(v.z), D::from_bf16w(v.w));
+                    } else if (V8) {
+                        const uint32_t lo0 = byte_gather(v.x, v.y, 0), lo1 = byte_gather(v.z, v.w, 0);
+                        const uint32_t hi0 = byte_gather(v.x, v.y, 1), hi1 = byte_gather(v.z, v.w, 1);
+                        *(uint2*)&sV8[(d0 + 2 * vj)     * VSTR8 + kg * 8] = make_uint2(lo0, lo1);
+                        *(uint2*)&sV8[(d0 + 2 * vj + 1) * VSTR8 + kg * 8] = make_uint2(hi0, hi1);
+                    } else {
+                        const uint32_t lo0 = byte_gather(v.x, v.y, 0), lo1 = byte_gather(v.z, v.w, 0);
+                        const uint32_t hi0 = byte_gather(v.x, v.y, 1), hi1 = byte_gather(v.z, v.w, 1);
+                        uint32_t wl[4], wh[4];
+                        fp8x8_to_16x4w<D>(make_uint2(lo0, lo1), wl);
+                        fp8x8_to_16x4w<D>(make_uint2(hi0, hi1), wh);
+                        uint16_t* a0 = &sV16[(d0 + 2 * vj)     * VSTR + kg * 8];
+                        uint16_t* a1 = &sV16[(d0 + 2 * vj + 1) * VSTR + kg * 8];
+                        *(uint2*)(a0)     = make_uint2(wl[0], wl[1]);
+                        *(uint2*)(a0 + 4) = make_uint2(wl[2], wl[3]);
+                        *(uint2*)(a1)     = make_uint2(wh[0], wh[1]);
+                        *(uint2*)(a1 + 4) = make_uint2(wh[2], wh[3]);
+                    }
+                }
+            }
+        }
+    };
+
     // A tile's NB entries are read whole, and a multi-block tile can run past the sequence's last
     // block (on the last row, past the end of the table). Keys are clamped to ctx - 1, so entries
     // past lastb are never used; only tiles reaching past lastb take the clamped load, and the
@@ -501,7 +565,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     };
     int blk[NB];
     if (BTS) load_bt(t_lo * NB, blk);
-    if (GPREV) fetchV(t_lo * TILE, blk);
+    if constexpr (GPREV) fetchV(t_lo * TILE, blk);
 
     for (int ti = t_lo; ti < t_hi; ++ti) {
         const int k0 = ti * TILE;
@@ -534,9 +598,10 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             }
         }
         if constexpr (V4) { fetchV4(k0, blk); storeV4(); }
-        else { if (!GPREV) fetchV(k0, blk); storeV(); }
+        else if constexpr (GPREV) { storeV(); }
+        else { streamV(k0, blk); }
         if (LDSB) lds_barrier(); else __syncthreads();
-        if (GPREV && ti + 1 < t_hi) fetchV(k0 + TILE, blkn);
+        if constexpr (GPREV) { if (ti + 1 < t_hi) fetchV(k0 + TILE, blkn); }
 
         #pragma unroll 1
         for (int mt = 0; mt < MT; ++mt) {
