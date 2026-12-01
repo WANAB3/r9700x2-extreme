@@ -3909,6 +3909,34 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
         if (want > 0 && *rounds > want) *rounds = want;
     }
 
+    /* Cap rounds to the largest remaining draft budget across active max_tokens-bounded
+     * sequences. Each producing sequence commits at least 1 token in the in-flight step
+     * (vstart - prompt.size() + 2 output tokens total), and the next verify step always emits
+     * 1 bonus token beyond its drafts, so at most (rem_max - 1) drafts can ever be emitted. */
+    if (may_draft) {
+        int64_t need_max = 0;
+        bool any_unbounded = false;
+        bool any_eligible = false;
+        for (const StepEntry& e : plan_.e) {
+            if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+            SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req || s.req->state != ReqState::Running || !s.running || !s.req->may_speculate)
+                continue;
+            const Request& r = *s.req;
+            if (kv_->has_runtime_window(r.id)) continue;
+            any_eligible = true;
+            if (r.max_tokens <= 0 || r.media) { any_unbounded = true; break; }
+            const int64_t vstart = (int64_t)e.ctx_len + e.n_tokens - 1 - e.n_spec;
+            const int64_t min_out = vstart - (int64_t)r.prompt.size() + 2;
+            const int64_t rem_max = (int64_t)r.max_tokens - min_out;
+            if (rem_max > 1 && rem_max - 1 > need_max) need_max = rem_max - 1;
+        }
+        if (any_eligible && !any_unbounded) {
+            if (need_max <= 0) may_draft = false;
+            else if (*rounds > need_max) *rounds = (int)need_max;
+        }
+    }
+
     int n_draft_rows = 0;
     int64_t cu = 0;                     /* this entry's first token in the step just run */
     for (size_t i = 0; i < plan_.e.size(); ++i) {
@@ -3931,6 +3959,10 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
          * rewrites slots KVManager::rollback cannot unwind), so a rejected draft would only warn
          * and waste the draft compute. This is the gate kv.cpp's rollback comment states. */
         bool can_draft = may_draft && e.produces_token && r.may_speculate && !kv_->has_runtime_window(r.id);
+        if (can_draft && r.max_tokens > 0 && !r.media) {
+            const int64_t rem_max = (int64_t)r.max_tokens - (vstart - (int64_t)r.prompt.size() + 2);
+            if (rem_max <= 1) can_draft = false;
+        }
 
         /* Lookahead KV: round k writes the head's K and V at head + k - 1, past the committed end,
          * so blocks must exist up to the furthest head acceptance could leave. The next verify

@@ -317,9 +317,13 @@ static const Flag g_flags[] = {
     "                                    depth, so they are not served together)" },
     { "--draft-depth-max",    "N",      "--draft-depth adaptive: the deepest chain (default 0 =\n"
                                         "num-speculative-tokens)" },
+    { "--draft-depth-max-greedy", "N",  "--draft-depth adaptive: deepest chain for greedy (T=0) rows\n"
+                                        "(default 0 = same as --draft-depth-max)" },
     { "--draft-depth-min",    "N",      "--draft-depth adaptive: rounds that always run (default 1)" },
     { "--draft-depth-stop",   "P",      "--draft-depth adaptive: the chain goes on while its confidence\n"
                                         "is at least P (default 0.85)" },
+    { "--draft-depth-stop-greedy", "P", "--draft-depth adaptive: stop threshold for greedy (T=0) rows\n"
+                                        "(default 0.75)" },
     { "--draft-depth-lag",    "K",      "--draft-depth adaptive: rounds the decision trails the chain,\n"
                                         "0 or 1 (default 1: the host decides while the next round runs)" },
     { "--draft-depth-stat",   "S",      "--draft-depth adaptive: top (default, each round's largest\n"
@@ -1142,6 +1146,7 @@ int config_parse(int argc, char** argv, Config* c) {
             }
         }
         else if (S("--draft-depth-max"))       { if (!num(0, 16, &c->draft_depth_max)) return RAD_E_INVAL; }
+        else if (S("--draft-depth-max-greedy")){ if (!num(0, 16, &c->draft_depth_max_greedy)) return RAD_E_INVAL; }
         else if (S("--draft-depth-min"))       { if (!num(1, 16, &c->draft_depth_min)) return RAD_E_INVAL; }
         else if (S("--draft-depth-lag"))       { if (!num(0, 1, &c->draft_depth_lag)) return RAD_E_INVAL; }
         else if (S("--draft-depth-stop")) {
@@ -1153,6 +1158,16 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
             c->draft_depth_stop = d;
+        }
+        else if (S("--draft-depth-stop-greedy")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            double d = 0;
+            if (!parse_num(a.c_str(), v, &d)) return RAD_E_INVAL;
+            if (!(d >= 0.0 && d <= 1.0)) {
+                RAD_ERR("--draft-depth-stop-greedy must be a probability in [0, 1], not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->draft_depth_stop_greedy = d;
         }
         else if (S("--draft-depth-stat")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -1958,8 +1973,11 @@ const ShowRow kShow[] = {
     { "--draft-depth",        [](const Config& c) { return std::string(c.draft_depth_adaptive ? "adaptive" : "fixed"); } },
     { "--draft-depth-max",    [](const Config& c) {
           return c.draft_depth_max > 0 ? num(c.draft_depth_max) : std::string("auto"); } },
+    { "--draft-depth-max-greedy", [](const Config& c) {
+          return c.draft_depth_max_greedy > 0 ? num(c.draft_depth_max_greedy) : std::string("auto"); } },
     { "--draft-depth-min",    [](const Config& c) { return num(c.draft_depth_min); } },
     { "--draft-depth-stop",   [](const Config& c) { return fnum(c.draft_depth_stop); } },
+    { "--draft-depth-stop-greedy", [](const Config& c) { return fnum(c.draft_depth_stop_greedy); } },
     { "--draft-depth-lag",    [](const Config& c) { return num(c.draft_depth_lag); } },
     { "--draft-depth-stat",   [](const Config& c) { return std::string(c.draft_depth_stat == 1 ? "path" : "top"); } },
     { "--draft-depth-load",   [](const Config& c) { return onoff(c.draft_depth_load); } },

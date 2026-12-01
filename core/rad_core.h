@@ -1238,10 +1238,12 @@ struct Config {
      * quantities only. Off by default: the fixed chain. */
     bool        draft_depth_adaptive = false;
     int         draft_depth_max = 0;
+    int         draft_depth_max_greedy = 0;
     int         draft_depth_min = 1;
     int         draft_depth_lag = 1;
     int         draft_depth_stat = 0;
     double      draft_depth_stop = 0.85;
+    double      draft_depth_stop_greedy = 0.75;
     /* --draft-depth-load on|off (core/sched/draft_depth.h): the load-aware depth rule. A step that
      * drafts for draft_depth_load_from sequences or more runs round j only for the rows whose
      * expected accepted drafts pay their verify rows, the kernel tile those rows open and the

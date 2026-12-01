@@ -128,6 +128,14 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
             s.count = 0;
             for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
         }
+    } else if (s.draw.mode == 0) {
+        /* Greedy row: keep idx[0] (greedy argmax) and status 0 so coupling verifiers ignore it,
+         * while recording top-8 softmax Q for adaptive draft depth confidence estimation. */
+        if (!(s.draw.card == c.card[row] &&
+              rad_mtp_couple_build_q(idx, c.val + row * c.ld_val, c.vocab, &s))) {
+            s.count = 0;
+            for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
+        }
     }
     *reinterpret_cast<RadMtpCoupleState*>(c.state + (c.round - 1) * c.st_round + row * c.st_row) = s;
 }

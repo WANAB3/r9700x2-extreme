@@ -147,16 +147,19 @@ int Engine::step_state_init() {
             return RAD_E_INVAL;
         }
         depth_cfg_.on   = true;
-        depth_cfg_.max  = (int)std::min<int64_t>(drafter_.depth, couple_planes_);
+        int head_cap = (int)std::min<int64_t>(drafter_.depth, couple_planes_);
         /* --draft-suffix widens the verify window (and the depth the plugin declares) past the head's
          * own rounds: the chain never goes deeper than the head's num-speculative-tokens. */
-        if (cfg_.n_spec_head > 0) depth_cfg_.max = std::min(depth_cfg_.max, cfg_.n_spec_head);
-        if (cfg_.draft_depth_max > 0) depth_cfg_.max = std::min(depth_cfg_.max, cfg_.draft_depth_max);
-        depth_cfg_.max  = std::min(depth_cfg_.max, (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+        if (cfg_.n_spec_head > 0) head_cap = std::min(head_cap, cfg_.n_spec_head);
+        head_cap = std::min(head_cap, (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+        depth_cfg_.max  = cfg_.draft_depth_max > 0 ? std::min(head_cap, cfg_.draft_depth_max) : head_cap;
+        depth_cfg_.max_greedy = cfg_.draft_depth_max_greedy > 0
+                              ? std::min(head_cap, cfg_.draft_depth_max_greedy) : 0;
         depth_cfg_.min  = std::min(std::max(cfg_.draft_depth_min, 1), depth_cfg_.max);
         depth_cfg_.lag  = cfg_.draft_depth_lag;
         depth_cfg_.stat = cfg_.draft_depth_stat;
         depth_cfg_.stop = cfg_.draft_depth_stop;
+        depth_cfg_.stop_greedy = cfg_.draft_depth_stop_greedy;
         depth_cfg_.lawless = std::min(3, depth_cfg_.max);
         /* --draft-depth-load: the rule's tables (built in, or the configured lists) and the online
          * calibration that keeps them. */
@@ -504,7 +507,7 @@ int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
                 const RadMtpCoupleState& cs = depth_rb_[(int64_t)(r - 1) * couple_rows_ + i];
                 /* this step's draw for this row, or a stale plane: no law */
                 if (!std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw))
-                    st = draft_depth_stat(cs, r, depth_cfg_.stat);
+                    st = draft_depth_stat_any(cs, r, depth_cfg_.stat);
             }
             draft_depth_observe(&row, r, st);
         }
@@ -520,8 +523,9 @@ void Engine::depth_log_stats(const char* when) {
     const DepthStats& ds = depth_stats_;
     if (!depth_cfg_.on || ds.rows == 0 || (depth_logged_ == ds.rows && !std::strcmp(when, "final"))) return;
     depth_logged_ = ds.rows;
+    const int dmax = std::max(depth_cfg_.max, depth_cfg_.max_greedy);
     std::string h;
-    for (int d2 = 1; d2 <= depth_cfg_.max; ++d2)
+    for (int d2 = 1; d2 <= dmax; ++d2)
         h += fmt("%s%d:%.3f", d2 > 1 ? " " : "", d2, (double)ds.hist[d2] / (double)ds.rows);
     RAD_INFO("draft depth adaptive (%s): %llu drafting step(s), drafts/row %.3f, rounds/step %.3f, "
              "depth shares [%s], lawless rows %llu; host waits %llu (%.1f us each, %llu ended "
@@ -532,7 +536,7 @@ void Engine::depth_log_stats(const char* when) {
              ds.waits + ds.late ? ds.wait_us / (double)(ds.waits + ds.late) : 0.0,
              (unsigned long long)ds.blocked, (unsigned long long)ds.late);
     std::string by;
-    for (int d2 = 1; d2 <= depth_cfg_.max; ++d2)
+    for (int d2 = 1; d2 <= dmax; ++d2)
         by += fmt("%s%d: %.0f us (%llu), %.3f accepted (%llu)", d2 > 1 ? "; " : "", d2,
                  ds.cyc_n[d2] ? ds.cyc_us[d2] / (double)ds.cyc_n[d2] : 0.0,
                  (unsigned long long)ds.cyc_n[d2],
@@ -636,7 +640,7 @@ void Engine::depth_log_step(const RadBatch* b, const StepOut& so) {
                  depth_row_nodes(i), depth_load_step_ ? row.rule : 0, ran, (int)row.lawless);
         if (mtp_couple_ && couple_readback_)
             for (int r = 1; r <= ran && r <= (int)couple_planes_; ++r)
-                d += fmt(",%.4f", draft_depth_stat(couple_readback_[(int64_t)(r - 1) * couple_rows_ + i],
+                d += fmt(",%.4f", draft_depth_stat_any(couple_readback_[(int64_t)(r - 1) * couple_rows_ + i],
                                                     r, DRAFT_DEPTH_TOP));
     }
     const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -669,7 +673,10 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
      * depth is still zero there, so it stages history rows but never reserves a proposal row. */
     int rounds = history_only ? 1 : drafter_.depth;
     /* --draft-depth-max below the head's declared depth: no round past it is ever asked for. */
-    if (depth_cfg_.on && rounds > depth_cfg_.max) rounds = depth_cfg_.max;
+    if (depth_cfg_.on) {
+        const int dmax = std::max(depth_cfg_.max, depth_cfg_.max_greedy);
+        if (rounds > dmax) rounds = dmax;
+    }
     serial_row_.resize((size_t)cfg_.max_seqs);
     /* `n` counts rows that can draft. It can be zero while the history pass still has work (a
      * mid-prompt sequence has hidden states the head needs but no token to propose from). */
@@ -694,7 +701,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {
-            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], couple_draw_stage_[(size_t)i].mode != 1);
+            const uint32_t dm = couple_draw_stage_[(size_t)i].mode;
+            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], dm > 1, dm == 0);
             depth_of_[(size_t)i] = 0;
         }
         /* --draft-depth-load: the next verify's rows beside the drafting sequences' (the plan's
@@ -872,10 +880,10 @@ int Engine::finish_serial_drafter(const StepOut& so) {
                 e.suffix || e.card < 0 || (size_t)e.card >= couple_by_card_.size())
                 continue;
             const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
-            if (d.seq != e.seq || d.mode != 1) continue;
+            if (d.seq != e.seq || d.mode > 1) continue;
             /* --draft-depth-load: the chain this verify settled, with the confidences its
              * decisions read, for the online calibration. */
-            if (depth_online_on_ && (size_t)e.card < depth_pend_.size()) {
+            if (d.mode == 1 && depth_online_on_ && (size_t)e.card < depth_pend_.size()) {
                 const DepthPend& pd = depth_pend_[(size_t)e.card];
                 if (pd.depth > 0 && pd.seq == e.seq && pd.depth == e.n_spec)
                     draft_depth_online_chain(depth_cfg_, &depth_online_, pd.depth, pd.rule,
@@ -909,7 +917,7 @@ int Engine::finish_serial_drafter(const StepOut& so) {
         /* --draft-depth-load: the chain as the next verify will settle it -- its depth, the round
          * the rule sent it to, and the statistics of the rounds that ran for it. */
         if (depth_online_on_ && rc == RAD_OK && mtp_couple_ && couple_readback_ && row_nodes >= 1 &&
-            !depth_row_[(size_t)i].lawless) {
+            couple_draw_stage_[(size_t)i].mode == 1 && !depth_row_[(size_t)i].lawless) {
             const int32_t card = serial_row_[(size_t)i].card;
             if (card >= 0 && (size_t)card < depth_pend_.size()) {
                 DepthPend& pd = depth_pend_[(size_t)card];

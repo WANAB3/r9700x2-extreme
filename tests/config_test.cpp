@@ -685,7 +685,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--draft-suffix", { "on" } }, { "--draft-suffix-min-match", { "5" } },
         { "--draft-suffix-max", { "6" } }, { "--draft-suffix-min-score", { "0.4" } },
         { "--draft-depth", { "adaptive" } }, { "--draft-depth-max", { "5" } },
-        { "--draft-depth-min", { "2" } }, { "--draft-depth-stop", { "0.7" } },
+        { "--draft-depth-max-greedy", { "9" } }, { "--draft-depth-min", { "2" } }, { "--draft-depth-stop", { "0.7" } }, { "--draft-depth-stop-greedy", { "0.8" } },
         { "--draft-depth-lag", { "0" } }, { "--draft-depth-stat", { "path" } },
         { "--draft-depth-load", { "on", "--draft-depth", "adaptive" } },
         { "--draft-depth-load-from", { "4" } }, { "--draft-depth-load-min", { "1" } },
@@ -1230,6 +1230,8 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(c.draft_depth_lag, 1);
     CHECK_EQ(c.draft_depth_stat, 0);
     CHECK(c.draft_depth_stop == 0.85);
+    CHECK(c.draft_depth_stop_greedy == 0.75);
+    CHECK_EQ(c.draft_depth_max_greedy, 0);
     CHECK(!c.draft_coupling);
     Config a;
     CHECK_EQ(parse({ "--draft-depth", "adaptive", "--draft-depth-max", "6", "--draft-depth-stop", "0.6",
@@ -1248,6 +1250,13 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     for (const char* bad : { "on", "auto", "" }) CHECK_EQ(parse_fresh({ "--draft-depth", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth" }), RAD_E_INVAL);
     for (const char* bad : { "-0.1", "1.5", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-stop", bad }), RAD_E_INVAL);
+    for (const char* bad : { "-0.1", "1.5", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-stop-greedy", bad }), RAD_E_INVAL);
+    Config g{};
+    CHECK_EQ(parse({ "--draft-depth-stop-greedy", "0.8" }, &g), RAD_OK);
+    CHECK(g.draft_depth_stop_greedy == 0.8);
+    CHECK_EQ(parse({ "--draft-depth-max-greedy", "9" }, &g), RAD_OK);
+    CHECK_EQ(g.draft_depth_max_greedy, 9);
+    CHECK_EQ(parse_fresh({ "--draft-depth-max-greedy", "17" }), RAD_E_INVAL);
     for (const char* bad : { "2", "-1" }) CHECK_EQ(parse_fresh({ "--draft-depth-lag", bad }), RAD_E_INVAL);
     for (const char* bad : { "17", "-1" }) CHECK_EQ(parse_fresh({ "--draft-depth-max", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-min", "0" }), RAD_E_INVAL);

@@ -54,10 +54,12 @@ enum DraftDepthStat : int32_t {
 struct DraftDepthCfg {
     bool   on      = false;
     int    max     = 0;      /* the deepest chain: rounds 1 .. max (the head's declared depth caps it) */
+    int    max_greedy = 0;   /* deepest chain for greedy (mode 0) rows (0 = same as max) */
     int    min     = 1;      /* rounds that always run */
     int    lag     = 1;      /* rounds the decision trails the chain, 0 or more */
     int    stat    = DRAFT_DEPTH_TOP;
     double stop    = 0.85;   /* the chain goes on while conf >= stop */
+    double stop_greedy = 0.75; /* threshold for greedy rows (mode 0): exact argmax match needs higher conf */
     int    lawless = 3;      /* the depth of a row with no law (a greedy request, a malformed round) */
 
     /* ---- The load-aware rule (--draft-depth-load on), for a step that drafts for `load_from` or
@@ -93,7 +95,7 @@ struct DraftDepthCfg {
      * each is consumed once), so given the past the rule is one with constants. Never x_j, never
      * a target output of the step. (Two requests served with one seed share those coordinates;
      * the same caveat as --draft-calib online.) */
-    enum { kLoadSeqs = 8, kCalKnots = 8, kCalRounds = 8, kJumps = 4 };
+    enum { kLoadSeqs = 8, kCalKnots = 8, kCalRounds = RAD_MTP_COUPLE_MAX_ROUNDS, kJumps = 4 };
     bool   load      = false;
     int    load_from = 5;        /* the fewest drafting rows of a load-aware step */
     int    load_min  = 2;        /* rounds a load-aware step always runs and drafts it never cuts */
@@ -133,7 +135,8 @@ struct DraftDepthRow {
     int    depth  = 1;       /* rounds decided to run so far (round 1 always does) */
     bool   done   = false;   /* a round was refused: depth is final */
     bool   lawless = false;  /* no law: the fixed fallback depth */
-    float  s[8]   = {};      /* each observed round's statistic (RAD_MTP_COUPLE_MAX_ROUNDS) */
+    bool   greedy  = false;  /* greedy request (mode 0): use stop_greedy threshold */
+    float  s[RAD_MTP_COUPLE_MAX_ROUNDS] = {}; /* each observed round's statistic */
     int    rule   = 1;       /* the round the load-aware rule sent the chain to (the late choice may cut it) */
 };
 
@@ -151,13 +154,31 @@ inline double draft_depth_stat(const RadMtpCoupleState& s, int round, int stat) 
     return stat == DRAFT_DEPTH_PATH ? own : top;
 }
 
+/* Like draft_depth_stat, also accepting a greedy row (status 0, mode 0) whose top-8 shortlist
+ * law Q was recorded for adaptive depth estimation (verify remains strictly greedy argmax). */
+inline double draft_depth_stat_any(const RadMtpCoupleState& s, int round, int stat) {
+    if ((s.status != 1 && !(s.status == 0 && s.draw.mode == 0)) ||
+        s.round != round || s.count < 1 || s.count > 8)
+        return -1.0;
+    double top = 0.0, own = -1.0;
+    for (int i = 0; i < s.count; ++i) {
+        const double q = s.q[i];
+        if (!(q > 0.0) || q > 1.0) return -1.0;
+        if (q > top) top = q;
+        if (s.ids[i] == s.x) own = q;
+    }
+    return stat == DRAFT_DEPTH_PATH ? own : top;
+}
+
 /* The round whose statistic decides round `j` (>= 2); <= 0 when nothing does (conf = 1). */
 inline int draft_depth_need(const DraftDepthCfg& c, int j) { return j - 1 - (c.lag > 0 ? c.lag : 0); }
 
 /* The start of a step's chain for one row. `lawless`: the row draws nothing (a greedy request). */
-inline void draft_depth_begin(const DraftDepthCfg& c, DraftDepthRow* r, bool lawless) {
+inline void draft_depth_begin(const DraftDepthCfg& c, DraftDepthRow* r, bool lawless,
+                              bool greedy = false) {
     *r = DraftDepthRow{};
     r->lawless = lawless;
+    r->greedy = greedy;
     (void)c;
 }
 
@@ -167,7 +188,7 @@ inline void draft_depth_observe(DraftDepthRow* r, int round, double s) {
     r->seen = round;
     if (s < 0.0) { r->lawless = true; return; }
     r->conf *= s;
-    if (round >= 1 && round <= 8) r->s[round - 1] = (float)s;
+    if (round >= 1 && round <= RAD_MTP_COUPLE_MAX_ROUNDS) r->s[round - 1] = (float)s;
 }
 
 /* Whether round `j` (>= 2) runs for this row, given every statistic up to round
@@ -176,14 +197,15 @@ inline void draft_depth_observe(DraftDepthRow* r, int round, double s) {
 inline bool draft_depth_go(const DraftDepthCfg& c, DraftDepthRow* r, int j) {
     if (r->done || j != r->depth + 1) return false;
     bool go;
-    if (j > c.max) go = false;
+    const int lim = (r->greedy && c.max_greedy > 0) ? c.max_greedy : c.max;
+    if (j > lim) go = false;
     else if (r->lawless) go = j <= (c.lawless > 0 ? c.lawless : 1);
     else if (j <= c.min) go = true;
     else {
         /* conf(need): the row has seen exactly `need` rounds when asked in order with lag >= 0, or
          * more when the caller observed ahead; recompute is not possible, so the caller observes
          * no further than draft_depth_need before asking (the driver does). */
-        go = r->conf >= c.stop;
+        go = r->conf >= (r->greedy ? c.stop_greedy : c.stop);
     }
     if (go) r->depth = j; else r->done = true;
     return go;
@@ -194,7 +216,7 @@ inline bool draft_depth_go(const DraftDepthCfg& c, DraftDepthRow* r, int j) {
 /* conf(m) of a row whose first `m` rounds were observed. */
 inline double draft_depth_conf(const DraftDepthRow& r, int m) {
     double c = 1.0;
-    for (int i = 0; i < m && i < 8 && i < r.seen; ++i) c *= (double)r.s[i];
+    for (int i = 0; i < m && i < RAD_MTP_COUPLE_MAX_ROUNDS && i < r.seen; ++i) c *= (double)r.s[i];
     return c;
 }
 
