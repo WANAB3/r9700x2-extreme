@@ -102,13 +102,14 @@ struct RadCopyRange;
 extern "C" {
 /* `link`: either side is pinned host memory, so use one narrow workgroup instead of a full grid
  * (see aql_blit.hip). */
-int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream, bool link = false, bool chain_link = false);
+int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream, bool link = false,
+                      bool chain_link = false, int sys_dir = 0);
 int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
-                        uint64_t width, uint64_t height, void* stream);
+                        uint64_t width, uint64_t height, void* stream, bool sys_d2h = false);
 int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* stream);
 /* rad_memcpy_ranges_async's kernel: `prefix` a multiple of 16, both bases 16-byte aligned. */
 int rad_aql_blit_ranges(void* dst, const void* src, uint64_t prefix, const RadCopyRange* ranges,
-                        int n, void* stream);
+                        int n, void* stream, bool sys_h2d = false);
 /* aql::chain_probe's two kernels, aql::chain_marks's one and aql::chain_asks's one. */
 int rad_aql_probe_store(unsigned* x, unsigned v, void* stream);
 int rad_aql_probe_load(const unsigned* x, unsigned* seen, unsigned blocks, void* stream);

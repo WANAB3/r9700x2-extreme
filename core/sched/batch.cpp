@@ -107,10 +107,8 @@ void BatchBuilder::carve(Set& s, char* h) {
         *ph = ::rad::carve<int32_t>(h, oh, n);
         *pd = ::rad::carve<int32_t>(d, od, n);
     };
-    /* The step's tokens, then k_ahead_chunks steps of the following prompt (RadBatch::n_ahead). */
-    pair(&s.h_tok,    &s.d_tok,    (1 + k_ahead_chunks) * T);
-    pair(&s.h_pos,    &s.d_pos,    T);
-    pair(&s.h_parent, &s.d_parent, T);
+    /* Small sequence-sized arrays first so decode and draft passes can upload only [0, small_end)
+     * plus the live slices of the token-sized arrays instead of the full max_tok prefix (~240 KiB). */
     pair(&s.h_cu,     &s.d_cu,     S + 1);
     pair(&s.h_sid,    &s.d_sid,    S);
     pair(&s.h_q,      &s.d_q,      S);
@@ -119,7 +117,6 @@ void BatchBuilder::carve(Set& s, char* h) {
     pair(&s.h_cktok,  &s.d_cktok,  S);
     pair(&s.h_ckslot, &s.d_ckslot, S);
     pair(&s.h_ckcu,   &s.d_ckcu,   4);
-    pair(&s.h_out,    &s.d_out,    O);
     pair(&s.h_dout,   &s.d_dout,   S);
     pair(&s.h_rows,   &s.d_rows,   4 * S);
     pair(&s.h_first,  &s.d_first,  S * (int64_t)s.groups.size());
@@ -131,9 +128,24 @@ void BatchBuilder::carve(Set& s, char* h) {
     s.d_grp = ::rad::carve<AdvGroup>(d, od, (int64_t)s.groups.size());
     for (size_t gi = 0; gi < s.groups.size(); ++gi) {
         Group& g = s.groups[gi];
-        pair(&g.h_slot, &g.d_slot, T);
         pair(&g.h_used, &g.d_used, S);
         pair(&g.h_sidx, &g.d_sidx, S * g.sidx_pitch);
+    }
+    /* Each sequence's words for the plugin, carved only when the program declared a bound. */
+    pair(&s.h_pw,    &s.d_pw,    pw_cap_ ? S * pw_cap_ : 0);
+    pair(&s.h_pwcu,  &s.d_pwcu,  pw_cap_ ? S + 1 : 0);
+    s.small_end = od;
+
+    /* Token-sized arrays: on small decode/MTP steps only their live [0, n_tok) / [0, n_out) slices
+     * are uploaded as ranges; large steps upload the full prefix [0, bt_base). */
+    /* The step's tokens, then k_ahead_chunks steps of the following prompt (RadBatch::n_ahead). */
+    pair(&s.h_tok,    &s.d_tok,    (1 + k_ahead_chunks) * T);
+    pair(&s.h_pos,    &s.d_pos,    T);
+    pair(&s.h_parent, &s.d_parent, T);
+    pair(&s.h_out,    &s.d_out,    O);
+    for (size_t gi = 0; gi < s.groups.size(); ++gi) {
+        Group& g = s.groups[gi];
+        pair(&g.h_slot, &g.d_slot, T);
     }
     /* Rotary planes and encoder-row targets, only for a program with an encoder; nothing else
      * moves a rotary position off the token index. */
@@ -144,9 +156,6 @@ void BatchBuilder::carve(Set& s, char* h) {
     /* Each row's adapter slot, carved only when the engine serves adapters, so an engine without
      * them lays the slab out as if the array did not exist. */
     pair(&s.h_lora,  &s.d_lora,  lora_on_ ? T : 0);
-    /* Each sequence's words for the plugin, carved only when the program declared a bound. */
-    pair(&s.h_pw,    &s.d_pw,    pw_cap_ ? S * pw_cap_ : 0);
-    pair(&s.h_pwcu,  &s.d_pwcu,  pw_cap_ ? S + 1 : 0);
     /* Host-only (derived metadata is copied into the planned arena), but carved on both sides to
      * keep device offsets equal to host offsets. */
     {
@@ -224,7 +233,8 @@ int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
      * one build. */
     int64_t worst_pay = 0;
     for (const Group& g : s.groups) worst_pay += max_seqs_ * g.max_blocks * (int64_t)sizeof(int32_t);
-    const int64_t worst_ranges = worst_pay / k_range_max + max_seqs_ * (int64_t)s.groups.size() + 1;
+    const int64_t sparse_t_ranges = 4 + (int64_t)s.groups.size();
+    const int64_t worst_ranges = worst_pay / k_range_max + max_seqs_ * (int64_t)s.groups.size() + sparse_t_ranges + 1;
     ranges_.reserve((size_t)worst_ranges);
     ring_.bytes = kRingBuilds * (s.host_bytes + worst_ranges * (int64_t)sizeof(RadCopyRange) + k_carve_align);
     ring_.host = static_cast<char*>(rad_dev_alloc(ring_.bytes, RAD_MEM_HOST_PINNED));
@@ -1017,7 +1027,8 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     /* The span: fixed prefix, payload and range list, each at its bound (one range per row or
      * state group plus one per k_range_max of payload). Only what the build uses is held once
      * known. */
-    const int64_t max_ranges = pay_need / k_range_max + n_seq * (int64_t)s.groups.size() + 1;
+    const int64_t sparse_t_ranges = 4 + (int64_t)s.groups.size();
+    const int64_t max_ranges = pay_need / k_range_max + n_seq * (int64_t)s.groups.size() + sparse_t_ranges + 1;
     int64_t off = 0;
     const int64_t need = align_up(s.bt_base + align_up(pay_need, 16) +
                                   max_ranges * (int64_t)sizeof(RadCopyRange), k_carve_align);
@@ -1316,6 +1327,25 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         RAD_ERR("step batch: build_groups -> %s", rad_strerror(st));
         return nullptr;
     }
+    /* Compact decode/draft upload: when no multimodal/LoRA/lookahead arrays are active and live
+     * token counts are small, copy only [0, s.small_end) as prefix and push the live slices of the
+     * token-sized arrays as ranges instead of transferring the full ~240 KiB max_tok slab tail. */
+    const bool compact_upload = !mm_on_ && !bidi_on_ && !lora_on_ && n_ahead == 0 &&
+                                n_tok <= 128 && n_out <= 128 && s.small_end < s.bt_base;
+    if (compact_upload) {
+        auto push_live = [&](const int32_t* hptr, int64_t count) {
+            if (count <= 0 || !hptr) return;
+            const int64_t boff = reinterpret_cast<const char*>(hptr) - (ring_.host + off);
+            ranges_.push_back(RadCopyRange{ boff, boff, count * (int64_t)sizeof(int32_t) });
+        };
+        push_live(s.h_tok,    n_tok);
+        push_live(s.h_pos,    n_tok);
+        push_live(s.h_parent, n_tok);
+        push_live(s.h_out,    n_out);
+        for (const Group& g : s.groups) push_live(g.h_slot, n_tok);
+    }
+    const int64_t upload_prefix = compact_upload ? s.small_end : s.bt_base;
+
     const int64_t rng_at = s.bt_base + align_up(pay_words_ * (int64_t)sizeof(int32_t), 16);
     const int n_rng = (int)ranges_.size();
     if (n_rng > max_ranges) {
@@ -1332,16 +1362,14 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      *
      * Below bt_base the device slab mirrors the host span byte for byte (carve() aligns offsets,
      * not pointers), so a step's whole staging crosses in one transfer, with changed block-table
-     * entries as ranges in the same dispatch. Copying per array would move fewer bytes, but a
-     * decode step has about 2 KB live across dozens of arrays, where per-transfer dispatch cost
-     * dominates; the unused tail costs a few microseconds of DMA. Since everything crosses every
-     * step, `num_accepted` needs no gate.
+     * entries (and on compact decode/draft steps, the live token-array slices) as ranges in the
+     * same dispatch.
      *
      * The copy stays on the compute stream. A separate staging stream is slower at every
      * concurrency: the copy must wait on an event for the step that last read the slab, adding
      * cross-stream round-trips, while on the compute stream it issues in line. Do not move it. */
     for (size_t r = 0; r < ranks_.size(); ++r) {
-        const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, s.bt_base, rng, n_rng,
+        const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, upload_prefix, rng, n_rng,
                                                ranks_[r].stream);
         if (st < 0) {
             forget_tables();

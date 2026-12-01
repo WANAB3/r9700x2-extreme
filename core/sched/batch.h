@@ -209,6 +209,7 @@ private:
          * table entries, packed) followed by the ranges saying where each run lands (see
          * BtMirror). `dev_bytes` is the allocation, sized for every group's largest table. */
         int32_t* bt_h0 = nullptr;  int32_t* bt_d0 = nullptr;
+        int64_t  small_end = 0;
         int64_t  bt_base = 0;
         /* One device slab per rank, required for correctness: a single slab on rank 0 would leave
          * other ranks' reads unordered against rank 0's copies. Per rank, each upload is a

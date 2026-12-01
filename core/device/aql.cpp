@@ -2818,14 +2818,20 @@ int a_event_elapsed_ms(RadEvent ra, RadEvent rb, float* out) {
 
 /* ---- copies and fills */
 
-int blit_copy(Stream* s, void* dst, const void* src, int64_t bytes, uint8_t fence) {
+inline bool stream_is_gfx12(const Stream* s) {
+    return s && s->ord < (int)G().dev.size() &&
+           G().dev[(size_t)s->ord].isa.compare(0, 5, "gfx12") == 0;
+}
+
+int blit_copy(Stream* s, void* dst, const void* src, int64_t bytes, uint8_t fence,
+              int sys_dir = 0) {
     set_next_fence(fence);
-    const bool link = (fence & (kFenceAcquireSystem | kFenceReleaseSystem)) != 0;
-    /* Chain small H2D copies (e.g. sampler params/couple/trav staging right after lm_head): the
-     * packet still carries kFenceAcquireSystem for host writes already in pinned RAM, while
-     * dropping the hardware pipeline barrier bit between chained dispatches. */
+    const bool link = sys_dir != 0 || (fence & (kFenceAcquireSystem | kFenceReleaseSystem)) != 0;
+    /* Chain small H2D copies (e.g. sampler params/couple/trav staging right after lm_head): on
+     * gfx12 sys_dir uses SCOPE_SYS bypass loads/stores with no AQL system fence; elsewhere the
+     * packet still carries kFenceAcquireSystem while dropping the barrier bit. */
     const bool chain_link = link && (fence & kFenceReleaseSystem) == 0 && bytes <= 65536;
-    const int rc = rad_aql_blit_copy(dst, src, (uint64_t)bytes, s, link, chain_link);
+    const int rc = rad_aql_blit_copy(dst, src, (uint64_t)bytes, s, link, chain_link, sys_dir);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }
@@ -2873,6 +2879,13 @@ int a_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream rs) {
     if (ld == kPageable || ls == kPageable)
         return pageable_copy(s, ld == kPageable ? dst : (void*)gd, ld,
                              ls == kPageable ? src : gs, ls, bytes);
+    const bool aligned4 = (((uintptr_t)gd | (uintptr_t)gs | (uintptr_t)bytes) & 3u) == 0;
+    if (rad_dev_chain_enabled() && stream_is_gfx12(s) && aligned4) {
+        if (ls == kHost && ld == kDevLocal && bytes <= 65536)
+            return blit_copy(s, (void*)gd, gs, bytes, 0, /*sys_dir=*/1);
+        if (ls == kDevLocal && ld == kHost && bytes <= 4096)
+            return blit_copy(s, (void*)gd, gs, bytes, 0, /*sys_dir=*/2);
+    }
     const uint8_t fence = (ls != kDevLocal ? kFenceAcquireSystem : 0) |
                           (ld != kDevLocal ? kFenceReleaseSystem : 0);
     return blit_copy(s, (void*)gd, gs, bytes, fence);
@@ -2894,11 +2907,17 @@ int a_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
             RAD_TRY(a_memcpy_async((char*)dst + r * dpitch, (const char*)src + r * spitch, width, rs));
         return RAD_OK;
     }
-    const uint8_t fence = (ls != kDevLocal ? kFenceAcquireSystem : 0) |
-                          (ld != kDevLocal ? kFenceReleaseSystem : 0);
+    const bool aligned8 = (((uintptr_t)gd | (uintptr_t)gs | (uintptr_t)dpitch |
+                            (uintptr_t)spitch | (uintptr_t)width) & 7u) == 0;
+    const bool sys_d2h = rad_dev_chain_enabled() && stream_is_gfx12(s) &&
+                         ls == kDevLocal && ld == kHost && aligned8 &&
+                         width * height <= 8192;
+    const uint8_t fence = sys_d2h ? 0
+                                  : ((ls != kDevLocal ? kFenceAcquireSystem : 0) |
+                                     (ld != kDevLocal ? kFenceReleaseSystem : 0));
     set_next_fence(fence);
     const int rc = rad_aql_blit_copy2d((void*)gd, (uint64_t)dpitch, gs, (uint64_t)spitch,
-                                       (uint64_t)width, (uint64_t)height, s);
+                                       (uint64_t)width, (uint64_t)height, s, sys_d2h);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }
@@ -2931,10 +2950,14 @@ int a_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
                          (const void*)ranges);
         return RAD_E_UNSUPPORTED;
     }
-    set_next_fence((ls != kDevLocal || lr != kDevLocal ? kFenceAcquireSystem : 0) |
-                   (ld != kDevLocal ? kFenceReleaseSystem : 0));
+    const bool sys_h2d = rad_dev_chain_enabled() && stream_is_gfx12(s) &&
+                         ls == kHost && (n == 0 || lr == kHost) && ld == kDevLocal &&
+                         prefix <= 16384 && n <= 32;
+    set_next_fence(sys_h2d ? 0
+                           : ((ls != kDevLocal || lr != kDevLocal ? kFenceAcquireSystem : 0) |
+                              (ld != kDevLocal ? kFenceReleaseSystem : 0)));
     const int rc = rad_aql_blit_ranges((void*)gd, gs, (uint64_t)prefix, (const RadCopyRange*)gr,
-                                       n, s);
+                                       n, s, sys_h2d);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }
