@@ -92,8 +92,21 @@ __global__ void r4d_ar_oneshot_2rank_exact_kernel(
     const unsigned long long t0 = wall_clock64();
     while (wall_clock64() - t0 < 2000ull) __builtin_amdgcn_s_sleep(8);   // 100 MHz: 20 us
   }
-  // Push the chunk to the peer slot, 4x unrolled for memory-level parallelism.
-  {
+  // Push the chunk to the peer slot, caching up to 8 local int4 words in registers across
+  // the P2P spin-wait so the post-handshake reduce avoids re-reading in4 from HBM/L2.
+  constexpr int kOsRegCap = 8;
+  int4 loc[kOsRegCap];
+  const int n_iter = (end > start + tid) ? ((end - 1 - (start + tid)) / nt + 1) : 0;
+  const bool cached = (n_iter <= kOsRegCap);
+  if (cached) {
+    int idx = 0;
+    for (int k = start + tid; k < end; k += nt, ++idx) {
+      const int4 v = in4[k];
+      loc[idx] = v;
+      ps[k] = v;
+      hck += r4d_archk_u4(v, 4u * (unsigned)k);
+    }
+  } else {
     int k = start + tid;
     for (; k + 3 * nt < end; k += 4 * nt) {
       int4 v0 = in4[k], v1 = in4[k + nt], v2 = in4[k + 2 * nt], v3 = in4[k + 3 * nt];
@@ -131,8 +144,12 @@ __global__ void r4d_ar_oneshot_2rank_exact_kernel(
       h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
   });
   ms = r4d_archk_moved(ms, md);
-  // Reduce the chunk, 4x unrolled: out = local input + peer input (staged in local scratch).
-  {
+  // Reduce the chunk: reuse register-cached local words when the chunk fit in kOsRegCap.
+  if (cached) {
+    int idx = 0;
+    for (int k = start + tid; k < end; k += nt, ++idx)
+      out4[k] = vadd<T, LANES>(loc[idx], ms[k]);
+  } else {
     int k = start + tid;
     for (; k + 3 * nt < end; k += 4 * nt) {
       out4[k]          = vadd<T, LANES>(in4[k],          ms[k]);
@@ -177,7 +194,18 @@ __global__ void r4d_ar_hc_write_kernel(
   int end = start + w; if (end > n16) end = n16;
   unsigned int hck = 0u;   // the push check (r4d_ar_seq.h)
 
-  {
+  int4 loc[8];
+  const int n_iter = end > start + tid ? (end - (start + tid) + nt - 1) / nt : 0;
+  const bool cached = (n_iter <= 8);
+  if (cached) {
+    int idx = 0;
+    for (int k = start + tid; k < end; k += nt, ++idx) {
+      const int4 v = y4[k];
+      loc[idx] = v;
+      ps[k] = v;
+      hck += r4d_archk_u4(v, 4u * (unsigned)k);
+    }
+  } else {
     int k = start + tid;
     for (; k + 3 * nt < end; k += 4 * nt) {
       int4 v0 = y4[k], v1 = y4[k + nt], v2 = y4[k + 2 * nt], v3 = y4[k + 3 * nt];
@@ -209,12 +237,23 @@ __global__ void r4d_ar_hc_write_kernel(
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   const int wpr = n >> 3;                 // 16B words a row
-  for (int k = start + tid; k < end; k += nt) {
-    const int4 r = vadd<__hip_bfloat16, 8>(y4[k], ms[k]);
-    y4[k] = r;
-    const int row = k / wpr, i0 = (k - row * wpr) * 8;
-    r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
-                         reinterpret_cast<const unsigned short*>(&r));
+  if (cached) {
+    int idx = 0;
+    for (int k = start + tid; k < end; k += nt, ++idx) {
+      const int4 r = vadd<__hip_bfloat16, 8>(loc[idx], ms[k]);
+      y4[k] = r;
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                           reinterpret_cast<const unsigned short*>(&r));
+    }
+  } else {
+    for (int k = start + tid; k < end; k += nt) {
+      const int4 r = vadd<__hip_bfloat16, 8>(y4[k], ms[k]);
+      y4[k] = r;
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                           reinterpret_cast<const unsigned short*>(&r));
+    }
   }
   if (CH::on) r4d_chain_done();
 }
@@ -300,13 +339,27 @@ __global__ void r4d_ar_gather_hc_write_kernel(
     __syncthreads();
   }
 
-  /* Gather one word per thread per pass; push it and keep it. */
-  for (int k = start + tid; k < end; k += nt) {
-    const int row = k / wpr, i0 = (k - row * wpr) * 8;
-    const int4 out = r4d_ar_gather_word<INV>(G, inv, s_i, s_w, s_g, row, row - row_lo, i0);
-    y4[k] = out;
-    ps[k] = out;
-    hck += r4d_archk_u4(out, 4u * (unsigned)k);
+  /* Gather one word per thread per pass; cache up to 8 words in regs to skip y4 round-trip. */
+  int4 loc[8];
+  const int n_iter = end > start + tid ? (end - (start + tid) + nt - 1) / nt : 0;
+  const bool cached = (n_iter <= 8);
+  if (cached) {
+    int idx = 0;
+    for (int k = start + tid; k < end; k += nt, ++idx) {
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      const int4 out = r4d_ar_gather_word<INV>(G, inv, s_i, s_w, s_g, row, row - row_lo, i0);
+      loc[idx] = out;
+      ps[k] = out;
+      hck += r4d_archk_u4(out, 4u * (unsigned)k);
+    }
+  } else {
+    for (int k = start + tid; k < end; k += nt) {
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      const int4 out = r4d_ar_gather_word<INV>(G, inv, s_i, s_w, s_g, row, row - row_lo, i0);
+      y4[k] = out;
+      ps[k] = out;
+      hck += r4d_archk_u4(out, 4u * (unsigned)k);
+    }
   }
   r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s);
   if (drain == 1) __threadfence_system();
@@ -329,12 +382,23 @@ __global__ void r4d_ar_gather_hc_write_kernel(
   ms = r4d_archk_moved(ms, md);
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
-  for (int k = start + tid; k < end; k += nt) {
-    const int4 r = vadd<__hip_bfloat16, 8>(y4[k], ms[k]);
-    y4[k] = r;
-    const int row = k / wpr, i0 = (k - row * wpr) * 8;
-    r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
-                         reinterpret_cast<const unsigned short*>(&r));
+  if (cached) {
+    int idx = 0;
+    for (int k = start + tid; k < end; k += nt, ++idx) {
+      const int4 r = vadd<__hip_bfloat16, 8>(loc[idx], ms[k]);
+      y4[k] = r;
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                           reinterpret_cast<const unsigned short*>(&r));
+    }
+  } else {
+    for (int k = start + tid; k < end; k += nt) {
+      const int4 r = vadd<__hip_bfloat16, 8>(y4[k], ms[k]);
+      y4[k] = r;
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                           reinterpret_cast<const unsigned short*>(&r));
+    }
   }
   if (CH::on) r4d_chain_done();
 }
