@@ -1331,7 +1331,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      * token counts are small, copy only [0, s.small_end) as prefix and push the live slices of the
      * token-sized arrays as ranges instead of transferring the full ~240 KiB max_tok slab tail. */
     const bool compact_upload = !mm_on_ && !bidi_on_ && !lora_on_ && n_ahead == 0 &&
-                                n_tok <= 128 && n_out <= 128 && s.small_end < s.bt_base;
+                                n_tok <= 256 && n_out <= 256 && s.small_end < s.bt_base;
     if (compact_upload) {
         auto push_live = [&](const int32_t* hptr, int64_t count) {
             if (count <= 0 || !hptr) return;

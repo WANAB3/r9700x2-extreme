@@ -949,8 +949,18 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
                                     (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), serial_done_,
                                     r0.ctx.stream()));
     }
+    int32_t max_card = -1;
+    const StepPlan& splan = sched_.plan();
+    for (size_t i = 0; i < splan.e.size(); ++i)
+        if (i < so.first_row.size() && so.first_row[i] >= 0 && splan.e[i].card > max_card)
+            max_card = splan.e[i].card;
+    for (int i = 0; i < n; ++i)
+        if (serial_row_[(size_t)i].card > max_card) max_card = serial_row_[(size_t)i].card;
+    const int64_t n_slots = max_card >= 0
+                          ? std::min<int64_t>(cfg_.max_seqs, (int64_t)max_card + 1)
+                          : (int64_t)cfg_.max_seqs;
     RAD_TRY(rad_memcpy_async(slots_host_, r0.step_slots,
-                             (int64_t)cfg_.max_seqs * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
+                             n_slots * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
     return RAD_OK;
 }
 
@@ -1672,8 +1682,17 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                                     (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), steps,
                                     r0.ctx.stream()));
     }
+    int32_t max_card = -1;
+    const StepPlan& bplan = sched_.plan();
+    for (size_t i = 0; i < bplan.e.size(); ++i)
+        if (bplan.e[i].card > max_card) max_card = bplan.e[i].card;
+    for (int i = 0; i < n; ++i)
+        if (block_row_[(size_t)i].card > max_card) max_card = block_row_[(size_t)i].card;
+    const int64_t n_slots = max_card >= 0
+                          ? std::min<int64_t>(cfg_.max_seqs, (int64_t)max_card + 1)
+                          : (int64_t)cfg_.max_seqs;
     RAD_TRY(rad_memcpy_async(slots_host_, r0.step_slots,
-                             (int64_t)cfg_.max_seqs * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
+                             n_slots * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
     block_rows_ = n;
     return RAD_OK;
 }

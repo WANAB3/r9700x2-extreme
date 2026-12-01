@@ -2885,7 +2885,7 @@ int a_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream rs) {
     if (rad_dev_chain_enabled() && stream_is_gfx12(s) && aligned4) {
         if (ls == kHost && ld == kDevLocal && bytes <= 65536)
             return blit_copy(s, (void*)gd, gs, bytes, 0, /*sys_dir=*/1);
-        if (ls == kDevLocal && ld == kHost && bytes <= 4096)
+        if (ls == kDevLocal && ld == kHost && bytes <= 65536)
             return blit_copy(s, (void*)gd, gs, bytes, 0, /*sys_dir=*/2);
     }
     const uint8_t fence = (ls != kDevLocal ? kFenceAcquireSystem : 0) |
@@ -2913,7 +2913,7 @@ int a_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
                             (uintptr_t)spitch | (uintptr_t)width) & 7u) == 0;
     const bool sys_d2h = rad_dev_chain_enabled() && stream_is_gfx12(s) &&
                          ls == kDevLocal && ld == kHost && aligned8 &&
-                         width * height <= 8192;
+                         width * height <= 65536;
     const uint8_t fence = sys_d2h ? 0
                                   : ((ls != kDevLocal ? kFenceAcquireSystem : 0) |
                                      (ld != kDevLocal ? kFenceReleaseSystem : 0));
@@ -2954,7 +2954,7 @@ int a_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
     }
     const bool sys_h2d = rad_dev_chain_enabled() && stream_is_gfx12(s) &&
                          ls == kHost && (n == 0 || lr == kHost) && ld == kDevLocal &&
-                         prefix <= 16384 && n <= 32;
+                         prefix <= 32768 && n <= 64;
     set_next_fence(sys_h2d ? 0
                            : ((ls != kDevLocal || lr != kDevLocal ? kFenceAcquireSystem : 0) |
                               (ld != kDevLocal ? kFenceReleaseSystem : 0)));
