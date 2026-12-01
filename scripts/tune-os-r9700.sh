@@ -55,11 +55,14 @@ apply_runtime() {
     [ "$(cat "$card/device/device" 2>/dev/null || true)" = "0x7551" ] || continue
     local lvl="$card/device/power_dpm_force_performance_level"
     local prof="$card/device/pp_power_profile_mode"
+    # Reset to auto first so any prior 'high' sclk cap (2350 MHz on gfx1201) is cleared cleanly
+    echo "auto" > "$lvl" 2>/dev/null || true
     if [ "$mode" = "compute" ]; then
       echo "manual" > "$lvl"
       echo "5" > "$prof"
     elif [ "$mode" = "fabric" ]; then
-      # Stock-voltage 24/7 fabric/memory/SoC DPM lock (fclk=2400, socclk=1476, mclk=1258) with dynamic sclk
+      # Stock-voltage 24/7 max fabric/memory/SoC DPM lock (fclk=2400, socclk=1476, mclk=1258)
+      # while keeping sclk unlocked so RDNA4 dynamically boosts to ~2.9-3.1 GHz (NOT capped at 2350 MHz).
       echo "manual" > "$lvl"
       echo "5" > "$prof"
       for tbl in pp_dpm_fclk pp_dpm_socclk pp_dpm_mclk; do
@@ -70,7 +73,8 @@ apply_runtime() {
         fi
       done
     elif [ "$mode" = "high" ]; then
-      # Stock-voltage 24/7 max DPM lock (fclk=2400, socclk=1476, mclk=1258, sclk=max; zero cold-burst lag)
+      # WARNING: on gfx1201 (R9700) 'high' caps sclk at ~2320 MHz (disables 2.9+ GHz boost, ~14% slower).
+      # Prefer --gpu-mode fabric or --gpu-mode compute instead.
       echo "high" > "$lvl"
     else
       echo "auto" > "$lvl"
