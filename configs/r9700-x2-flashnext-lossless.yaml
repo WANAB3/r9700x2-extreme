@@ -50,16 +50,17 @@ models:
     prefill-span-pass: step
     prefill-span-min: 0
     # Hardware sweet spot on 2x R9700 (q_len <= 10: 8 attn waves, 18.5 KiB GDN LDS = 3 WG/WGP):
-    #   - Stochastic (T > 0): adaptive depth 1..8, stop threshold 0.60 (~329-330 tok/s)
-    #   - Greedy (T = 0):     adaptive depth 1..9, stop threshold 0.75 (~340 tok/s)
+    #   - Stochastic (T > 0): adaptive depth 1..9, stat=path, stop threshold 0.78 (~338+ tok/s)
+    #   - Greedy (T = 0):     adaptive depth 1..9, stop threshold 0.75 (~350+ tok/s)
     num-speculative-tokens: 9
     draft-coupling: on
     draft-verify: traversal
     draft-depth: adaptive
     draft-depth-min: 1
-    draft-depth-max: 8
+    draft-depth-max: 9
     draft-depth-max-greedy: 9
-    draft-depth-stop: 0.60
+    draft-depth-stat: path
+    draft-depth-stop: 0.78
     draft-depth-stop-greedy: 0.75
     # Issue-ahead-safe 2x-lookahead hybrid suffix (skips wasted MTP rounds on verbatim runs;
     # keep draft-suffix-max <= 9 so all 36 GDN layers stay fused inside RU_CVT=10):

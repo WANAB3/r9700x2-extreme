@@ -10,15 +10,30 @@ All measurements use the exact same model (`qwen3.8-next-flash-uncensored-iqr-v4
 
 ### End-to-End vs Stock Radiance 2.4.0
 
-| Metric | Stock Radiance 2.4.0 (`spec=3`) | Round 4 (`0c765114`) | **Round 5 (`4a4f8e51`, `spec=9, tree=1, hybrid-suffix=9/12`)** | Total Gain vs Stock |
+| Metric | Stock Radiance 2.4.0 (`spec=3`) | Round 5 (`compute` / `fabric`) | **Round 6 (`fabric`*; `spec=9, stat=path, stop=0.78`)** | Total Gain vs Pre-mod / R5 `fabric` |
 |---|---:|---:|---:|---:|
-| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` (`280.17` pre-mod) | `342.59 tok/s` | **`347.11 tok/s`** (`code 492.3 / prose 294.4 / jp 254.7`) | **`+60.7 tok/s` (+21.2%)** (`+23.9%` vs pre-mod) |
-| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | `318.85 tok/s` | **`323.61 tok/s`** (`code 460.2 / prose 264.1 / jp 246.6`) | **`+30.6 tok/s` (+10.4%)** |
-| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`541.06` stock suffix) | `578.83 tok/s` | **`594.38 tok/s`** (`py 587.8 / json 601.0`) | **`+53.3 tok/s`** vs stock suffix (`+15.6` vs R4) |
-| **16K Prefill (`16,724 tok`)** | `7,988 tok/s` (`2.09 s`) | `8,061.6 tok/s` | **`8,111.1 tok/s`** (`2.06 s`) | **`+123 tok/s`** |
-| **32K Prefill (`33,337 tok`)** | `7,945 tok/s` (`4.20 s`) | `8,165.4 tok/s` | **`8,105.5 tok/s`** (`4.12 s`) | **`+161 tok/s`** |
-| **Card cycle `d=9` (`cyc[9]`)** | — | `17,791 µs` | **`17,422 µs`** | **`-369 µs`** vs R4 |
-| **Added quality loss vs stock IQR-V4** | baseline | 0.00% | **0.00%** (5/5 bit-identical greedy SHAs + 42.56M unit-test checks + exact RheoSampling traversal verify) | Strictly lossless |
+| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` (`280.17` pre-mod) | `347.11` / `345.65 tok/s` | **`351.00 tok/s`** (`code 498.3 / prose 297.5 / jp 257.2`) | **`+70.83 tok/s` (+25.3%)** vs pre-mod (`+5.35` vs R5 `fabric`) |
+| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | `323.61` / `320.77 tok/s` | **`338.03 tok/s`** (`code 488.4 / prose 274.5 / jp 251.2`; 40-seed `338.15`) | **`+45.0 tok/s` (+15.4%)** vs stock (`+17.26` vs R5 `fabric`) |
+| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`541.06` stock suffix) | `594.38` / `601.17 tok/s` | **`608.59 tok/s`** (`py 607.5 / json 609.7`) | **`+67.5 tok/s`** vs stock suffix (`+7.42` vs R5 `fabric`) |
+| **16K Prefill (`16,719 tok`, warm)** | `7,988 tok/s` (`2.09 s`) | `8,111.1` / `8,085.6 tok/s` | **`8,297.6 tok/s`** (`2.02 s`; cold+warm med `8,123.0`) | **`+310 tok/s`** vs stock (`+212.0` vs R5 `fabric`) |
+| **32K Prefill (`33,331 tok`, warm)** | `7,945 tok/s` (`4.20 s`) | `8,105.5` / `8,057.4 tok/s` | **`8,249.8 tok/s`** (`4.04 s`; cold+warm `8,097.7`) | **`+305 tok/s`** vs stock (`+192.4` vs R5 `fabric`) |
+| **Added quality loss vs stock IQR-V4** | baseline | 0.00% | **0.00%** (5/5 bit-identical greedy SHAs + 33/33 ctest + `r4d_selftest` byte-identical + exact RheoSampling traversal) | Strictly lossless |
+
+> *Round 6 live A/B numbers were measured on `--gpu-mode fabric` (300 W PPT-limited by locked clocks); switching back to `--gpu-mode compute` adds another ~`+1.5..+2.8 tok/s` decode and `+25..+48 tok/s` prefill on top.*
+
+### Back-to-Back Round 6 Progression (Zero-Degradation Runtime + Prefill + Speculative Path Tuning, `--gpu-mode fabric`)
+
+All Round 6 commits verified 5/5 bit-identical greedy SHA-256 (`code: b4091360221c`, `prose: 75add69e4c64`, `jp: f0c1967a30d5`, `py_refactor: 633a31cf2f3d`, `json_copy: e21dd923840e`) and 33/33 unit+GPU tests (`advance_test`, `sched_test`, `runtime_test`, `runtime_test_card`, `runtime_test_hostkargs`, `place_test`, `place_test_card`, `expert_restore_test`, `mtp_rrs_test_shard0..13`, `spechub_*`, `r4d_ar_links_test`, `shipped_plugins_test`) + `r4d_selftest --perfhc 4096 10` byte-identical:
+
+| Commit / Stage | Greedy avg (`code / prose / jp`) | Prod20 `T=0.6` (`code / prose / jp`) | Edit Greedy (`py / json`) | 16K / 32K Prefill (cold+warm; *warm) | Key Change |
+|---|---:|---:|---:|---:|---|
+| Round 5 baseline (`b097e855`, `fabric`) | `345.65` (`489.9 / 293.6 / 253.5`) | `320.77` (`456.6 / 261.2 / 244.5`) | `601.17` | `8,085.6 / 8,057.4` | Round 6 baseline (`fabric`) |
+| Step 2 (`11d5bcaa`) | `346.69` (`491.1 / 294.5 / 254.5`) | `322.32` (`458.3 / 263.0 / 245.7`) | `604.42` (`604.0 / 604.9`) | `8,071.4 / 8,057.3` | Startup lent KV/arena prefill (`7,127` experts in `193 ms` ranked by `profile_share`), adaptive flex turnover slots (`n_turn == 0` fix), `2000 -> 250 ms` post-prefill arena re-loan |
+| Step 3 (`2afec048`) | `346.69` | `322.32` | `604.42` | `*8,196.5 / *8,164.8` | Replace 10 pure-LDS `__syncthreads()` with `hc_lds_barrier()` in prefill `hc_read` kernels (`+125 / +108 tok/s`) |
+| Step 4b (`e55f88d7`) | `348.33` (`493.9 / 295.5 / 255.6`) | `324.01` (`460.9 / 264.4 / 246.7`) | `606.97` (`606.4 / 607.5`) | `8,078.4 / 8,069.0` | Compact decode/MTP batch upload (`~240 KiB -> ~7.75 KiB` + live token slices) and chained `gfx12` `SCOPE_SYS` H2D/D2H blits (`r4dchain_copy_ranges_h2d_small`, `r4dchain_copy_link_{h2d,d2h}`, `r4dchain_copy2d_d2h8`) |
+| Step 4c (`efa9cd1e`) | `350.61` (`497.8 / 297.4 / 256.7`) | `325.75` (`463.7 / 265.7 / 247.8`) | `607.63` (`606.6 / 608.7`) | `8,076.2 / 8,061.8` | Skip unused device PLE draft hints (`ngram_hint` + `op_hint_gather` via `rad_ctx_op_domain`) and unused system-scope `host_touch_ev_` barriers when `host_op_count_ == 0` |
+| Step 4d (`8342bd78`) | `350.49` (`497.4 / 297.3 / 256.8`) | `325.86` (`463.7 / 265.8 / 248.0`) | `608.03` (`606.8 / 609.3`) | `8,107.4 / 8,083.6` | Write device `embed_lookup_q` directly to VRAM `b_embd` (eliminates `160 MiB`/`320 MiB` PCIe bounce per 16K/32K prefill, zero extra VRAM) + `RAD_EVENT_NO_EPOCH` for `tok_end_` |
+| **Step 5 (final YAML)** | **`351.00`** (`498.3 / 297.5 / 257.2`) | **`338.03`** (`488.4 / 274.5 / 251.2`) | **`608.59`** (`607.5 / 609.7`) | **`8,123.0 / 8,097.7`** (`*8,297.6 / *8,249.8`) | `draft-depth-max: 9`, `draft-depth-stat: path`, `draft-depth-stop: 0.78`, `draft-depth-stop-greedy: 0.75`, `RADIANCE_MTP_TREE=1` (40-seed `T=0.6`: `338.15`, 15-seed `T=0.7`: `336.46`) |
 
 ### Back-to-Back Round 5 Progression (Hardware-Timestamp Guided, `--gpu-mode compute`)
 
@@ -161,6 +176,13 @@ The following ideas were benchmarked and intentionally **reverted** or **kept of
 - Tightening `nt` (`ar_reg_nt`) below `1024` in 2-rank AR register kernels: asymmetric SIMD wave distribution (`+36..69 µs` at depths 2–3).
 - `iqr_m16_rtb_kernel` (`KW=1/2, RTB=4` in `r4d_gemm_iqr.hip`): pre-chain `D::fetch` clogged `hc_up_w`'s quantize/rotate tail (`-15..-25 tok/s`).
 - Run-aligned 4-wave grid (`HC_ALIGN`) & `TPW=2` in `r4d_moe_iqr.hip`, `down_dec G=2/4` in `r4d_moe.hip`: pushed 3-row runs out of `dot_run` into WMMA+LDS (`-6.3 tok/s`) or raised VGPR pressure (`-1.4 tok/s`).
+- **Round 6 rejected experiments** (tested & reverted):
+  - `prefill-span-first: on`: regressed 16K (`8,196.5 -> 8,124.9`), 32K (`8,164.8 -> 8,083.6`), and Greedy (`345.90 -> 344.55`).
+  - Raising `host-pool-mib` to `11776`/`12544`: gave extra VRAM to KV rather than creating prefill-ring room (`56 MiB left`), displacing resident experts (`-2.4..-3.0 tok/s` decode, `-113..-143 tok/s` prefill).
+  - Removing `nt_load_u4` (cached loads) in `mtp_enter_e4m3_m1_gemv`: evicted 25.6 KiB activations from L1/L2 (`39.2 -> 59.2 us`, `345 -> 228 GB/s`; live Greedy `-2.82`, Prod20 `-2.08`).
+  - `num-speculative-tokens: 12 / 15` (non-tree): `attn_decode_gqa12` caps at `q_len <= 10`, falling back to unfused prefill attention (`-32..-41 tok/s` on general decode).
+  - Widened MTP trees (`root=0, d=4..5, w=2..3`) & `gtree=1`: extra MoE verify rows hurt `jp` (`-5.5 tok/s` vs `TREE=1`) and `gtree=1` / `stop_g != 0.75` flipped 2/5 bf16-tie greedy SHAs.
+  - Ryzen 9 9950X3D CCD pinning (`taskset` CCD0 `0-7,16-23` 3D V-Cache / CCD1 `8-15,24-31` high-clock): within `±0.2 tok/s` noise of default OS scheduling.
 - Stock `draft-suffix: on` (without Mod #5 2×-lookahead + `*rounds = 1` cap): ran and discarded 8–9 MTP draft rounds during verbatim copies (`-70 tok/s` vs Mod #5).
 - `draft-depth-lag: 0`: `+200..400 µs/step` slower at every depth (`-8.4 tok/s`).
 - `q_len <= 16` (`spec >= 10`) on MoE-512: increased distinct routed experts (`top_k=10/row`) and host-pool misses; `q_len <= 10` (`spec=8/9`) is the Pareto optimum.
