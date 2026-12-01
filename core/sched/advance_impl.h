@@ -108,6 +108,24 @@ RAD_ADV_FN void adv_pos(const AdvanceArgs& a, int32_t* pos, int32_t row, int32_t
 }
 
 RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
+    if (a.mode == ADV_GRAFT) {
+        if (i != 0) return;
+        StepSlot& S = a.st[a.round];
+        const int32_t d = a.n_groups;
+        const int32_t u = a.row_pitch;
+        const int32_t k = a.n_eog;
+        for (int32_t j = 0; j < d && j < RAD_SCHED_MAX_SPEC; ++j) S.par[j] = j;
+        if (k >= 1 && d < RAD_SCHED_MAX_SPEC) {
+            S.tok[1 + d] = a.shared_kv;
+            S.par[d]     = u;
+        }
+        if (k >= 2 && d + 1 < RAD_SCHED_MAX_SPEC) {
+            S.tok[2 + d] = a.rot_shift;
+            S.par[d + 1] = u;
+        }
+        S.ntree = d + k;
+        return;
+    }
     const int32_t* rows = adv_i32(a, a.row_off);
     const int32_t rtok = rows[a.row_pitch + i];
     const int32_t rout = rows[2 * a.row_pitch + i];
@@ -258,9 +276,15 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
         const int32_t row0 = out[k];
         for (int32_t j = 0; j < n; ++j) {
             const int32_t jj = j < last ? j : last;
-            if (jj >= aux) tok[k + j] = a.src[rout + jj - aux];
+            const int32_t step_i = jj - aux;
+            const int32_t node = (step_i > 0 && step_i <= S.npath) ? S.path[step_i - 1] : step_i;
+            if (jj >= aux) {
+                tok[k + j] = a.src[rout + node];
+                out[k + j] = row0 + aux + node;
+            } else {
+                out[k + j] = row0 + jj;
+            }
             adv_pos(a, pos, k + j, base + jj);
-            out[k + j] = row0 + jj;
         }
         ctx[i] = base;
         /* The context ends at the last committed position, not at the run's end. Attention places
@@ -288,6 +312,7 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
     }
     case ADV_TAKE:
         S.tok[a.round] = a.src[(int64_t)i * a.src_pitch];
+        S.ntree = 0;
         return;
     case ADV_BLOCK: {
         /* A block drafter's query row: the anchor (the token the verify just chose) at the
@@ -414,6 +439,22 @@ RAD_ADV_FN void adv_compact(const AdvanceArgs& a, int i, int p, int l, int h, in
                 uint16_t* to = reinterpret_cast<uint16_t*>(blk) + dst;
                 for (int32_t c = c0; c < P.rec_elems; c += cstep) to[c] = from[c];
             }
+        }
+        return;
+    }
+
+    if (P.kind == ADV_POOL_QSA_TAIL) {
+        const int32_t base = S.head - S.acc;
+        const int32_t ring = P.n_ent;
+        const int32_t dim  = P.n_chan;
+        uint16_t* st = reinterpret_cast<uint16_t*>(lay) + (int64_t)slot * P.slot_elems;
+        for (int32_t t = 0; t < np; ++t) {
+            const int32_t src = (base + S.path[t]) % ring;
+            const int32_t dst = (base + t + 1) % ring;
+            if (src == dst) continue;
+            const uint16_t* from = st + (int64_t)src * dim;
+            uint16_t* to         = st + (int64_t)dst * dim;
+            for (int32_t c = c0; c < dim; c += cstep) to[c] = from[c];
         }
         return;
     }

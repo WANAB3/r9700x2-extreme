@@ -95,6 +95,7 @@ struct SchedReq {
     void drafter_reset() {
         n_draft      = 0;
         draft_next   = 0;
+        draft_next_tree = false;
         draft_suffix = false;
         suffix_hot   = false;
         conv_cursor  = 0;
@@ -129,6 +130,7 @@ struct SchedReq {
      * drafts the drafter issued for it, which that step verifies. */
     int32_t  entry_next = -1;
     int32_t  draft_next = 0;
+    bool     draft_next_tree = false;
 
     /* Cancelled while a step in flight or a drafter snapshot still names it; its blocks are
      * released once nothing does. Freed earlier, a kernel still writing a block would put one
@@ -409,7 +411,7 @@ public:
      *
      * While the next step is open, commit() leaves continuing requests' blocks in place, and a
      * finished request keeps them until that step has run. */
-    void            expect_draft(uint64_t id, int n);
+    void            expect_draft(uint64_t id, int n, bool is_tree = false);
     const RadBatch* step_next();
     const RadBatch* step_next_locked();
     /* Whether the step just issued likely ends every request it carries; step_next_locked then
@@ -452,6 +454,12 @@ public:
     };
     int serial_begin(int* rounds, SerialRow* out, int max);
     const RadBatch* serial_batch(int round, int step);
+    /* Batched serial MTP tree round (`round >= 2`, single drafting sequence): host-staged exact
+     * frontier tokens, rotary positions, incremental tree masks, and parent carry rows. */
+    const RadBatch* serial_tree_batch(int round, int step, int32_t ctx_len,
+                                      const int32_t* toks, const int32_t* pos,
+                                      const int32_t* par, const int32_t* carry, int n_nodes);
+    int64_t serial_base_pos(int draft_idx) const;
     /* Round 0 is the history pass (null when no row needs one); round 1 is always null, because
      * round 0 carries it. Call serial_end() once the step has committed. */
     void serial_end(int rounds_done);

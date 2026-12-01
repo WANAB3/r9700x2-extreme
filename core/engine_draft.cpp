@@ -12,6 +12,7 @@
 #include "sched/scheduler.h"
 #include "device/device.h"
 #include "rad_gdn_anchor.h"
+#include "rad_mtp_rrs.h"
 
 #include <algorithm>
 #include <chrono>
@@ -201,7 +202,7 @@ int Engine::step_state_init() {
             RAD_MEM_HOST_PINNED));
         if (!depth_rb_) return RAD_E_NOMEM;
         for (RadEvent& e : depth_ev_)
-            RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+            if (!e) RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
         depth_row_.assign((size_t)n_slot, DraftDepthRow{});
         depth_of_.assign((size_t)n_slot, 0);
         RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, the chain goes on while the product of "
@@ -226,6 +227,32 @@ int Engine::step_state_init() {
 
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    if (serial_tree_) {
+        const Program& p0 = ranks_[0]->program;
+        for (size_t i = 0; i < p0.buffers.size(); ++i) {
+            const std::string& nm = p0.buffers[i].name;
+            auto ends = [&](const char* suf) {
+                const size_t n = std::strlen(suf);
+                return nm.size() >= n && nm.compare(nm.size() - n, n, suf) == 0;
+            };
+            if (ends("mtp_didx")) tree_didx_buf_ = (rad_buf)i;
+            if (ends("mtp_dval")) tree_dval_buf_ = (rad_buf)i;
+        }
+        if (!tree_didx_buf_ || !tree_dval_buf_) {
+            RAD_WARN("MTP tree: mtp_didx/mtp_dval buffers not found; disabling serial tree mode");
+            serial_tree_ = false;
+        } else {
+            tree_didx_host_  = static_cast<int32_t*>(rad_dev_alloc(16 * 8 * 4, RAD_MEM_HOST_PINNED));
+            tree_dval_host_  = static_cast<float*>(rad_dev_alloc(16 * 8 * 4, RAD_MEM_HOST_PINNED));
+            tree_slot_stage_ = static_cast<StepSlot*>(rad_dev_alloc((int64_t)sizeof(StepSlot), RAD_MEM_HOST_PINNED));
+            if (!tree_didx_host_ || !tree_dval_host_ || !tree_slot_stage_) return RAD_E_NOMEM;
+            for (RadEvent& e : depth_ev_)
+                if (!e) RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+            RAD_INFO("MTP tree: serial batched tree drafter ready (mtp_didx=%u mtp_dval=%u coupling=%s trav=%s)",
+                     (unsigned)tree_didx_buf_, (unsigned)tree_dval_buf_,
+                     mtp_couple_ ? "on" : "off", cfg_.draft_verify_traversal ? "on" : "off");
+        }
+    }
     return RAD_OK;
 }
 
@@ -252,6 +279,19 @@ void Engine::step_state_fini() {
     step_end_ = nullptr;
     if (tok_end_) rad_event_destroy(tok_end_);
     tok_end_ = nullptr;
+    if (tree_stats_.steps > 0 || tree_stats_.fast_chain > 0) {
+        const double avg_n = tree_stats_.steps > 0 ? (double)tree_stats_.nodes_sum / (double)tree_stats_.steps : 0.0;
+        const double avg_r = tree_stats_.steps > 0 ? (double)tree_stats_.rounds_sum / (double)tree_stats_.steps : 0.0;
+        const double avg_a = tree_stats_.acc_steps > 0 ? (double)tree_stats_.acc_sum / (double)tree_stats_.acc_steps : 0.0;
+        RAD_INFO("MTP tree (final): %llu tree step(s) (%llu branched), %llu fast-chain step(s); "
+                 "avg %.2f draft nodes / %.2f rounds, avg %.3f accepted drafts (%llu verified)",
+                 (unsigned long long)tree_stats_.steps, (unsigned long long)tree_stats_.branched,
+                 (unsigned long long)tree_stats_.fast_chain, avg_n, avg_r, avg_a,
+                 (unsigned long long)tree_stats_.acc_steps);
+    }
+    if (tree_didx_host_) { rad_dev_free(tree_didx_host_, RAD_MEM_HOST_PINNED); tree_didx_host_ = nullptr; }
+    if (tree_dval_host_) { rad_dev_free(tree_dval_host_, RAD_MEM_HOST_PINNED); tree_dval_host_ = nullptr; }
+    if (tree_slot_stage_) { rad_dev_free(tree_slot_stage_, RAD_MEM_HOST_PINNED); tree_slot_stage_ = nullptr; }
 }
 
 /* ------------------------------------------------------------------ the serial driver
@@ -354,6 +394,9 @@ int Engine::tree_compact(int rows) {
             q.n_layers     = layers;
             q.grp          = (int32_t)g;
             if (kind == RAD_KV_FULL || kind == RAD_KV_WINDOW) {
+                /* QSA compressed block keys hold one 4-token block per page and are rebuilt from
+                 * the compacted tail on the next step, not compacted as per-token K/V rows. */
+                if (p.kv_groups[g].name.find("qsa_bkey") != std::string::npos) continue;
                 if (b->rank != 4) continue;
                 const int64_t row = bits > 0 ? b->shape[3] * bits / 8 : 0;
                 if (row <= 0 || row % 4 || (bits != 8 && bits != 16 && bits != 32) ||
@@ -383,8 +426,20 @@ int Engine::tree_compact(int rows) {
                 q.n_head    = (int32_t)((b->shape[1] + kAdvConvChunk - 1) / kAdvConvChunk);
             } else {
                 /* A recurrent state under the anchor form (two copies: the state and the replay
-                 * records, abi/rad_gdn_anchor.h). A group kept per candidate has no records. */
+                 * records, abi/rad_gdn_anchor.h), or QSA's raw-key tail ring (1 copy, [slots, 1, ring, dim]). */
                 const KVGroupPlan* pl = rk.kv.plan((int32_t)g);
+                if (pl && pl->state_copies == 1 &&
+                    p.kv_groups[g].name.find("qsa_tail") != std::string::npos &&
+                    b->rank == 4 && b->shape[1] == 1 && b->shape[2] > 1 && b->shape[3] > 0 && bits == 16) {
+                    q.kind       = ADV_POOL_QSA_TAIL;
+                    q.row_bytes  = 2;
+                    q.n_head     = 1;
+                    q.n_ent      = (int32_t)b->shape[2];
+                    q.n_chan     = (int32_t)b->shape[3];
+                    q.slot_elems = b->shape[2] * b->shape[3];
+                    a.pool[a.n_pool++] = q;
+                    continue;
+                }
                 if (!pl || pl->state_copies != 2) continue;
                 if (b->rank != 4 || (bits != 16 && bits != 32)) {
                     RAD_ERR("speculation: state group %zu (%s, rank %u) is not one a tree's "
@@ -422,6 +477,7 @@ int Engine::tree_compact(int rows) {
  * issue_ahead), so its tokens are streamed up to the chain's rounds later than with a fixed chain;
  * the card is not held up by that. */
 int Engine::depth_row_nodes(int i) const {
+    if (serial_tree_used_ && i == 0) return serial_tree_nodes_;
     if (!depth_cfg_.on) return serial_done_;
     if (i < 0 || (size_t)i >= depth_of_.size()) return 0;
     return depth_of_[(size_t)i];
@@ -656,9 +712,14 @@ void Engine::depth_log_step(const RadBatch* b, const StepOut& so) {
  * Nothing synchronises here: collect_step waits for the ids alone, and the step loop for the
  * passes after the commit, before finish_serial_drafter reads the slots. */
 int Engine::issue_serial_drafter(int step, StepOut& so) {
-    serial_rounds_ = 0;
-    serial_rows_   = 0;
-    serial_done_   = 0;
+    serial_rounds_     = 0;
+    serial_rows_       = 0;
+    serial_done_       = 0;
+    serial_tree_used_  = false;
+    serial_tree_nodes_ = 0;
+    serial_tree_graft_ = false;
+    serial_graft_base_d_ = 0;
+    serial_graft_u_ = -1;
     const bool history_only = drafter_.kind == RAD_DRAFT_HISTORY;
     /* A step issued ahead continues from the card's acceptance, so run it even without drafts. */
     if (!serial_drafting() && !history_only) {
@@ -667,6 +728,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     }
 
     RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
+    if (tree_ && sched_.plan().spec_is_tree) RAD_TRY(tree_compact(-1));
     RAD_TRY(collect_issue(so, /*fence=*/true));
 
     /* serial_begin needs a pass budget even for history alone. The scheduler's speculative
@@ -795,6 +857,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         /* This round's states to the host, when a later round's decision reads them. */
         /* The late choice reads every round but the last. */
         if (adepth && serial_done_ == (rd > 0 ? rd : 1) &&
+            !depth_issued_[serial_done_ - 1] &&
             (serial_done_ <= draft_depth_need(depth_cfg_, rounds) ||
              (depth_load_step_ && depth_cfg_.late)))
             RAD_TRY(depth_readback_issue(serial_done_, n));
@@ -832,6 +895,10 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
      * drafting rows: at depth 1 the last pass is the history pass, whose later rows only carried
      * history (Scheduler::serial_batch). */
     RAD_TRY(advance_all(ADV_TAKE, serial_done_, true, n));
+    if (serial_tree_ && n == 1 && depth_seen_ >= 1) {
+        const int base_d = adepth ? depth_of_[0] : serial_done_;
+        RAD_TRY(try_serial_tree_graft(rounds, n, base_d));
+    }
     Rank& r0 = *ranks_[0];
     if (mtp_couple_) {
         /* Rounds 1..done of the drafting rows, on the same stream as the slots below. */
@@ -893,11 +960,37 @@ int Engine::finish_serial_drafter(const StepOut& so) {
             ++depth_stats_.acc_n[e.n_spec];
         }
     }
+    if (serial_tree_) {
+        for (size_t i = 0; i < plan.e.size(); ++i) {
+            const StepEntry& e = plan.e[i];
+            if (so.first_row[i] >= 0 && e.draft_parent && e.n_spec > 0) {
+                ++tree_stats_.acc_steps;
+                tree_stats_.acc_sum += (uint64_t)std::max(0, so.accepted[i]);
+            }
+        }
+    }
     sched_.serial_end(serial_done_);
     for (DepthPend& pd : depth_pend_) pd.depth = 0;     /* settled above, or never verified */
     if (serial_done_ <= 0 || serial_rows_ <= 0) return RAD_OK;
 
     Rank& r0 = *ranks_[0];
+    if (serial_tree_used_) {
+        const uint64_t seq  = serial_row_[0].seq;
+        const int32_t  card = serial_row_[0].card;
+        if (serial_tree_graft_) {
+            const StepSlot& S = slots_host_[card];
+            for (int j = 0; j < serial_tree_nodes_; ++j) {
+                serial_tree_tok_[j] = S.tok[1 + j];
+                serial_tree_par_[j] = S.par[j];
+            }
+        }
+        if (r0.sampler.allows_speculation(seq)) {
+            const int rc = sched_.set_draft(seq, serial_tree_tok_, serial_tree_nodes_,
+                                            serial_tree_par_);
+            if (mtp_couple_) RAD_TRY(bind_couple_tree(seq, card, rc == RAD_OK));
+        }
+        return RAD_OK;
+    }
     const int rounds = serial_rounds_, done = serial_done_;
     draft_out_.assign((size_t)serial_rows_ * (size_t)rounds, 0);
     for (int i = 0; i < serial_rows_; ++i) {
@@ -953,6 +1046,363 @@ int Engine::finish_serial_drafter(const StepOut& so) {
  * The position is the committed output length after this commit, the n_out the next build_step
  * reads. It comes from the scheduler's commit snapshot, not the plan's Request pointer, which
  * reap() may already have freed (sched/mtp_couple_bind.h). */
+
+/* ================================================================== serial MTP batched tree drafter */
+
+namespace {
+
+struct SerialTreeCfg {
+    bool   rheo        = true;   /* RheoSampling (Thm 8) vs Gumbel-top-k siblings */
+    int    max_w       = 3;      /* max branching factor at grafted node (2=1 sib, 3=2 sibs) */
+    int    max_b       = 6;      /* max total draft nodes after graft (verify = 1 + max_b) */
+    int    max_d       = 2;      /* only graft onto short low-confidence chains (base_d <= max_d) */
+    double bq          = 0.22;   /* min 2nd-slot priority to graft 1st sibling */
+    double b3          = 0.14;   /* min 3rd-slot priority to graft 2nd sibling */
+    double fq          = 0.52;   /* node top-1 < fq to be eligible for grafting */
+    int    qsa_max     = 2051;   /* fall back to chain when bpos+2+N > qsa_max */
+    bool   greedy_tree = false;  /* sampled-only by default (100% bit-exact greedy SHAs) */
+    bool   root_only   = true;   /* graft at root u==0 (reach = 1.0) */
+};
+
+static const SerialTreeCfg& serial_tree_cfg() {
+    static const SerialTreeCfg c = []() {
+        SerialTreeCfg cfg{};
+        const char* env = std::getenv("RADIANCE_MTP_TREE");
+        if (!env || !*env) return cfg;
+        std::string s(env);
+        if (s.rfind("gumbel", 0) == 0) cfg.rheo = false;
+        else if (s.rfind("rheo", 0) == 0 || s.rfind("graft", 0) == 0) cfg.rheo = true;
+        auto parse_kv = [&](const std::string& tok) {
+            const size_t eq = tok.find('=');
+            if (eq == std::string::npos) return;
+            const std::string k = tok.substr(0, eq);
+            const std::string v = tok.substr(eq + 1);
+            const double d = std::strtod(v.c_str(), nullptr);
+            if      (k == "w")      cfg.max_w = std::max(1, std::min(3, (int)d));
+            else if (k == "b")      cfg.max_b = std::max(2, std::min(15, (int)d));
+            else if (k == "d")      cfg.max_d = std::max(1, std::min(9, (int)d));
+            else if (k == "bq")     cfg.bq    = d;
+            else if (k == "b3")     cfg.b3    = d;
+            else if (k == "fq")     cfg.fq    = d;
+            else if (k == "qsa")    cfg.qsa_max = (int)d;
+            else if (k == "gtree")  cfg.greedy_tree = d != 0.0;
+            else if (k == "root")   cfg.root_only = d != 0.0;
+        };
+        size_t p = s.find(':');
+        if (p != std::string::npos) ++p; else p = 0;
+        while (p < s.size()) {
+            size_t nxt = s.find(',', p);
+            if (nxt == std::string::npos) nxt = s.size();
+            parse_kv(s.substr(p, nxt - p));
+            p = nxt + 1;
+        }
+        return cfg;
+    }();
+    return c;
+}
+
+static void sorted_q_state(const RadMtpCoupleState& s, int32_t* out_ids, double* out_q, int* n_out) {
+    const int n = s.count < 8 ? s.count : 8;
+    int ord[8];
+    for (int i = 0; i < n; ++i) ord[i] = i;
+    for (int i = 1; i < n; ++i) {
+        const int o = ord[i];
+        int j = i;
+        while (j > 0 && s.q[ord[j - 1]] < s.q[o]) { ord[j] = ord[j - 1]; --j; }
+        ord[j] = o;
+    }
+    for (int i = 0; i < n; ++i) {
+        out_ids[i] = s.ids[ord[i]];
+        out_q[i]   = s.q[ord[i]];
+    }
+    for (int i = n; i < 8; ++i) { out_ids[i] = -1; out_q[i] = 0.0; }
+    *n_out = n;
+}
+
+static double slot_priority(const double* qs, int n, int j, bool rheo_sampled) {
+    if (j >= n || qs[j] <= 0.0) return 0.0;
+    if (!rheo_sampled) return qs[j];
+    if (j == 0) return qs[0];
+    double tail = 0.0;
+    for (int i = j; i < n; ++i) tail += qs[i];
+    if (tail > 1.0) tail = 1.0;
+    return tail < qs[j - 1] ? tail : qs[j - 1];
+}
+
+/* Exact Rheo / Plackett-Luce child construction at node u reusing X = qu.x (already drafted into
+ * S.tok[u + 1]): returns idx_x in [0, actual_k), or -1 if X was not in Q's support. */
+static int build_node_reusing_x(const RadMtpCoupleState& qu, const RadMtpCoupleDraw& draw0,
+                                int node_u, int32_t X, int k_u, bool rheo,
+                                RadMtpCoupleState* out_st) {
+    const int n = qu.count < 8 ? qu.count : 8;
+    if (n <= 0) return -1;
+    RadMtpCoupleState st = qu;
+    st.status = 1;
+    st.draw   = draw0;
+    st.round  = node_u + 1;
+    st.pos    = 0;
+
+    if (rheo) {
+        int ord[8];
+        for (int i = 0; i < n; ++i) ord[i] = i;
+        for (int i = 1; i < n; ++i) {
+            const int o = ord[i];
+            int j = i;
+            while (j > 0 && qu.q[ord[j - 1]] < qu.q[o]) { ord[j] = ord[j - 1]; --j; }
+            ord[j] = o;
+        }
+        int pos_x = -1;
+        for (int i = 0; i < n; ++i)
+            if (qu.ids[ord[i]] == X) { pos_x = i; break; }
+        if (pos_x < 0) return -1;
+
+        const int m  = k_u - 1;
+        const int nt = m < n ? m : n;
+        if (pos_x < nt) {
+            rad_mtp_rrs_draw_rheo(&st, (uint64_t)node_u, k_u, m);
+            if (st.nkids <= pos_x || st.ids[pos_x] != X) return -1;
+            *out_st = st;
+            return pos_x;
+        }
+        const int ox = ord[pos_x];
+        for (int i = pos_x; i > nt; --i) ord[i] = ord[i - 1];
+        ord[nt] = ox;
+        for (int i = 0; i < n; ++i) {
+            st.ids[i] = qu.ids[ord[i]];
+            st.q[i]   = qu.q[ord[i]];
+        }
+        const int cap = nt + (n > nt ? 1 : 0);
+        st.x      = st.ids[0];
+        st.scheme = m + 1;
+        st.nkids  = k_u < cap ? k_u : cap;
+        if (st.nkids <= nt) return -1;
+        *out_st = st;
+        return nt;
+    }
+
+    int pos_x = -1;
+    for (int i = 0; i < n; ++i)
+        if (qu.ids[i] == X) { pos_x = i; break; }
+    if (pos_x < 0) return -1;
+    int ord[8];
+    bool used[8] = {};
+    ord[0] = pos_x;
+    used[pos_x] = true;
+    const int want = k_u < n ? k_u : n;
+    int filled = 1;
+    for (int s = 1; s < want; ++s) {
+        double rem_mass = 0.0;
+        for (int i = 0; i < n; ++i) if (!used[i]) rem_mass += qu.q[i];
+        if (!(rem_mass > 0.0)) break;
+        const double u = rad_mtp_rrs_gumbel_u(draw0.seed, draw0.base, (uint64_t)node_u, s);
+        double c = u * rem_mass;
+        int pick = -1;
+        for (int i = 0; i < n; ++i) {
+            if (used[i]) continue;
+            pick = i;
+            c -= qu.q[i];
+            if (c < 0.0) break;
+        }
+        if (pick < 0) break;
+        ord[filled++] = pick;
+        used[pick] = true;
+    }
+    int tail_i = filled;
+    for (int i = 0; i < n; ++i) if (!used[i]) ord[tail_i++] = i;
+    for (int i = 0; i < n; ++i) {
+        st.ids[i] = qu.ids[ord[i]];
+        st.q[i]   = qu.q[ord[i]];
+    }
+    st.x      = st.ids[0];
+    st.scheme = 0;
+    st.nkids  = filled;
+    *out_st   = st;
+    return 0;
+}
+
+}  /* namespace */
+
+/* Zero-round, zero-sync, zero-bubble tail-grafted speculative tree:
+ * Runs right after baseline adaptive depth finishes its chain (0..base_d-1 already observed on
+ * host with zero extra wait). Never truncates a chain; appends 1..2 sibling leaves onto the
+ * highest-leverage uncertain node u in [0, depth_seen_) via a 1-thread GPU ADV_GRAFT kernel so
+ * issue_ahead queues immediately with 0 us GPU bubble. */
+int Engine::try_serial_tree_graft(int rounds, int n, int base_d) {
+    if (!serial_tree_ || n != 1 || base_d < 1 || depth_seen_ < 1 || !depth_rb_) return RAD_OK;
+
+    const SerialTreeCfg& cfg = serial_tree_cfg();
+    const int max_tot = std::min({ rounds, cfg.max_b, (int)RAD_MTP_COUPLE_MAX_ROUNDS - 1 });
+    if (cfg.max_w < 2 || base_d > cfg.max_d || base_d + 1 > max_tot) {
+        ++tree_stats_.fast_chain;
+        return RAD_OK;
+    }
+
+    const int64_t bpos = sched_.serial_base_pos(0);
+    if (bpos < 0 || bpos + 2 + max_tot > cfg.qsa_max) {
+        ++tree_stats_.fast_chain;
+        return RAD_OK;
+    }
+
+    const bool sampled = mtp_couple_ && couple_draw_stage_[0].mode == 1;
+    if (sampled && !cfg_.draft_verify_traversal) return RAD_OK;
+    if (!sampled && !cfg.greedy_tree) {
+        ++tree_stats_.fast_chain;
+        return RAD_OK;
+    }
+
+    const bool use_rheo = sampled && cfg.rheo;
+    const int lim = std::min(depth_seen_, base_d);
+    const int max_u = cfg.root_only ? 1 : lim;
+
+    int best_u = -1;
+    double best_score = 0.0;
+    int best_k = 0;
+    double reach = 1.0;
+
+    for (int u = 0; u < max_u; ++u) {
+        const RadMtpCoupleState& qu = depth_rb_[(int64_t)u * couple_rows_];
+        if (qu.count <= 0 ||
+            std::memcmp(&qu.draw, &couple_draw_stage_[0], sizeof qu.draw) != 0)
+            break;
+        if (sampled && (qu.status != 1 || !rad_mtp_couple_state_valid(qu, meta_.n_vocab)))
+            break;
+        int32_t ids[8] = {};
+        double  qs[8] = {};
+        int     cnt = 0;
+        sorted_q_state(qu, ids, qs, &cnt);
+        const double p1 = slot_priority(qs, cnt, 1, use_rheo);
+        const double p2 = slot_priority(qs, cnt, 2, use_rheo);
+        if (qs[0] < cfg.fq && cnt >= 2 && p1 >= cfg.bq) {
+            const double sc = reach * p1;
+            if (sc > best_score) {
+                best_score = sc;
+                best_u = u;
+                best_k = 2;
+                if (cfg.max_w >= 3 && base_d + 2 <= max_tot && cnt >= 3 && p2 >= cfg.b3)
+                    best_k = 3;
+            }
+        }
+        reach *= qs[0];
+    }
+
+    if (best_u < 0 || best_k < 2) {
+        ++tree_stats_.fast_chain;
+        return RAD_OK;
+    }
+
+    const RadMtpCoupleState& qu = depth_rb_[(int64_t)best_u * couple_rows_];
+    const int32_t X = qu.x;   /* exact token drafted into S.tok[best_u + 1] */
+    int32_t sibs[2] = { -1, -1 };
+    int n_sib = 0;
+
+    if (sampled) {
+        RadMtpCoupleState st_u{};
+        const int idx_x = build_node_reusing_x(qu, couple_draw_stage_[0], best_u, X, best_k,
+                                               cfg.rheo, &st_u);
+        if (idx_x < 0 || st_u.nkids < 2) {
+            ++tree_stats_.fast_chain;
+            return RAD_OK;
+        }
+        for (int j = 0; j < st_u.nkids && n_sib < 2; ++j)
+            if (j != idx_x) sibs[n_sib++] = st_u.ids[j];
+        if (n_sib <= 0) {
+            ++tree_stats_.fast_chain;
+            return RAD_OK;
+        }
+        serial_graft_st_u_ = st_u;
+    } else {
+        int32_t ids[8] = {};
+        double  qs[8] = {};
+        int     cnt = 0;
+        sorted_q_state(qu, ids, qs, &cnt);
+        const int actual_k = std::min(best_k, cnt);
+        bool saw_x = false;
+        for (int j = 0; j < actual_k; ++j) {
+            if (ids[j] == X && !saw_x) { saw_x = true; continue; }
+            if (n_sib < 2) sibs[n_sib++] = ids[j];
+        }
+        if (!saw_x || n_sib <= 0) {
+            ++tree_stats_.fast_chain;
+            return RAD_OK;
+        }
+    }
+
+    const int32_t card = serial_row_[0].card;
+    AdvanceArgs args{};
+    args.mode      = ADV_GRAFT;
+    args.n_seq     = 1;
+    args.round     = card;
+    args.n_groups  = base_d;
+    args.row_pitch = best_u;
+    args.n_eog     = n_sib;
+    args.shared_kv = sibs[0];
+    args.rot_shift = n_sib >= 2 ? sibs[1] : -1;
+
+    for (auto& rk : ranks_) {
+        RAD_TRY(rad_dev_set(rk->device));
+        args.st = rk->step_slots;
+        RAD_TRY(step_advance(args, rk->ctx.stream()));
+    }
+    RAD_TRY(rad_dev_set(ranks_[0]->device));
+
+    serial_tree_used_    = true;
+    serial_tree_graft_   = true;
+    serial_graft_base_d_ = base_d;
+    serial_graft_u_      = best_u;
+    serial_tree_nodes_   = base_d + n_sib;
+
+    ++tree_stats_.steps;
+    ++tree_stats_.branched;
+    tree_stats_.nodes_sum  += (uint64_t)(base_d + n_sib);
+    tree_stats_.rounds_sum += (uint64_t)serial_done_;
+    return RAD_OK;
+}
+
+int Engine::bind_couple_tree(uint64_t seq, int32_t card, bool drafted) {
+    MtpCoupleBindPoint bp;
+    bp.found = sched_.committed_seq(seq, &bp.n_out, &bp.live);
+    if (!bp.found || !bp.live || !drafted || serial_tree_nodes_ <= 0) {
+        for (auto& rk : ranks_) {
+            const int st = rk->sampler.set_mtp_couple_tree(seq, nullptr, 0);
+            if (st < 0 && st != RAD_E_NOTFOUND) return st;
+        }
+        return RAD_OK;
+    }
+    const int total = serial_tree_nodes_ + 1;
+    RadMtpCoupleState bound[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    if (serial_tree_graft_) {
+        const int bd = serial_graft_base_d_;
+        const RadMtpCoupleDraw& want = couple_draw_stage_[0];
+        for (int j = 0; j < bd && j < RAD_MTP_COUPLE_MAX_ROUNDS; ++j) {
+            if (j == serial_graft_u_) {
+                bound[j] = serial_graft_st_u_;
+                bound[j].pos = bp.n_out + (uint64_t)j;
+            } else if (couple_readback_ && j < (int)couple_planes_) {
+                const RadMtpCoupleState& cs = couple_readback_[(int64_t)j * couple_rows_];
+                if (cs.status == 1 &&
+                    std::memcmp(&cs.draw, &want, sizeof want) == 0 &&
+                    rad_mtp_couple_state_valid(cs, meta_.n_vocab)) {
+                    bound[j] = cs;
+                    bound[j].pos = bp.n_out + (uint64_t)j;
+                }
+            }
+        }
+    } else {
+        for (int k = 0; k < total && k < RAD_MTP_COUPLE_MAX_ROUNDS; ++k) {
+            if (serial_tree_states_[k].status == 1) {
+                bound[k] = serial_tree_states_[k];
+                bound[k].pos = bp.n_out + (uint64_t)serial_tree_dep_[k];
+            }
+        }
+    }
+    (void)card;
+    for (auto& rk : ranks_) {
+        const int st = rk->sampler.set_mtp_couple_tree(seq, bound, total);
+        if (st < 0 && st != RAD_E_NOTFOUND) return st;
+    }
+    return RAD_OK;
+}
+
 int Engine::bind_couple(uint64_t seq, int i, int done, bool drafted, int32_t card) {
     MtpCoupleBindPoint bp;
     bp.found = sched_.committed_seq(seq, &bp.n_out, &bp.live);

@@ -67,11 +67,12 @@ enum AdvMode : int32_t {
     /* A tree drafter (rad_drafter_tree), whose verify rows are a tree rather than a chain: */
     ADV_CTXTREE = 8,  /* before the context pass: the accepted path's rows at their depth, the
                        * rejected rows stored nowhere */
+    ADV_GRAFT   = 9,  /* zero-sync serial tree graft: append 1..2 sibling leaves onto chain node u */
 };
 
 /* The most paged KV groups one ADV_COMPACT moves (the trunk's sliding and global groups and a
  * drafter's own, with room). */
-enum { kAdvMaxPools = 6 };
+enum { kAdvMaxPools = 7 };
 
 /* What a pool holds, and so what ADV_COMPACT moves (advance_impl.h, adv_compact). */
 enum AdvPoolKind : int32_t {
@@ -88,6 +89,7 @@ enum AdvPoolKind : int32_t {
      * at state slot + copy_off, record j at j * rec_elems of each head's block. Record path[t]
      * moves to t + 1, so the next step replays the accepted path as its prefix. */
     ADV_POOL_ANCHOR = 2,
+    ADV_POOL_QSA_TAIL = 3,
 };
 
 /* One KV group's cache on one rank, as ADV_COMPACT addresses it: `n_layers` caches

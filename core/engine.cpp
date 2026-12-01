@@ -1454,9 +1454,9 @@ int Engine::issue_ahead(const RadBatch** out) {
     for (int i = 0; i < serial_rows_ && serial_done_ > 0; ++i)
         /* --draft-depth adaptive: the row's own chain (Engine::depth_row_nodes); else the rounds
          * every row ran. */
-        sched_.expect_draft(serial_row_[(size_t)i].seq, depth_row_nodes(i));
+        sched_.expect_draft(serial_row_[(size_t)i].seq, depth_row_nodes(i), serial_tree_used_ && i == 0);
     for (int i = 0; i < block_rows_; ++i)
-        sched_.expect_draft(block_row_[(size_t)i].seq, block_steps_);
+        sched_.expect_draft(block_row_[(size_t)i].seq, block_steps_, tree_);
     const RadBatch* nb = sched_.step_next();
     if (!nb) return RAD_OK;
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK

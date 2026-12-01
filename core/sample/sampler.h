@@ -189,6 +189,7 @@ public:
      * them (0 clears). Each must name this request, the round it belongs to, and a `draw.mode` the
      * row actually ran. RAD_E_NOTFOUND for a request already ended here. */
     int set_mtp_couple(uint64_t req_id, const RadMtpCoupleState* states, int n);
+    int set_mtp_couple_tree(uint64_t req_id, const RadMtpCoupleState* states, int n);
 
     /* ---------------------------------------------------------- step path */
 
@@ -276,6 +277,7 @@ private:
          * `couple` are live; 0 for a request whose drafts carry no coupled proposal. */
         RadMtpCoupleState couple[RAD_MTP_COUPLE_MAX_ROUNDS]{};
         int               couple_n = 0;
+        bool              couple_is_tree = false;
     };
 
     /* Mask staged row `row` to the reasoning block's close token, once the budget is spent

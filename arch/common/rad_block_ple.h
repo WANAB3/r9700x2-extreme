@@ -140,7 +140,7 @@ struct PleLayer {
     void hint_ids(RadCtx* c_, const RadBatch* batch) const;
     void hint_fetch(RadCtx* c_, const RadBatch* batch) const;
     bool hints(const RadBatch* batch) const {
-        return op_hint_gather != 0 &&
+        return op_hint_gather != 0 && !(batch->draft_pass > 1 && batch->spec_parent) &&
                (batch->draft_pass > 1 || (batch->draft_pass < 0 && batch->n_draft_out > 0));
     }
 };
@@ -492,7 +492,8 @@ inline void PleLayer::ids(RadCtx* c_, const RadBatch* batch) const {
                     praw(tk_idx, RAD_I32, D),
                     praw(batch->ctx_lens, RAD_I32, D),
                     praw(batch->num_accepted, RAD_I32, D),
-                    brows(b_ids, DT), RAD_NONE);
+                    brows(b_ids, DT), RAD_NONE,
+                    batch->spec_parent ? praw(batch->spec_parent, RAD_I32, DT) : RAD_NONE);
     /* The prompt following the last prefill chunk is hashed in the same launch into the rows
      * after the step's (`tok` reaches A tokens past the step); the window left behind is the
      * step's alone. */
@@ -589,7 +590,8 @@ inline void PleLayer::step(RadCtx* c_, const RadBatch* batch) const {
                     praw(cv_idx, RAD_I32, D),
                     praw(batch->ctx_lens, RAD_I32, D),
                     praw(batch->num_accepted, RAD_I32, D),
-                    brows(b_out, DT));
+                    brows(b_out, DT),
+                    batch->spec_parent ? praw(batch->spec_parent, RAD_I32, DT) : RAD_NONE);
     const int64_t ck = batch->ckpt_cut;
     if (P == 1 && D == 0 && ck > 0 && ck < T && batch->ckpt_cu) {
         /* A checkpoint inside the step: the window over the rows before it, its snapshot, then

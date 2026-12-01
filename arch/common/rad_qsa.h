@@ -313,7 +313,9 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
      * raw keys, up to `ratio - 1` of which are in the tail from earlier steps and are about to be
      * overwritten. The ring also spaces overwrites by `ring` positions, but the order still decides
      * what a straddling block reads. */
-    const int64_t work = (T + c.ratio - 1) / c.ratio + S;
+    const int64_t extra_per_seq = (g.max_spec + c.ratio) / c.ratio + 1;
+    const int64_t work_want = (T + c.ratio - 1) / c.ratio + S * extra_per_seq;
+    const int64_t work = work_want < c.max_work ? work_want : c.max_work;
     /* Block positions: one component per block, or three under M-RoPE with planes. Under M-RoPE
      * `bpos` is [max_work, 3]; this step passes [work, 3], or only column 0 when the pass has no
      * planes (qsa_work then writes component 0 and the block key reads the one-component form). */
@@ -330,7 +332,9 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
                     praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
                     mc ? praw2(batch->rope_pos, RAD_I32, 3, T) : RAD_NONE,
                     brows(w.stage, work * c.ratio), brows(w.page, work), bpos,
-                    brows(w.nc, S));
+                    brows(w.nc, S),
+                    batch->num_accepted ? praw(batch->num_accepted, RAD_I32, S) : RAD_NONE,
+                    batch->spec_parent ? praw(batch->spec_parent, RAD_I32, T) : RAD_NONE);
     if (part == 1) return true;
     if (part == 0 || part == 2)
         RAD_ISSUE_N(c_, op_bkey, work,
@@ -358,7 +362,8 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
                     praw(batch->positions, RAD_I32, T),
                     praw(batch->cu_seqlens, RAD_I32, S + 1),
                     kv_cache(c.kv_tail, layer),
-                    praw2(tlb->state_index, RAD_I32, S, tw));
+                    praw2(tlb->state_index, RAD_I32, S, tw),
+                    batch->spec_parent ? praw(batch->spec_parent, RAD_I32, T) : RAD_NONE);
     return true;
 }
 

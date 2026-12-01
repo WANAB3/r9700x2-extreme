@@ -113,7 +113,7 @@ static const RadOperandSpec oNgramIds[] = { OPD("tok"), INOUT("state"), OPD("cu"
                                             WGT("vocab_sizes"), WGT("offsets"),
                                             OPD_O("cache_idx"), OPD_O("has_init"),
                                             OPD_O("num_accepted"), OUT("ids"),
-                                           OUT_O("ahead_ids") };
+                                           OUT_O("ahead_ids"), OPD_O("spec_parent") };
 
 static const RadParamSpec pPleGate[]   = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"),
                                            P_STR("dtype"), P_F64O("wadd"), P_F64O("gate_eps") };
@@ -124,7 +124,7 @@ static const RadParamSpec pPleConv[]   = { P_INT("M"), P_INT("n"), P_INT("width"
                                            P_INT("dilation"), P_STR("dtype") };
 static const RadOperandSpec oPleConv[] = { OPD("x"), WGT("w"), INOUT("conv_state"), OPD("cu"),
                                            OPD_O("resid"), OPD_O("cache_idx"), OPD_O("has_init"),
-                                           OPD_O("num_accepted"), OUT("y") };
+                                           OPD_O("num_accepted"), OUT("y"), OPD_O("spec_parent") };
 /* ple_conv's operands with `b`, a per-channel bias inside the silu, before `y`. */
 static const RadOperandSpec oPleConvBias[] = { OPD("x"), WGT("w"), INOUT("conv_state"), OPD("cu"),
                                                OPD_O("resid"), OPD_O("cache_idx"),
@@ -637,12 +637,13 @@ static const RadOperandSpec oQsaSelect[] = { OPD("score"), OPD("bt"), OPD("nc"),
 static const RadParamSpec pQsaTailStore[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("ring"),
                                               P_INT("seqs"), P_STR("dtype") };
 static const RadOperandSpec oQsaTailStore[] = { OPD("k"), OPD("pos"), OPD("cu"), INOUT("state"),
-                                                OPD("sidx") };
+                                                OPD("sidx"), OPD_O("spec_parent") };
 static const RadParamSpec pQsaWork[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("ring"),
                                          P_INT("seqs"), P_CAP("work"), P_STR("dtype") };
 static const RadOperandSpec oQsaWork[] = { OPD("k"), OPD("pos"), OPD("cu"), OPD("state"),
                                            OPD("sidx"), OPD("bt"), OPD_O("rope"), OUT("stage"),
-                                           OUT("page"), OUT("bpos"), OUT("nc") };
+                                           OUT("page"), OUT("bpos"), OUT("nc"),
+                                           OPD_O("num_accepted"), OPD_O("spec_parent") };
 
 static const RadParamSpec pQkNormRope[]   = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
                                               P_INT("n_head_kv"), P_F64("theta"), P_F64("eps"),

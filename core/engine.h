@@ -908,8 +908,30 @@ private:
      * ADV_COMPACT moves the accepted path's K and V after the acceptance, and ADV_CTXTREE stages
      * the context pass by that path. */
     bool    tree_ = false;
+    bool    serial_tree_ = false;
     rad_buf tree_parents_ = 0;
+    rad_buf tree_didx_buf_ = 0, tree_dval_buf_ = 0;
+    int32_t*  tree_didx_host_ = nullptr;
+    float*    tree_dval_host_ = nullptr;
+    StepSlot* tree_slot_stage_ = nullptr;
+    bool    serial_tree_used_ = false;
+    int     serial_tree_nodes_ = 0;
+    int32_t serial_tree_tok_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    int32_t serial_tree_par_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    int32_t serial_tree_dep_[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
+    RadMtpCoupleState serial_tree_states_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    bool    serial_tree_graft_ = false;
+    int     serial_graft_base_d_ = 0;
+    int     serial_graft_u_ = -1;
+    RadMtpCoupleState serial_graft_st_u_{};
+    struct SerialTreeStats {
+        uint64_t steps = 0, branched = 0, fast_chain = 0;
+        uint64_t nodes_sum = 0, rounds_sum = 0;
+        uint64_t acc_steps = 0, acc_sum = 0;
+    } tree_stats_;
     int     tree_compact(int rows);
+    int     try_serial_tree_graft(int rounds, int n, int base_d);
+    int     bind_couple_tree(uint64_t seq, int32_t card, bool drafted);
     int  issue_block_drafter(int step, StepOut& so);
     int  finish_block_drafter(const StepOut& so);
     /* The block and proposal count this step's query pass runs at: the drafter's own, or its short

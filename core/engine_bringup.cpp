@@ -1849,8 +1849,10 @@ int Engine::declare() {
     }
     if (cfg_.n_spec <= 0 && !calib_history) drafter_ = RadDrafterDecl{};
     /* A tree drafter (rad_drafter_tree): its parents plane rides with the proposal. */
-    tree_         = drafter_.kind == RAD_DRAFT_BLOCK && drafter_.depth > 0 && p0.drafter_tree;
-    tree_parents_ = tree_ ? p0.drafter_parents : 0;
+    tree_         = (drafter_.kind == RAD_DRAFT_BLOCK || drafter_.kind == RAD_DRAFT_SERIAL) &&
+                    drafter_.depth > 0 && p0.drafter_tree;
+    serial_tree_  = tree_ && drafter_.kind == RAD_DRAFT_SERIAL;
+    tree_parents_ = (tree_ && drafter_.kind == RAD_DRAFT_BLOCK) ? p0.drafter_parents : 0;
     /* --draft-short-from auto: a chain keeps its own block, a tree runs its short block from two
      * decoding sequences on. Its nodes are verify rows every drafting sequence pays for, which a
      * wide tree's extra nodes repay at one sequence and not at many. */

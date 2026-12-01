@@ -1068,30 +1068,36 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
          * plugin carries it; token_at() reaches earlier draft rounds through `draft`. DFlash2
          * passes use 0. */
         const int64_t shift = plan.tok_shift;
-        for (int32_t j = 0; j < e.n_tokens; ++j) {
-            s.h_tok[k + j] = token_at(e, (int64_t)e.ctx_len + j + shift);
-            s.h_pos[k + j] = e.ctx_len + j;
-        }
-        /* A tree verify (RadBatch::spec_parent): every verify block of a tree step is staged as
-         * a tree, a chain proposal (prompt lookup) as the tree whose node j hangs off j - 1, so
-         * the card's acceptance and the host's agree on every row. Node j stores its K and V at
-         * its row's position (the slots below are unchanged) and rotates at the anchor + its
-         * depth. A parent is named by its row within the sequence's rows (from cu_seqlens), the
-         * index an attention kernel has. A card row is restaged by ADV_TRUNK from its StepSlot. */
-        if (plan.spec_is_tree) {
-            for (int32_t j = 0; j < e.n_tokens; ++j) s.h_parent[k + j] = -2;
-            if (e.produces_token && !e.is_prefill && e.n_spec > 0 &&
-                e.n_spec < e.n_tokens && e.n_spec <= RAD_SCHED_MAX_SPEC) {
-                const int32_t a0 = e.n_tokens - 1 - e.n_spec;   /* the anchor's row */
-                int32_t dep[1 + RAD_SCHED_MAX_SPEC];
-                dep[0] = 0;
-                s.h_parent[k + a0] = -1;
-                for (int32_t j = 1; j <= e.n_spec; ++j) {
-                    int32_t p = e.draft_parent ? e.draft_parent[j - 1] : j - 1;
-                    if (p < 0 || p >= j) p = j - 1;
-                    dep[j] = dep[p] + 1;
-                    s.h_parent[k + a0 + j] = a0 + p;
-                    s.h_pos[k + a0 + j] = e.ctx_len + a0 + dep[j];
+        if (e.tree_toks && e.tree_pos && e.tree_par) {
+            for (int32_t j = 0; j < e.n_tokens; ++j) {
+                s.h_tok[k + j] = e.tree_toks[j];
+                s.h_pos[k + j] = e.tree_pos[j];
+                if (plan.spec_is_tree) s.h_parent[k + j] = e.tree_par[j];
+            }
+        } else {
+            for (int32_t j = 0; j < e.n_tokens; ++j) {
+                s.h_tok[k + j] = token_at(e, (int64_t)e.ctx_len + j + shift);
+                s.h_pos[k + j] = e.ctx_len + j;
+            }
+            /* A tree verify (RadBatch::spec_parent): a row with a tree proposal (`draft_parent`)
+             * is staged with its parents (-1 for root, 0..j-1 for drafts) and rotated at depth;
+             * a plain chain proposal (`draft_parent == nullptr`) keeps -2 so QSA sparse steps
+             * above qsa_exact_to run as ordinary causal chains. */
+            if (plan.spec_is_tree) {
+                for (int32_t j = 0; j < e.n_tokens; ++j) s.h_parent[k + j] = -2;
+                if (e.draft_parent && e.produces_token && !e.is_prefill && e.n_spec > 0 &&
+                    e.n_spec < e.n_tokens && e.n_spec <= RAD_SCHED_MAX_SPEC) {
+                    const int32_t a0 = e.n_tokens - 1 - e.n_spec;   /* the anchor's row */
+                    int32_t dep[1 + RAD_SCHED_MAX_SPEC];
+                    dep[0] = 0;
+                    s.h_parent[k + a0] = -1;
+                    for (int32_t j = 1; j <= e.n_spec; ++j) {
+                        int32_t p = e.draft_parent[j - 1];
+                        if (p < 0 || p >= j) p = j - 1;
+                        dep[j] = dep[p] + 1;
+                        s.h_parent[k + a0 + j] = a0 + p;
+                        s.h_pos[k + a0 + j] = e.ctx_len + a0 + dep[j];
+                    }
                 }
             }
         }
@@ -1205,7 +1211,9 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
          * (StepEntry::hidden_row), consecutive from it. Otherwise a `produces_token` entry gives
          * 1 + n_spec rows (every drafted position needs a distribution), and a mid-prefill chunk
          * gives none. */
-        if (e.hidden_row >= 0) {
+        if (e.tree_carry) {
+            for (int32_t j = 0; j < e.n_tokens; ++j) s.h_out[n_out++] = e.tree_carry[j];
+        } else if (e.hidden_row >= 0) {
             const int32_t nr = e.hidden_n > 0 ? e.hidden_n : e.n_tokens;
             for (int32_t j = 0; j < nr; ++j) s.h_out[n_out++] = e.hidden_row + j;
         } else if (e.produces_token) {

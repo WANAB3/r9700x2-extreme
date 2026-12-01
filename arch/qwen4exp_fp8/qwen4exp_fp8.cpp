@@ -694,7 +694,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.qsacfg.rot        = m.n_rot;
         m.qsacfg.topk       = (ratio > 0) ? budget / ratio : 0;
         m.qsacfg.max_blocks = (ratio > 0) ? (g.max_ctx + ratio - 1) / ratio : 0;
-        m.qsacfg.max_work   = (ratio > 0) ? (g.max_tok + ratio - 1) / ratio + g.max_seqs : 0;
+        m.qsacfg.max_work   = (ratio > 0) ? (g.max_tok + ratio - 1) / ratio + g.max_seqs * ((g.max_spec + ratio) / ratio + 1) : 0;
         /* The tail's ring (see QsaIndexer::Config::ring), sized for `max_spec`, the deepest
          * speculation any step can carry. */
         m.qsacfg.ring       = ratio + g.max_spec;
@@ -1264,6 +1264,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * call is idempotent. */
             if (g.attn_zero && m.kv_full) RAD_ARCH_TRY(rad_kv_group_zero(b, m.kv_full));
             lay.attn.ar_out_take = lay.hc_mix.ar_take();
+            const char* te_ = std::getenv("RADIANCE_MTP_TREE");
+            const bool tw_ = te_ && *te_ && std::strcmp(te_, "0") != 0 && std::strcmp(te_, "off") != 0;
+            lay.attn.tree = g.max_spec > 0 && tw_;
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                           false, false, kArNone, lay.hc_mix.op_ar_write != 0));
             /* The indexer, after the attention block so its ops sit where the sparse attention
@@ -1297,6 +1300,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             lay.gdn.ar_out_take = lay.hc_mix.ar_take();
+            const char* te_ = std::getenv("RADIANCE_MTP_TREE");
+            const bool tw_ = te_ && *te_ && std::strcmp(te_, "0") != 0 && std::strcmp(te_, "off") != 0;
+            lay.gdn.tree = g.max_spec > 0 && tw_;
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, m.gcfg, (int)l, m.kv_state, m.kv_conv, gw, gs,
                                          false, false, kArNone, lay.hc_mix.op_ar_write != 0));
         }
@@ -1493,8 +1499,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * kDraftTopR columns, of which a draft reads column 0; the rest are the coarse head's
              * other candidates, which `logit_rerank` scores first, and the width also gives the
              * vocab-parallel all-gather a 16-byte row (rad_block_mtp_hc.h, kDraftTopR). */
-            m.b_mtp_didx = decl_b(b, nm.f("mtp_didx"), RAD_I32, {g.max_logit_rows, kDraftTopR});
-            m.b_mtp_dval = decl_b(b, nm.f("mtp_dval"), RAD_F32, {g.max_logit_rows, kDraftTopR});
+            m.b_mtp_didx = decl_b(b, nm.f("mtp_didx"), RAD_I32, {g.max_logit_rows, kDraftTopR},
+                                  RAD_BUF_PERSIST);
+            m.b_mtp_dval = decl_b(b, nm.f("mtp_dval"), RAD_F32, {g.max_logit_rows, kDraftTopR},
+                                  RAD_BUF_PERSIST);
 
             /* --draft-coupling (RadBuildCtx::draft_coupling). Q is the law of the 2-bit candidate
              * head's reranked top-8; a plain bf16 head leaves one candidate and nothing to couple
@@ -1586,6 +1594,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* Set before declare(), as for the trunk: `attn_paged` declares `sel` and `seqused` as
          * reads, which must precede the op. */
         m.mtp.attn.kv_block = 4;
+        const char* mte_ = std::getenv("RADIANCE_MTP_TREE");
+        const bool mtw_ = mte_ && *mte_ && std::strcmp(mte_, "0") != 0 && std::strcmp(mte_, "off") != 0;
+        m.mtp.attn.tree = g.max_spec > 0 && mtw_;
         /* The head's layer takes the trunk's issue order at decode heights (declare, above). */
         m.mtp.attn.kv_first_rows = kPrefetchRows;
         m.mtp.mlp.sh_down_first_lo = kVerifyRows;
@@ -1633,6 +1644,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         dd.proposal_pitch = kDraftTopR;   /* the pick is column 0; see kDraftTopR */
         dd.mask_token     = -1;
         RAD_ARCH_TRY(rad_declare_drafter(b, &dd));
+        const char* tree_env = std::getenv("RADIANCE_MTP_TREE");
+        const bool tree_want = tree_env && *tree_env && std::strcmp(tree_env, "0") != 0 &&
+                               std::strcmp(tree_env, "off") != 0;
+        if (tree_want && m.mtp.attn.op_attn_tree) {
+            bool tree_all = true;
+            for (int64_t l = 0; l < g.n_layer; ++l) {
+                const Layer& lay = m.layers[(size_t)l];
+                if (!(lay.full ? lay.attn.op_attn_tree : lay.gdn.op_cr_tree)) {
+                    tree_all = false;
+                    break;
+                }
+            }
+            if (tree_all) {
+                RAD_ARCH_TRY(rad_drafter_tree(b, RAD_NULL_HANDLE));
+                rad_note(b, "MTP tree: enabled (RADIANCE_MTP_TREE=%s), gqa12 tree decode + GDN tree + PLE/QSA tree",
+                         tree_env);
+            } else {
+                rad_note(b, "MTP tree: requested but a trunk layer lacks its tree op; staying on chain");
+            }
+        }
         rad_note(b, "MTP head: one gated-attention layer with 512 routed experts over the wide "
                     "stream, %d serial draft round(s)", ctx->max_spec);
     } else if (nextn > 0) {

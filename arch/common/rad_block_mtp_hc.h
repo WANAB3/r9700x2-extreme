@@ -166,7 +166,7 @@ struct MtpHcBlock {
     bool       media = false;
 
     MediaRows  mrows{};
-    rad_op op_dsel = 0, op_dback = 0;
+    rad_op op_dsel = 0, op_dback = 0, op_tree_carry = 0;
     rad_op op_logits = 0, op_dquant = 0, op_dlogits = 0, op_dtopk = 0, op_drerank = 0;
     rad_op op_dgather = 0, op_dmerge = 0;
     /* --draft-coupling: one op a round. The ABI freezes `round` as a parameter, so a round
@@ -290,7 +290,12 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                     RAD_NOWEIGHTS),
                 {w.hw}, {w.hin});
     op_dback = cast_op(b, g.max_logit_rows, HN, g.dtype, g.dtype, w.hin, w.hw);
-    if (!op_dsel || !op_dback) return RAD_E_INVAL;
+    op_tree_carry = rw(b, RAD_OP(b, "gather_rows",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", HN),
+                                      RAD_STR("dtype", g.dtype)),
+                           RAD_NOWEIGHTS),
+                       {w.hin}, {w.hw});
+    if (!op_dsel || !op_dback || !op_tree_carry) return RAD_E_INVAL;
 
     /* The connection's read also writes the rotated expert input, as on the trunk. */
     HyperConn::Config mcfg = hc;
@@ -504,6 +509,15 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_gather, batch->n_out,
                     RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(w.hin, batch->n_out));
+    else if (r > 1 && batch->n_out > 0 && batch->out_ids && op_tree_carry) {
+        /* Batched serial tree round: gather each frontier branch's parent carry from the previous
+         * round's `hin` through `hw` back into `hin` (in-place gather would clobber unread rows). */
+        RAD_ISSUE_N(c, op_tree_carry, batch->n_out,
+                    RAD_B(w.hin), praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(w.hw, batch->n_out));
+        RAD_ISSUE_N(c, op_carry, batch->n_out, brows(w.hw, batch->n_out),
+                    brows(w.hin, batch->n_out));
+    }
 
     RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
     mrows.step(c, batch, w.e, T);
@@ -633,7 +647,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
         /* After the final reranked shortlist: column 0 is what ADV_TAKE reads, and a sampled row
          * replaces it with its x. Round 1 runs in the history pass (r < 0), later rounds in their
          * own passes. */
-        if (op_couple[0]) {
+        if (op_couple[0] && !(r > 1 && batch->spec_parent)) {
             const int round = r < 0 ? 1 : r;
             if (round < 1 || round > depth) {
                 rad_step_fail(c, "MTP coupled round exceeds the declared draft depth");

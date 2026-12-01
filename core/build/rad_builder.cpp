@@ -2375,9 +2375,14 @@ int Builder::drafter_tree(rad_buf parents) {
         err(RAD_E_STATE, "drafter_tree after declare finished");
         return RAD_E_STATE;
     }
+    if (prog_.drafter.kind == RAD_DRAFT_SERIAL && parents == RAD_NULL_HANDLE) {
+        prog_.drafter_tree = true;
+        prog_.drafter_parents = RAD_NULL_HANDLE;
+        return RAD_OK;
+    }
     if (prog_.drafter.kind != RAD_DRAFT_BLOCK) {
         err(RAD_E_STATE, "drafter_tree: %s. Only a BLOCK drafter's one pass proposes every node at "
-                         "once; declare it with rad_declare_drafter first.",
+                         "once (or a SERIAL head with null parents); declare it with rad_declare_drafter first.",
             prog_.drafter.kind == RAD_DRAFT_NONE ? "no drafter is declared"
                                                  : "the declared drafter is a SERIAL head");
         return RAD_E_STATE;

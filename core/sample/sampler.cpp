@@ -690,6 +690,20 @@ int Sampler::set_mtp_couple(uint64_t req_id, const RadMtpCoupleState* states, in
     SeqState& s = it->second;
     for (int i = 0; i < n; ++i) s.couple[i] = states[i];
     s.couple_n = n;
+    s.couple_is_tree = false;
+    return RAD_OK;
+}
+
+int Sampler::set_mtp_couple_tree(uint64_t req_id, const RadMtpCoupleState* states, int n) {
+    if (!couple_ || n < 0 || n > RAD_MTP_COUPLE_MAX_ROUNDS || (n && !states)) return RAD_E_STATE;
+    const auto it = seqs_.find(req_id);
+    if (it == seqs_.end()) return RAD_E_NOTFOUND;
+    for (int i = 0; i < n; ++i)
+        if (states[i].status == 1 && states[i].draw.seq != req_id) return RAD_E_STATE;
+    SeqState& s = it->second;
+    for (int i = 0; i < n; ++i) s.couple[i] = states[i];
+    s.couple_n = n;
+    s.couple_is_tree = true;
     return RAD_OK;
 }
 
@@ -861,28 +875,44 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 const auto sit = seqs_.find(r->id);
                 /* A suffix chain (Request::draft_suffix) was not drawn from the head's law: no row of
                  * it binds a state, so each is the target's plain draw. */
-                if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix &&
-                    k + 1 < n_pos && k < sit->second.couple_n) {
-                    const RadMtpCoupleState& c = sit->second.couple[k];
-                    /* Same request and seed, this row's round, position and proposed token
-                     * (rad_mtp_couple_binds); anything else is a stale state from another step. */
-                    if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
-                                             cfg_.n_vocab)) {
-                        couple_stage_[row] = c;
-                        if (cfg_.draft_verify_block && !tpar) {
-                            if (k == 0) { blk_row0 = row; blk_len = 0; }
-                            if (blk_row0 >= 0 && k == blk_len) {
-                                ++blk_len;
-                                for (int64_t j = blk_row0; j <= row; ++j) couple_stage_[j].blk = blk_len;
-                            }
+                if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix) {
+                    if (tpar && sit->second.couple_is_tree && k < sit->second.couple_n) {
+                        const RadMtpCoupleState& c = sit->second.couple[k];
+                        if (c.status == 1 && c.draw.seq == r->id && c.draw.seed == sp.seed &&
+                            c.pos == (uint64_t)(n_out + dk) &&
+                            rad_mtp_couple_state_valid(c, cfg_.n_vocab)) {
+                            couple_stage_[row] = c;
+                            any_couple_ = true;
+                            ++couple_build_.rows;
+                            auto& q = couple_build_.seqs;
+                            size_t j = 0;
+                            while (j < q.size() && q[j].first != r->id) ++j;
+                            if (j == q.size()) q.emplace_back(r->id, 1);
+                            else               ++q[j].second;
                         }
-                        any_couple_ = true;
-                        ++couple_build_.rows;
-                        auto& q = couple_build_.seqs;
-                        size_t j = 0;
-                        while (j < q.size() && q[j].first != r->id) ++j;
-                        if (j == q.size()) q.emplace_back(r->id, 1);
-                        else               ++q[j].second;
+                    } else if (!sit->second.couple_is_tree && k + 1 < n_pos &&
+                               k < sit->second.couple_n) {
+                        const RadMtpCoupleState& c = sit->second.couple[k];
+                        /* Same request and seed, this row's round, position and proposed token
+                         * (rad_mtp_couple_binds); anything else is a stale state from another step. */
+                        if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
+                                                 cfg_.n_vocab)) {
+                            couple_stage_[row] = c;
+                            if (cfg_.draft_verify_block && !tpar) {
+                                if (k == 0) { blk_row0 = row; blk_len = 0; }
+                                if (blk_row0 >= 0 && k == blk_len) {
+                                    ++blk_len;
+                                    for (int64_t j = blk_row0; j <= row; ++j) couple_stage_[j].blk = blk_len;
+                                }
+                            }
+                            any_couple_ = true;
+                            ++couple_build_.rows;
+                            auto& q = couple_build_.seqs;
+                            size_t j = 0;
+                            while (j < q.size() && q[j].first != r->id) ++j;
+                            if (j == q.size()) q.emplace_back(r->id, 1);
+                            else               ++q[j].second;
+                        }
                     }
                 }
             }

@@ -253,7 +253,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     if (pc) pc->set_drafter_floor(draft_refill_);
 
     /* A tree drafter (rad_drafter_tree): every trunk step verifies its proposals as trees. */
-    tree_ = cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK && prog.drafter_tree;
+    tree_ = cfg.n_spec > 0 && (prog.drafter.kind == RAD_DRAFT_BLOCK || prog.drafter.kind == RAD_DRAFT_SERIAL) && prog.drafter_tree;
     serial_shared_    = cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_SERIAL &&
                         prog.drafter_shared_kv;
     serial_rot_shift_ = serial_shared_ ? prog.drafter_pos_offset : 0;
@@ -729,8 +729,11 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
     /* A tree's parents travel with its tokens; a prefix of a tree is a tree (every parent
      * precedes its child), so the caps below keep them valid. */
     s.draft_tree = parents != nullptr;
-    if (parents)
+    if (parents) {
         for (int i = 0; i < n && i < RAD_SCHED_MAX_SPEC; ++i) s.draft_par[i] = parents[i];
+    } else {
+        for (int i = 0; i < n && i < RAD_SCHED_MAX_SPEC; ++i) s.draft_par[i] = i;
+    }
     s.req->draft_parent = parents ? s.draft_par : nullptr;
 
     /* The step issued ahead already verifies these: it was planned with the drafter's count and
@@ -2329,7 +2332,7 @@ const RadBatch* Scheduler::step() {
     if (pc_) pc_->begin_step();
 
     plan_.reset();
-    plan_.spec_is_tree = tree_;
+    plan_.spec_is_tree = false;
     step_prefill_tok_ = 0;
     step_decode_tok_ = 0;
     mixed_target_prefill_planned_ = 0;
@@ -2750,6 +2753,7 @@ const RadBatch* Scheduler::step() {
         /* A tree drafter's parents, unless prompt lookup replaced its proposal with a chain. */
         e.draft_parent = (!prefill && s.draft_tree && !e.ngram) ? s.draft_par : nullptr;
         r.draft_parent = e.n_spec ? e.draft_parent : nullptr;
+        if (tree_ && e.draft_parent && e.n_spec > 0) plan_.spec_is_tree = true;
         e.produces_token = (r.n_computed + want >= target);
         /* The snapshot a hit resumes from, consumed once: the state is in the slot for the whole
          * sequence after this, and restoring it again on a later chunk would rewind it. */
@@ -3202,7 +3206,7 @@ void Scheduler::draft_cycle() {
 }
 
 /* ------------------------------------------------------------------ the next step */
-void Scheduler::expect_draft(uint64_t id, int n) {
+void Scheduler::expect_draft(uint64_t id, int n, bool is_tree) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return;
@@ -3215,6 +3219,7 @@ void Scheduler::expect_draft(uint64_t id, int n) {
         if (n > cap) n = cap;
     }
     s.draft_next = n > 0 ? n : 0;
+    s.draft_next_tree = is_tree && s.draft_next > 0;
 }
 
 const RadBatch* Scheduler::step_next() {
@@ -3223,7 +3228,7 @@ const RadBatch* Scheduler::step_next() {
     if (!b)
         for (const StepEntry& e : plan_.e)
             if (e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot])
-                reqs_[(size_t)e.slot]->draft_next = 0;
+                { reqs_[(size_t)e.slot]->draft_next = 0; reqs_[(size_t)e.slot]->draft_next_tree = false; }
     return b;
 }
 
@@ -3288,7 +3293,7 @@ const RadBatch* Scheduler::step_next_locked() {
     }
 
     plan_next_.reset();
-    plan_next_.spec_is_tree = tree_;
+    plan_next_.spec_is_tree = false;
     for (const StepEntry& e : plan_.e) {
         if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
         SchedReq& s = *reqs_[(size_t)e.slot];
@@ -3331,7 +3336,8 @@ const RadBatch* Scheduler::step_next_locked() {
         n.conv_cursor    = s.conv_cursor;
         n.draft          = s.draft;    /* published before this step commits (set_draft) */
         /* And the tree drafter's parents, which the card verifies by (ADV_BTAKE took them). */
-        n.draft_parent   = tree_ ? s.draft_par : nullptr;
+        n.draft_parent   = (tree_ && s.draft_next_tree) ? s.draft_par : nullptr;
+        if (tree_ && s.draft_next_tree && d > 0) plan_next_.spec_is_tree = true;
         n.n_draft        = d;
         n.is_prefill     = false;
         n.produces_token = true;
@@ -3377,11 +3383,14 @@ void Scheduler::promote_next() {
         s.entry      = (int32_t)i;
         s.entry_next = -1;
         s.draft_next = 0;
+        s.draft_next_tree = false;
         s.sched_tokens = plan_.e[i].n_tokens;
+        const int32_t* dp = (tree_ && s.draft_tree && plan_.e[i].n_spec) ? s.draft_par : nullptr;
+        plan_.e[i].draft_parent = dp;
         if (s.req) {
             s.req->n_draft = plan_.e[i].n_spec;
             s.req->draft = s.draft;
-            s.req->draft_parent = tree_ && plan_.e[i].n_spec ? s.draft_par : nullptr;
+            s.req->draft_parent = dp;
         }
     }
     ++m_.steps_decode;
@@ -4124,6 +4133,55 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
  * counted; redoing them next step costs one head pass over a few tokens. A history-only row is
  * exact up to where its history reached: n_computed if it covered the verified positions, its
  * host-known end otherwise. */
+int64_t Scheduler::serial_base_pos(int draft_idx) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const SerialSeq& m : serial_)
+        if (m.draft_idx == draft_idx) return m.base_pos;
+    return -1;
+}
+
+const RadBatch* Scheduler::serial_tree_batch(int round, int step, int32_t ctx_len,
+                                             const int32_t* toks, const int32_t* pos,
+                                             const int32_t* par, const int32_t* carry,
+                                             int n_nodes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (round < 2 || n_nodes <= 0 || !toks || !pos || !par || !carry || serial_.empty())
+        return nullptr;
+    const SerialSeq* mp = nullptr;
+    for (const SerialSeq& m : serial_)
+        if (m.draft_idx == 0) { mp = &m; break; }
+    if (!mp) return nullptr;
+    const Request* rq = serial_req(*mp);
+    if (!rq) return nullptr;
+
+    serial_plan_.reset();
+    serial_plan_.phase        = RAD_PHASE_DECODE;
+    serial_plan_.n_spec       = cfg_.n_spec > 0 ? cfg_.n_spec : 0;
+    serial_plan_.draft_pass   = round;
+    serial_plan_.tok_shift    = 1;
+    serial_plan_.spec_is_tree = true;
+
+    StepEntry e;
+    e.req            = rq;
+    e.seq            = mp->seq;
+    e.slot           = mp->slot;
+    e.card           = mp->card;
+    e.n_tokens       = n_nodes;
+    e.ctx_len        = ctx_len;
+    e.n_spec         = 0;
+    e.n_accepted     = 1;
+    e.conv_cursor    = 0;
+    e.is_prefill     = false;
+    e.produces_token = true;
+    e.tree_toks      = toks;
+    e.tree_pos       = pos;
+    e.tree_par       = par;
+    e.tree_carry     = carry;
+    serial_plan_.e.push_back(e);
+    serial_plan_.n_tok = n_nodes;
+    return builder_.build(serial_plan_, *kv_, step);
+}
+
 void Scheduler::serial_end(int rounds_done) {
     std::lock_guard<std::mutex> lk(mu_);
     for (const SerialSeq& m : serial_) {

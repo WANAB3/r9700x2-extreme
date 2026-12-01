@@ -45,6 +45,12 @@ struct StepEntry {
      * node index (0 the anchor, j + 1 draft[j]). Null for a chain. Read only on a tree step
      * (StepPlan::spec_is_tree), where a null one is staged as the chain. */
     const int32_t* draft_parent = nullptr;
+    /* Batched serial MTP tree round (plan.draft_pass > 1): explicit per-node token, rotary pos,
+     * incremental tree parent bitmask, and parent carry row in `w.hin`. Null outside tree rounds. */
+    const int32_t* tree_toks = nullptr;
+    const int32_t* tree_pos = nullptr;
+    const int32_t* tree_par = nullptr;
+    const int32_t* tree_carry = nullptr;
     /* First logits row, written into `out_ids`, that this entry reads, or -1 for the default
      * rule. The MTP history pass uses it to gather the 1 + n_spec trunk rows of a verifying
      * sequence; the DFlash2 query pass uses it to name the mask rows of its own block. Which
