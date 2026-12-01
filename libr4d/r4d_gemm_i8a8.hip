@@ -276,7 +276,7 @@ __device__ __forceinline__ void gemm_i8a8_narrow_body(
 #pragma unroll
         for (uint32_t r = 0; r < kASPer; ++r)
             if (tid + r * MW * kWave < kAS) s_as[tid + r * MW * kWave] = qas[r];
-        __syncthreads();
+        lds_barrier();
         const uint32_t c1 = c0 + FK;
         if (c1 < kend) {
             const bool live = Full || (c1 + sk + kSeg <= cols);
@@ -345,7 +345,7 @@ __device__ __forceinline__ void gemm_i8a8_narrow_body(
         // overwritten. The prefetched fragments become current.
 #pragma unroll
         for (uint32_t p = 0; p < kAF; ++p) pf[p] = pfn[p];
-        __syncthreads();
+        lds_barrier();
     }
 
     // Split-K writes an f32 partial plane; without it the store is the final bf16 C.
@@ -627,7 +627,7 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
         for (uint32_t j = 0; j < NT; ++j)
 #pragma unroll
             for (uint32_t t = 0; t < 8; ++t) s_red[wave][j][t * kWave + lane] = out[j][t];
-        __syncthreads();
+        lds_barrier();
         if (wave != 0u) return;
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j)

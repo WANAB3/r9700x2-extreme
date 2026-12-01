@@ -904,83 +904,106 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     const unsigned short* qp = CV ? cvq + t * RU_K + k0 : q + ((size_t)tok * Hg + hk) * RU_K + k0;
     const unsigned short* kp = CV ? cvk + t * RU_K + k0 : k + ((size_t)tok * Hg + hk) * RU_K + k0;
 
-    float qq[RU_HK], kk[RU_HK];
+    // Load and apply kk first so its 64 VGPRs die before qq[64] is loaded (eliminates the
+    // 9-VGPR register spill on CV=1 ANC=1 NORM=3 while keeping every FP op bit-identical).
+    {
+      float kk[RU_HK];
 #pragma unroll
-    for (int j = 0; j < RU_HK; j += 8) {
-      const uint4 wq = *(const uint4*)(qp + j), wk = *(const uint4*)(kp + j);
-      const unsigned short* sq = (const unsigned short*)&wq;
-      const unsigned short* sk = (const unsigned short*)&wk;
+      for (int j = 0; j < RU_HK; j += 8) {
+        const uint4 wk = *(const uint4*)(kp + j);
+        const unsigned short* sk = (const unsigned short*)&wk;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) { qq[j + e] = bf2f(sq[e]); kk[j + e] = bf2f(sk[e]); }
-    }
+        for (int e = 0; e < 8; ++e) kk[j + e] = bf2f(sk[e]);
+      }
+      float ks;
+      if (STG) {
+        ks = sscl[t * 2 + 1];
+      } else {
+        float sk = 0.0f;
+#pragma unroll
+        for (int j = 0; j < RU_HK; ++j) sk += kk[j] * kk[j];
+        sk += r4d_xor_lane<1>(sk);
+        ks = __frsqrt_rn(sk + 1e-6f);
+      }
+#pragma unroll
+      for (int j = 0; j < RU_HK; ++j) kk[j] *= ks;
 
-    // l2 norms: 64 in-lane terms, then one exchange with the lane holding the other half
-    float qs, ks;
-    if (STG) {
-      qs = sscl[t * 2]; ks = sscl[t * 2 + 1];
-    } else {
-      float sq = 0.0f, sk = 0.0f;
-#pragma unroll
-      for (int j = 0; j < RU_HK; ++j) { sq += qq[j] * qq[j]; sk += kk[j] * kk[j]; }
-      sq += r4d_xor_lane<1>(sq);
-      sk += r4d_xor_lane<1>(sk);
-      qs = __frsqrt_rn(sq + 1e-6f) * scale; ks = __frsqrt_rn(sk + 1e-6f);
-    }
-#pragma unroll
-    for (int j = 0; j < RU_HK; ++j) { qq[j] *= qs; kk[j] *= ks; }
+      const float ra  = CV ? sab[t]     : ru_ab<ABF16>(av, (size_t)tok * ab_stride + hv);
+      const float rb  = CV ? sab[T + t] : ru_ab<ABF16>(bv, (size_t)tok * ab_stride + hv);
+      const float g   = -alog * ru_softplus(ra + dtb, sp_thr);
+      const float bt  = 1.0f / (1.0f + __expf(-rb));
+      const float eg  = __expf(g);
 
-    const float ra  = CV ? sab[t]     : ru_ab<ABF16>(av, (size_t)tok * ab_stride + hv);
-    const float rb  = CV ? sab[T + t] : ru_ab<ABF16>(bv, (size_t)tok * ab_stride + hv);
-    const float g   = -alog * ru_softplus(ra + dtb, sp_thr);
-    const float bt  = 1.0f / (1.0f + __expf(-rb));
-    const float eg  = __expf(g);
-
-    float dot = 0.0f;
+      float dot = 0.0f;
 #pragma unroll
-    for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
-    dot += r4d_xor_lane<1>(dot);
+      for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
+      dot += r4d_xor_lane<1>(dot);
 
-    const float vraw = bf2f(CV ? cvv[t * RU_V + row] : v[((size_t)tok * H + hv) * RU_V + row]);
-    const float u = (vraw - dot) * bt;
+      const float vraw = bf2f(CV ? cvv[t * RU_V + row] : v[((size_t)tok * H + hv) * RU_V + row]);
+      const float u = (vraw - dot) * bt;
 
-    if (ANC) {
-      // This step's factors for the next step's replay: one thread pair per row group writes the
-      // group's k copy and decay/beta; every row writes its own v.
-      ST* f  = fb  + (size_t)t * RU_FSTR;
-      ST* f0 = fb0 + (size_t)t * RU_FSTR;
-      ST* f2 = fb2 + (size_t)t * RU_FSTR;
-      if ((row & 31) == 0) {
+      if (ANC) {
+        // This step's factors for the next step's replay: one thread pair per row group writes the
+        // group's k copy and decay/beta; every row writes its own v.
+        ST* f  = fb  + (size_t)t * RU_FSTR;
+        ST* f0 = fb0 + (size_t)t * RU_FSTR;
+        ST* f2 = fb2 + (size_t)t * RU_FSTR;
+        if ((row & 31) == 0) {
 #pragma unroll
-        for (int j = 0; j < RU_HK; j += 8) {
-          float kn[8];
+          for (int j = 0; j < RU_HK; j += 8) {
+            float kn[8];
 #pragma unroll
-          for (int e = 0; e < 8; ++e) kn[e] = kk[j + e];
-          ru_store8<0, SDT>(f + grp * RU_K + k0 + j, kn);
-          if (dup_f) {
-            ru_store8<0, SDT>(f0 + grp * RU_K + k0 + j, kn);
-            ru_store8<0, SDT>(f2 + grp * RU_K + k0 + j, kn);
+            for (int e = 0; e < 8; ++e) kn[e] = kk[j + e];
+            ru_store8<0, SDT>(f + grp * RU_K + k0 + j, kn);
+            if (dup_f) {
+              ru_store8<0, SDT>(f0 + grp * RU_K + k0 + j, kn);
+              ru_store8<0, SDT>(f2 + grp * RU_K + k0 + j, kn);
+            }
+          }
+          if (half == 0) {
+            f[4 * RU_K + RU_V + 2 * grp]      = (ST)g;
+            f[4 * RU_K + RU_V + 2 * grp + 1]  = (ST)bt;
+            if (dup_f) {
+              f0[4 * RU_K + RU_V + 2 * grp]     = (ST)g;
+              f0[4 * RU_K + RU_V + 2 * grp + 1] = (ST)bt;
+              f2[4 * RU_K + RU_V + 2 * grp]     = (ST)g;
+              f2[4 * RU_K + RU_V + 2 * grp + 1] = (ST)bt;
+            }
           }
         }
         if (half == 0) {
-          f[4 * RU_K + RU_V + 2 * grp]      = (ST)g;
-          f[4 * RU_K + RU_V + 2 * grp + 1]  = (ST)bt;
-          if (dup_f) {
-            f0[4 * RU_K + RU_V + 2 * grp]     = (ST)g;
-            f0[4 * RU_K + RU_V + 2 * grp + 1] = (ST)bt;
-            f2[4 * RU_K + RU_V + 2 * grp]     = (ST)g;
-            f2[4 * RU_K + RU_V + 2 * grp + 1] = (ST)bt;
-          }
+          f[4 * RU_K + row] = (ST)vraw;
+          if (dup_f) { f0[4 * RU_K + row] = (ST)vraw; f2[4 * RU_K + row] = (ST)vraw; }
         }
       }
-      if (half == 0) {
-        f[4 * RU_K + row] = (ST)vraw;
-        if (dup_f) { f0[4 * RU_K + row] = (ST)vraw; f2[4 * RU_K + row] = (ST)vraw; }
-      }
+
+#pragma unroll
+      for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
     }
 
     float on = 0.0f;
+    {
+      float qq[RU_HK];
 #pragma unroll
-    for (int j = 0; j < RU_HK; ++j) { h[j] += u * kk[j]; on += h[j] * qq[j]; }
+      for (int j = 0; j < RU_HK; j += 8) {
+        const uint4 wq = *(const uint4*)(qp + j);
+        const unsigned short* sq = (const unsigned short*)&wq;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) qq[j + e] = bf2f(sq[e]);
+      }
+      float qs;
+      if (STG) {
+        qs = sscl[t * 2];
+      } else {
+        float sq = 0.0f;
+#pragma unroll
+        for (int j = 0; j < RU_HK; ++j) sq += qq[j] * qq[j];
+        sq += r4d_xor_lane<1>(sq);
+        qs = __frsqrt_rn(sq + 1e-6f) * scale;
+      }
+#pragma unroll
+      for (int j = 0; j < RU_HK; ++j) { qq[j] *= qs; on += h[j] * qq[j]; }
+    }
     on += r4d_xor_lane<1>(on);
 
     if (NORM) {

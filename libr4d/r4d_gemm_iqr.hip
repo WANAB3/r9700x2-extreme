@@ -164,7 +164,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     Ctx c = c0;
     c.tab = s_tab;
     D::stage(s_tab, c, tid, NW * kWave);
-    __syncthreads();
+    lds_barrier();
 
     /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
     const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;
@@ -303,7 +303,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 #pragma unroll
         for (uint32_t m = 0; m < MT; ++m) s_red[wave0][lane * MT + m] = rv[m];
     }
-    __syncthreads();
+    lds_barrier();
     if constexpr (GATED) {
         if (tid < 16u * MT) {
             const uint32_t q = red16_row(tid / MT), m = tid % MT;
@@ -375,7 +375,7 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
     c.tab = s_tab;
     uint8_t* const tr = s_tr + wave0 * kTrBytes;
     D::stage(s_tab, c, tid, NW * kWave);
-    __syncthreads();
+    lds_barrier();
 
     /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
     const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;
@@ -488,7 +488,7 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
         for (uint32_t t = 0; t < 8; ++t)
             red(wave0, j)[t * kWave + lane] =
                 BIAS ? __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]) : out[j][t];
-    __syncthreads();
+    lds_barrier();
     if constexpr (GATED) {
         if (wave0 == 0) {
             const uint32_t col = frag_c(lane);
@@ -589,7 +589,7 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
         const uint32_t kb = kbeg / kBlock + p;
         pf[p] = D::fetch(c, arow, kb, lane, alive && kb < c.nkb);
     }
-    __syncthreads();   /* the table */
+    lds_barrier();     /* the table */
 
     for (uint32_t c0k = kbeg; c0k < kend; c0k += FK) {
 #pragma unroll
@@ -597,7 +597,7 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
             const uint32_t r = sn + p * kRPP;
             if (r < FN) stage8_store<FK>(s_b, r, sk, pb[p]);
         }
-        __syncthreads();
+        lds_barrier();
         const uint32_t c1 = c0k + FK;
         if (c1 < kend) {
             const bool live = c1 + sk + kSeg <= cols;
@@ -684,7 +684,7 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
         }
 #pragma unroll
         for (uint32_t p = 0; p < kU; ++p) pf[p] = pfn[p];
-        __syncthreads();
+        lds_barrier();
     }
 
     /* The int8 narrow tile's store: eight consecutive weight rows of one token a lane a tile, one
