@@ -61,8 +61,8 @@ apply_runtime() {
       echo "manual" > "$lvl"
       echo "5" > "$prof"
     elif [ "$mode" = "fabric" ]; then
-      # Stock-voltage 24/7 max fabric/memory/SoC DPM lock (fclk=2400, socclk=1476, mclk=1258)
-      # while keeping sclk unlocked so RDNA4 dynamically boosts to ~2.9-3.1 GHz (NOT capped at 2350 MHz).
+      # Stock-voltage max fabric/memory/SoC DPM lock (fclk=2400, socclk=1476, mclk=1258) with unlocked sclk (~3.16-3.20 GHz).
+      # Note: draws ~56 W/card idle and shares the 300 W PPT cap with sclk (~1.5-2.8 tok/s slower sustained than --gpu-mode compute).
       echo "manual" > "$lvl"
       echo "5" > "$prof"
       for tbl in pp_dpm_fclk pp_dpm_socclk pp_dpm_mclk; do

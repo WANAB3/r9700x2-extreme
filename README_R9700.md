@@ -140,6 +140,9 @@ Every change in this branch is modular, configurable, and passes `r4d_selftest` 
 ## Tested & Rejected Approaches (Saved Here for Other R9700 Modders)
 
 The following ideas were benchmarked and intentionally **reverted** or **kept off by default** because they were flat, slower, or language-skewed on 2× R9700:
+- **R9700 (`gfx1201`) DPM clock-lock modes (`--gpu-mode high` and `--gpu-mode fabric`)**:
+  - `--gpu-mode high` (`power_dpm_force_performance_level=high`): SMU caps `sclk` at the base DPM ceiling (`~2,320 MHz`), disabling RDNA4's `3.16–3.20 GHz` dynamic boost (`299.33 tok/s` greedy `-13.8%`, `278.98` prod20, `7,210.8 tok/s` 16K prefill).
+  - `--gpu-mode fabric` (`manual` + `COMPUTE` profile 5 + locked `fclk=2400 / socclk=1476 / mclk=1258`, dynamic `sclk`): restores `3.16–3.20 GHz` boost (`345.65` greedy, `320.77` prod20, `601.17` 3-run edit greedy, `8,085.6` 16K prefill), **but** draws `56 W` per card at idle (`112 W` total) and steals `300 W` PPT headroom from `sclk` during sustained decode/prefill (`299–300 W` PPT-limited, `-1.5..-2.8 tok/s` vs `--gpu-mode compute`). Use **`--gpu-mode compute`** (default) for fastest 24/7 serving and low idle power.
 - **Round 5 `__threadfence_system()` / `__ATOMIC_RELEASE` inside `r4dchain_depth_readback`**: compiles to two full `global_wb scope:SCOPE_SYS` + `global_inv scope:SCOPE_SYS` instructions on `gfx1201`, flushing the entire 64 MiB MALL on every MTP round (`+200 µs/round`). Replaced with Wave32 relaxed `SCOPE_SYS` stores + `s_wait_storecnt 0` (verified `0` `global_wb` instructions in ELF disassembly).
 - **Round 5 Step 5b micro-tweaks (`sort_place` unroll to drop 48 B router scratch, `if (p > 0)` around `lds_barrier()` in `moe_down_dec_body`, `gemm_bf16_nt_m64` / `hc_read_s_down` barrier trims)**: regressed `-0.40 tok/s` greedy / `-0.36 tok/s` prod (`+20..43 µs` cycle time from loop-scheduler shift in `moe_down_dec_body`); cleanly reverted.
 - **Round 5 `memory.queue-reserve: 1` on single-model YAML**: verified no-op for 1-model deployments (`Fleet::reopen_queues` already skips idle reserve queues when `models.size() == 1`; `vram_weights` stayed `26.16 GiB`).
@@ -172,10 +175,10 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=gfx1201
 ninja -C build -j "$(nproc)"
 
 # 2. (Optional) Apply lossless Linux OS tuning (no GPU undervolt, reversible with --revert)
-#    --gpu-mode compute : balanced idle power (fclk ~2020 MHz, socclk ~1280 MHz under decode)
-#    --gpu-mode fabric  : locks stock fclk=2400 / socclk=1476 / mclk=1258 MHz (dynamic sclk)
-#    --gpu-mode high    : locks all stock DPM clocks (eliminates card1 1812 MHz cold-burst ramp)
-sudo ./scripts/tune-os-r9700.sh --gpu-mode high
+#    --gpu-mode compute : RECOMMENDED (fastest sustained decode/prefill under 300 W PPT + low idle power)
+#    --gpu-mode fabric  : locks stock fclk=2400 / socclk=1476 / mclk=1258 (dynamic sclk, 56 W/card idle, -1.5 tok/s PPT-limited)
+#    --gpu-mode high    : NOT recommended on R9700 (SMU caps sclk at ~2320 MHz, -14% slower)
+sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
 
 # 3. Copy and edit configs/r9700-x2-flashnext-lossless.yaml with your .rad model path
 export RADIANCE_API_KEY="change-me"
