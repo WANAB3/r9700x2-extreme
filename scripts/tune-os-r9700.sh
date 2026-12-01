@@ -3,7 +3,7 @@
 # Safe 24/7 defaults (no GPU undervolting, never touches AMD iGPU, fully reversible via --revert).
 #
 # Usage:
-#   sudo ./scripts/tune-os-r9700.sh [--user USERNAME] [--gpu-mode compute|high]
+#   sudo ./scripts/tune-os-r9700.sh [--user USERNAME] [--gpu-mode compute|fabric|high]
 #   sudo ./scripts/tune-os-r9700.sh --revert
 set -euo pipefail
 
@@ -30,8 +30,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ "$GPU_MODE" != "compute" ] && [ "$GPU_MODE" != "high" ] && [ "$GPU_MODE" != "auto" ]; then
-  echo "ERROR: --gpu-mode must be compute, high, or auto" >&2
+if [ "$GPU_MODE" != "compute" ] && [ "$GPU_MODE" != "fabric" ] && [ "$GPU_MODE" != "high" ] && [ "$GPU_MODE" != "auto" ]; then
+  echo "ERROR: --gpu-mode must be compute, fabric, high, or auto" >&2
   exit 2
 fi
 
@@ -58,7 +58,19 @@ apply_runtime() {
     if [ "$mode" = "compute" ]; then
       echo "manual" > "$lvl"
       echo "5" > "$prof"
+    elif [ "$mode" = "fabric" ]; then
+      # Stock-voltage 24/7 fabric/memory/SoC DPM lock (fclk=2400, socclk=1476, mclk=1258) with dynamic sclk
+      echo "manual" > "$lvl"
+      echo "5" > "$prof"
+      for tbl in pp_dpm_fclk pp_dpm_socclk pp_dpm_mclk; do
+        if [ -w "$card/device/$tbl" ]; then
+          local top_idx
+          top_idx="$(awk -F: '/^[[:space:]]*[0-9]+:/{idx=$1} END{gsub(/[^0-9]/,"",idx); print idx}' "$card/device/$tbl")"
+          [ -n "$top_idx" ] && echo "$top_idx" > "$card/device/$tbl" || true
+        fi
+      done
     elif [ "$mode" = "high" ]; then
+      # Stock-voltage 24/7 max DPM lock (fclk=2400, socclk=1476, mclk=1258, sclk=max; zero cold-burst lag)
       echo "high" > "$lvl"
     else
       echo "auto" > "$lvl"

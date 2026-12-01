@@ -10,15 +10,27 @@ All measurements use the exact same model (`qwen3.8-next-flash-uncensored-iqr-v4
 
 ### End-to-End vs Stock Radiance 2.4.0
 
-| Metric | Stock Radiance 2.4.0 (`spec=3`) | `mod/r9700-extreme` Round 4 (`spec=9, tree=1, hybrid-suffix=9/12`) | Gain |
-|---|---:|---:|---:|
-| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` | **`341.75–342.46 tok/s`** (`482.1 / 291.3 / 251.8`) | **`+55.4 tok/s` (+19.3%)** |
-| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | **`318.85 tok/s`** (`451.9 / 260.8 / 243.8`) | **`+25.9 tok/s` (+8.8%)** |
-| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`567.47` w/o suffix; `541.06` stock suffix) | **`597.62 tok/s`** (`596.7 / 598.5`, peak `616.5` @ `min-match=8`) | **`+30.2 tok/s` (+5.3%)** vs off / **`+56.6 tok/s`** vs stock suffix |
-| **Verbatim Code Refactor / JSON Edit (`T=0.6`, 5-seed)** | — (`538.23` w/o suffix) | **`595.07 tok/s`** (`590.2 / 600.0`) | **`+56.84 tok/s` (+10.6%)** |
-| **Sustained 1024-tok (`T=0.0` / `T=0.6` 5-seed)** | — | **`293.28` / `298.02 tok/s`** (peak `317.1 tok/s`, `3.54 s` wall) | 100% bit-exact SHA |
-| **Long-context (15,040 tok) Prefill + QSA Decode** | `~210 tok/s` decode | **`257.40 tok/s`** (`r1: 270.4 / r2: 244.4`), prefill **`7,492–7,604 tok/s`** (`~2.0 s` TTFT) | Seamless QSA handoff, 2/2 exact SHAs |
-| **Added quality loss vs stock IQR-V4** | baseline | **0.00%** (8/8 bit-identical greedy SHAs + exact RheoSampling traversal verify) | Strictly lossless |
+| Metric | Stock Radiance 2.4.0 (`spec=3`) | Round 4 (`0c765114`) | **Round 5 (`4a4f8e51`, `spec=9, tree=1, hybrid-suffix=9/12`)** | Total Gain vs Stock |
+|---|---:|---:|---:|---:|
+| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` (`280.17` pre-mod) | `342.59 tok/s` | **`347.11 tok/s`** (`code 492.3 / prose 294.4 / jp 254.7`) | **`+60.7 tok/s` (+21.2%)** (`+23.9%` vs pre-mod) |
+| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | `318.85 tok/s` | **`323.61 tok/s`** (`code 460.2 / prose 264.1 / jp 246.6`) | **`+30.6 tok/s` (+10.4%)** |
+| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`541.06` stock suffix) | `578.83 tok/s` | **`594.38 tok/s`** (`py 587.8 / json 601.0`) | **`+53.3 tok/s`** vs stock suffix (`+15.6` vs R4) |
+| **16K Prefill (`16,724 tok`)** | `7,988 tok/s` (`2.09 s`) | `8,061.6 tok/s` | **`8,111.1 tok/s`** (`2.06 s`) | **`+123 tok/s`** |
+| **32K Prefill (`33,337 tok`)** | `7,945 tok/s` (`4.20 s`) | `8,165.4 tok/s` | **`8,105.5 tok/s`** (`4.12 s`) | **`+161 tok/s`** |
+| **Card cycle `d=9` (`cyc[9]`)** | — | `17,791 µs` | **`17,422 µs`** | **`-369 µs`** vs R4 |
+| **Added quality loss vs stock IQR-V4** | baseline | 0.00% | **0.00%** (5/5 bit-identical greedy SHAs + 42.56M unit-test checks + exact RheoSampling traversal verify) | Strictly lossless |
+
+### Back-to-Back Round 5 Progression (Hardware-Timestamp Guided, `--gpu-mode compute`)
+
+All Round 5 commits were verified on the exact same hardware, model, tune cache (`28` rows), and standardized harness (`bench_r9700_r5.py`, 5/5 bit-identical greedy SHAs, `0 warnings`, `lawless rows 0`, 12 unit-test suites = **42,559,302 checks** passing):
+
+| Commit / Stage | Greedy avg (`code / prose / jp`) | Prod `T=0.6` (`10-seed`; `*20-seed`) | Edit Greedy (`py / json`) | 16K Prefill | `cyc[2]` / `cyc[9]` | Key Change |
+|---|---:|---:|---:|---:|---:|---|
+| Round 4 HEAD (`0c765114`) | `342.59` (`484.0 / 291.7 / 252.1`) | `317.14` (`318.85*`) | `578.83` (`572.1 / 585.6`) | `8,061.6` | `9,519 / 17,791 µs` | Round 5 baseline |
+| Step 3 (`a37e622f`) | `344.53` (`487.0 / 293.0 / 253.6`) | `319.54` | `582.05` (`575.2 / 588.9`) | `8,080.8` | `9,482 / 17,622 µs` | Warp-row `spechub_propose` (`240B -> 0B` spill, `12.9 -> 4.4 µs/rd`), zero-flush `SCOPE_SYS` Wave32 `r4dchain_depth_readback` with early `rad_chain_done()`, chained `embed_lookup_q`, AQL `!foreign` drop |
+| Step 4 (`2b70567a`) | `344.95` (`488.2 / 293.2 / 253.5`) | `319.90` | `589.22` (`583.7 / 594.8`) | `8,089.0` | `9,458 / 17,533 µs` | Chained `r4dchain_wtab_patch`, pre-pass hoist of ready `kTapeTable` refreshes with `wtab_gather_`, contiguous `kTapePlay` coalescing, completed `a_event_wait` barrier dedup |
+| Step 5a (`bb07e4b0`) | `347.04` (`491.7 / 294.7 / 254.8`) | `321.87` | `593.83` (`588.6 / 599.1`) | `8,093.4` | `9,439 / 17,481 µs` | GDN `kk[64]`/`qq[64]` live-range split (`vgpr 256+9spill/36B -> 235/0B` while keeping `szg` in LDS), `lds_barrier()` in `r4d_gemm_iqr` + `r4d_gemm_i8a8` |
+| **Step 5c (`4a4f8e51`)** | **`347.23`** (`347.11` final) | **`322.14` (`323.61*`)** | **`594.50`** (`json 601.0` final) | **`8,111.1`** | **`9,435 / 17,409 µs`** | Chained `r4dchain_trav_verify` (`0 B` scratch) + chained small H2D blit copies (`<= 64 KiB`, `r4dchain_copy_link` / `r4dchain_copy1`) across `Sampler::run()` |
 
 ### Back-to-Back Round 4 A/B (20 Seeds / 60 General Prod Requests + Edit + Long-Ctx)
 
@@ -128,6 +140,9 @@ Every change in this branch is modular, configurable, and passes `r4d_selftest` 
 ## Tested & Rejected Approaches (Saved Here for Other R9700 Modders)
 
 The following ideas were benchmarked and intentionally **reverted** or **kept off by default** because they were flat, slower, or language-skewed on 2× R9700:
+- **Round 5 `__threadfence_system()` / `__ATOMIC_RELEASE` inside `r4dchain_depth_readback`**: compiles to two full `global_wb scope:SCOPE_SYS` + `global_inv scope:SCOPE_SYS` instructions on `gfx1201`, flushing the entire 64 MiB MALL on every MTP round (`+200 µs/round`). Replaced with Wave32 relaxed `SCOPE_SYS` stores + `s_wait_storecnt 0` (verified `0` `global_wb` instructions in ELF disassembly).
+- **Round 5 Step 5b micro-tweaks (`sort_place` unroll to drop 48 B router scratch, `if (p > 0)` around `lds_barrier()` in `moe_down_dec_body`, `gemm_bf16_nt_m64` / `hc_read_s_down` barrier trims)**: regressed `-0.40 tok/s` greedy / `-0.36 tok/s` prod (`+20..43 µs` cycle time from loop-scheduler shift in `moe_down_dec_body`); cleanly reverted.
+- **Round 5 `memory.queue-reserve: 1` on single-model YAML**: verified no-op for 1-model deployments (`Fleet::reopen_queues` already skips idle reserve queues when `models.size() == 1`; `vram_weights` stayed `26.16 GiB`).
 - **Multi-round synchronous serial MTP trees (`v1`/`v2`, 4.8–6.6 nodes, 3–4 rounds)**: on 512-expert top-10 MoE with 5.34 GiB cold experts in host RAM, each extra verify row costs `~300 µs`, tree verify/compact has a `~305–400 µs` fixed overhead, and any mid-step CPU-GPU sync stalls `issue_ahead` by `0.5–1.5 ms`. Lifted `jp` (`+13.8 tok/s`) but hurt `code`/`prose`; replaced by zero-sync `ADV_GRAFT` (`w=2`).
 - **2-sibling root graft (`w=3, bq=0.22, fq=0.52`) & mid-chain graft (`root=0, d=3`)**: 2 extra MoE rows (`+1,155 µs/graft`) nearly ate the acceptance gain (`+0.35 tok/s` vs `+1.53 tok/s` for 1-sibling `w=2, bq=0.28, fq=0.45`).
 - **Host pool / arena tweaks (`host-pool-mib: 18432`, `arena32`, `xprefetch` at `tp=2`)**: raising host-pool-mib or shrinking arena regressed decode by `-1.0..-2.8 tok/s`; `xprefetch` adds `+11 µs`/dispatch DMA overhead at `tp > 1`.
@@ -157,7 +172,10 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=gfx1201
 ninja -C build -j "$(nproc)"
 
 # 2. (Optional) Apply lossless Linux OS tuning (no GPU undervolt, reversible with --revert)
-sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
+#    --gpu-mode compute : balanced idle power (fclk ~2020 MHz, socclk ~1280 MHz under decode)
+#    --gpu-mode fabric  : locks stock fclk=2400 / socclk=1476 / mclk=1258 MHz (dynamic sclk)
+#    --gpu-mode high    : locks all stock DPM clocks (eliminates card1 1812 MHz cold-burst ramp)
+sudo ./scripts/tune-os-r9700.sh --gpu-mode high
 
 # 3. Copy and edit configs/r9700-x2-flashnext-lossless.yaml with your .rad model path
 export RADIANCE_API_KEY="change-me"
