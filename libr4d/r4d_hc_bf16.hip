@@ -5012,6 +5012,304 @@ void mtp_enter_tiled_kernel(MTP_ENTER_TILED_PARAMS) {
     if (CH::on) r4d_chain_done();
 }
 #undef MTP_ENTER_TILED_PARAMS
+
+/* Fast two-kernel zero-LDS M==1 E4M3 mtp_enter (rows == 1, n % 512 == 0, hc <= kHcMax):
+ *   1) mtp_enter_e4m3_m1_norm: writes (hc + 1) * n bf16 normalized rows (~25.6 KiB) to scratch,
+ *      which fits in RDNA4 L1/L2. Launches (hc + 1) blocks in parallel when flat == 0.
+ *   2) mtp_enter_e4m3_m1_gemv: 0 LDS, 0 barriers, 8 waves/block x 2 cols/wave (160 blocks = 5/WGP
+ *      exact on 32-WGP R9700), streaming fch + fce via non-temporal 512B-coalesced uint4 loads
+ *      so weights never evict the 25.6 KiB normalized activations from L1/L2. */
+static inline int64_t mtp_m1_scratch_bytes(long long n, long long hc) {
+    return (int64_t)((hc + 1) * n) * (int64_t)sizeof(unsigned short);
+}
+
+__device__ __forceinline__ uint4 nt_load_u4(const void* p) {
+    const uint4* q = (const uint4*)p;
+    uint4 r;
+    r.x = __builtin_nontemporal_load(&q->x);
+    r.y = __builtin_nontemporal_load(&q->y);
+    r.z = __builtin_nontemporal_load(&q->z);
+    r.w = __builtin_nontemporal_load(&q->w);
+    return r;
+}
+
+template <class CH>
+__global__ __launch_bounds__(kThreads)
+void mtp_enter_e4m3_m1_norm_par_kernel(
+    const unsigned short* __restrict__ h, const unsigned short* __restrict__ e,
+    const float* __restrict__ wh, const float* __restrict__ we,
+    unsigned short* __restrict__ scratch, long n, int hc, float eps, float wadd) {
+    if (CH::on) r4d_chain_wait();
+    __shared__ float s_part[kWaves];
+    __shared__ float s_sc;
+    const int seg = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int wave = tid / kWave;
+    const int lane = tid & (kWave - 1);
+    const unsigned short* src = seg < hc ? (h + (long)seg * n) : e;
+    const float*          gw  = seg < hc ? (wh + (long)seg * n) : we;
+    unsigned short*       dst = scratch + (long)seg * n;
+
+    float acc = 0.0f;
+    const long n8 = n >> 3;
+    for (long q = tid; q < n8; q += kThreads) {
+        float fv[8];
+        bf8_f(*(const uint4*)(src + (q << 3)), fv);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) acc = fmaf(fv[u], fv[u], acc);
+    }
+    acc = wave_sum(acc);
+    if (lane == 0) s_part[wave] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < kWaves; ++w) tot += s_part[w];
+        s_sc = __frsqrt_rn(tot / (float)n + eps);
+    }
+    __syncthreads();
+    const float sc = s_sc;
+    for (long q = tid; q < n8; q += kThreads) {
+        const long k = q << 3;
+        float fv[8];
+        bf8_f(*(const uint4*)(src + k), fv);
+        const float4 g0 = *(const float4*)(gw + k);
+        const float4 g1 = *(const float4*)(gw + k + 4);
+        fv[0] = fv[0] * sc * (g0.x + wadd); fv[1] = fv[1] * sc * (g0.y + wadd);
+        fv[2] = fv[2] * sc * (g0.z + wadd); fv[3] = fv[3] * sc * (g0.w + wadd);
+        fv[4] = fv[4] * sc * (g1.x + wadd); fv[5] = fv[5] * sc * (g1.y + wadd);
+        fv[6] = fv[6] * sc * (g1.z + wadd); fv[7] = fv[7] * sc * (g1.w + wadd);
+        *(uint4*)(dst + k) = f2bf8(fv);
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+template <class CH>
+__global__ __launch_bounds__(kThreads)
+void mtp_enter_e4m3_m1_norm_flat_kernel(
+    const unsigned short* __restrict__ h, const unsigned short* __restrict__ e,
+    const float* __restrict__ wh, const float* __restrict__ we,
+    unsigned short* __restrict__ scratch, long n, int hc, float eps, float wadd) {
+    if (CH::on) r4d_chain_wait();
+    __shared__ float s_part[kWaves][2];
+    __shared__ float s_sc[2];
+
+    const int tid = (int)threadIdx.x;
+    const int wave = tid / kWave;
+    const int lane = tid & (kWave - 1);
+    const long HN = (long)hc * n;
+    unsigned short* d_nh = scratch;
+    unsigned short* d_ne = scratch + HN;
+
+    float pe = 0.0f, ph = 0.0f;
+    const long n8 = n >> 3;
+    for (long q = tid; q < n8; q += kThreads) {
+        const long k = q << 3;
+        float fv[8];
+        bf8_f(*(const uint4*)(e + k), fv);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) pe = fmaf(fv[u], fv[u], pe);
+        for (int c = 0; c < hc; ++c) {
+            bf8_f(*(const uint4*)(h + (long)c * n + k), fv);
+#pragma unroll
+            for (int u = 0; u < 8; ++u) ph = fmaf(fv[u], fv[u], ph);
+        }
+    }
+    pe = wave_sum(pe);
+    ph = wave_sum(ph);
+    if (lane == 0) { s_part[wave][0] = ph; s_part[wave][1] = pe; }
+    __syncthreads();
+    if (tid == 0) {
+        float vh = 0.0f, ve = 0.0f;
+        for (int w = 0; w < kWaves; ++w) { vh += s_part[w][0]; ve += s_part[w][1]; }
+        s_sc[0] = __frsqrt_rn(vh / (float)HN + eps);
+        s_sc[1] = __frsqrt_rn(ve / (float)n + eps);
+    }
+    __syncthreads();
+
+    const float rsh = s_sc[0], rse = s_sc[1];
+    for (long q = tid; q < n8; q += kThreads) {
+        const long k = q << 3;
+        float fv[8];
+        bf8_f(*(const uint4*)(e + k), fv);
+        const float4 w0 = *(const float4*)(we + k);
+        const float4 w1 = *(const float4*)(we + k + 4);
+        fv[0] = fv[0] * rse * (w0.x + wadd); fv[1] = fv[1] * rse * (w0.y + wadd);
+        fv[2] = fv[2] * rse * (w0.z + wadd); fv[3] = fv[3] * rse * (w0.w + wadd);
+        fv[4] = fv[4] * rse * (w1.x + wadd); fv[5] = fv[5] * rse * (w1.y + wadd);
+        fv[6] = fv[6] * rse * (w1.z + wadd); fv[7] = fv[7] * rse * (w1.w + wadd);
+        *(uint4*)(d_ne + k) = f2bf8(fv);
+        for (int c = 0; c < hc; ++c) {
+            const long off = (long)c * n + k;
+            bf8_f(*(const uint4*)(h + off), fv);
+            const float4 g0 = *(const float4*)(wh + off);
+            const float4 g1 = *(const float4*)(wh + off + 4);
+            fv[0] = fv[0] * rsh * (g0.x + wadd); fv[1] = fv[1] * rsh * (g0.y + wadd);
+            fv[2] = fv[2] * rsh * (g0.z + wadd); fv[3] = fv[3] * rsh * (g0.w + wadd);
+            fv[4] = fv[4] * rsh * (g1.x + wadd); fv[5] = fv[5] * rsh * (g1.y + wadd);
+            fv[6] = fv[6] * rsh * (g1.z + wadd); fv[7] = fv[7] * rsh * (g1.w + wadd);
+            *(uint4*)(d_nh + off) = f2bf8(fv);
+        }
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+__device__ __forceinline__ void e4m3x8_scaled_bf16(uint32_t lo, uint32_t hi, float sc, float* wf) {
+    float t[8];
+    e4m3x8(lo, hi, t);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) t[i] *= sc;
+    bf16x8(f2bf8(t), wf);
+}
+
+template <int HC_FIX, int NC>
+__device__ __forceinline__ void mtp_enter_e4m3_m1_gemv_body(
+    const unsigned short* __restrict__ scratch,
+    const unsigned char* __restrict__ fch, const unsigned char* __restrict__ fce, long fld,
+    unsigned short* __restrict__ x, long n, int hc_arg) {
+    const int hc = HC_FIX > 0 ? HC_FIX : hc_arg;
+    constexpr int kGmw = kWaves; /* 8 waves/block (256 threads), NC cols/wave -> 160 blocks = 5/WGP */
+    const int wave = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const long jbase = (long)blockIdx.x * (kGmw * NC) + wave;
+    if (jbase >= n) return;
+
+    const unsigned short* d_nh = scratch;
+    const unsigned short* d_ne = scratch + (long)hc * n;
+
+    long jj[NC];
+    const unsigned char* rh[NC];
+    const unsigned char* re[NC];
+    const float* sh_p[NC];
+    const float* se_p[NC];
+#pragma unroll
+    for (int col = 0; col < NC; ++col) {
+        jj[col] = jbase + (long)col * kGmw;
+        const long jc = jj[col] < n ? jj[col] : (n - 1);
+        rh[col] = fch + jc * fld;
+        re[col] = fce + jc * fld;
+        sh_p[col] = (const float*)(rh[col] + n);
+        se_p[col] = (const float*)(re[col] + n);
+    }
+
+    float ae[NC];
+    float acc[NC][kHcMax];
+#pragma unroll
+    for (int col = 0; col < NC; ++col) {
+        ae[col] = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kHcMax; ++c) acc[col][c] = 0.0f;
+    }
+
+    const long nsteps = n / kHc8Step;
+    const long e0 = (long)lane * 16;
+    uint4 ch_cur[NC], ce_cur[NC];
+    float sh_cur[NC], se_cur[NC];
+#pragma unroll
+    for (int col = 0; col < NC; ++col) {
+        ch_cur[col] = nt_load_u4(rh[col] + e0);
+        ce_cur[col] = nt_load_u4(re[col] + e0);
+        sh_cur[col] = sh_p[col][e0 / r4d_hc8::kDownGroup];
+        se_cur[col] = se_p[col][e0 / r4d_hc8::kDownGroup];
+    }
+
+    for (long st = 0; st < nsteps; ++st) {
+        uint4 ch_nxt[NC], ce_nxt[NC];
+        float sh_nxt[NC], se_nxt[NC];
+        if (st + 1 < nsteps) {
+            const long en = (st + 1) * kHc8Step + e0;
+            const long gn = en / r4d_hc8::kDownGroup;
+#pragma unroll
+            for (int col = 0; col < NC; ++col) {
+                ch_nxt[col] = nt_load_u4(rh[col] + en);
+                ce_nxt[col] = nt_load_u4(re[col] + en);
+                sh_nxt[col] = sh_p[col][gn];
+                se_nxt[col] = se_p[col][gn];
+            }
+        }
+        const long ec = st * kHc8Step + e0;
+
+        /* Process 8 elements (lo half) then 8 elements (hi half) to halve live VGPRs. */
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const long eh = ec + half * 8;
+            float ne8[8];
+            bf16x8(*(const uint4*)(d_ne + eh), ne8);
+#pragma unroll
+            for (int col = 0; col < NC; ++col) {
+                float we8[8];
+                e4m3x8_scaled_bf16(half ? ce_cur[col].z : ce_cur[col].x,
+                                   half ? ce_cur[col].w : ce_cur[col].y, se_cur[col], we8);
+#pragma unroll
+                for (int t = 0; t < 8; ++t) ae[col] = fmaf(we8[t], ne8[t], ae[col]);
+            }
+            float wh8[NC][8];
+#pragma unroll
+            for (int col = 0; col < NC; ++col)
+                e4m3x8_scaled_bf16(half ? ch_cur[col].z : ch_cur[col].x,
+                                   half ? ch_cur[col].w : ch_cur[col].y, sh_cur[col], wh8[col]);
+            if constexpr (HC_FIX > 0) {
+#pragma unroll
+                for (int c = 0; c < HC_FIX; ++c) {
+                    float nh8[8];
+                    bf16x8(*(const uint4*)(d_nh + (long)c * n + eh), nh8);
+#pragma unroll
+                    for (int col = 0; col < NC; ++col) {
+#pragma unroll
+                        for (int t = 0; t < 8; ++t) acc[col][c] = fmaf(wh8[col][t], nh8[t], acc[col][c]);
+                    }
+                }
+            } else {
+                for (int c = 0; c < hc; ++c) {
+                    float nh8[8];
+                    bf16x8(*(const uint4*)(d_nh + (long)c * n + eh), nh8);
+#pragma unroll
+                    for (int col = 0; col < NC; ++col) {
+#pragma unroll
+                        for (int t = 0; t < 8; ++t) acc[col][c] = fmaf(wh8[col][t], nh8[t], acc[col][c]);
+                    }
+                }
+            }
+        }
+
+        if (st + 1 < nsteps) {
+#pragma unroll
+            for (int col = 0; col < NC; ++col) {
+                ch_cur[col] = ch_nxt[col]; ce_cur[col] = ce_nxt[col];
+                sh_cur[col] = sh_nxt[col]; se_cur[col] = se_nxt[col];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int col = 0; col < NC; ++col) {
+        if (jj[col] >= n) continue;
+        const float e_sum = wave_sum(ae[col]);
+        if constexpr (HC_FIX > 0) {
+#pragma unroll
+            for (int c = 0; c < HC_FIX; ++c) {
+                const float h_sum = wave_sum(acc[col][c]);
+                if (lane == 0) x[(long)c * n + jj[col]] = f2bf(h_sum + e_sum);
+            }
+        } else {
+            for (int c = 0; c < hc; ++c) {
+                const float h_sum = wave_sum(acc[col][c]);
+                if (lane == 0) x[(long)c * n + jj[col]] = f2bf(h_sum + e_sum);
+            }
+        }
+    }
+}
+
+template <int HC_FIX, int NC, class CH>
+__global__ __launch_bounds__(kThreads)
+void mtp_enter_e4m3_m1_gemv_kernel(
+    const unsigned short* __restrict__ scratch,
+    const unsigned char* __restrict__ fch, const unsigned char* __restrict__ fce, long fld,
+    unsigned short* __restrict__ x, long n, int hc) {
+    if (CH::on) r4d_chain_wait();
+    mtp_enter_e4m3_m1_gemv_body<HC_FIX, NC>(scratch, fch, fce, fld, x, n, hc);
+    if (CH::on) r4d_chain_done();
+}
+
 /* ==================================================== mtp_enter from 32 tokens up
  *
  * The tiled kernel above suits a draft round's few rows; beyond that its costs grow with rows: it
@@ -5676,6 +5974,59 @@ extern "C" int r4d_rad_mtp_enter(const RadArgs* a, RadStream stream) {
 #undef MTP_PF
         return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
     }
+    static const bool mtp_m1_off = []() {
+        const char* e = std::getenv("RADIANCE_MTP_M1");
+        return e && e[0] == '0' && e[1] == '\0';
+    }();
+    if (!mtp_m1_off && f8 && rows == 1 && tileable && (n % kHc8Step) == 0 &&
+        a->scratch && a->scratch_bytes >= mtp_m1_scratch_bytes(n, hc)) {
+        const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+        unsigned short* m1s = (unsigned short*)a->scratch;
+        if (ngroup == 1) {
+            if (chain)
+                emit_rc = R4D_EMIT(stream, (mtp_enter_e4m3_m1_norm_flat_kernel<r4dchain>), dim3(1),
+                                   dim3(kThreads), 0, (const unsigned short*)h->data,
+                                   (const unsigned short*)e->data, (const float*)wh->data,
+                                   (const float*)we->data, m1s, (long)n, (int)hc, eps, wadd);
+            else
+                emit_rc = R4D_EMIT(stream, (mtp_enter_e4m3_m1_norm_flat_kernel<R4dUnchained>), dim3(1),
+                                   dim3(kThreads), 0, (const unsigned short*)h->data,
+                                   (const unsigned short*)e->data, (const float*)wh->data,
+                                   (const float*)we->data, m1s, (long)n, (int)hc, eps, wadd);
+        } else {
+            if (chain)
+                emit_rc = R4D_EMIT(stream, (mtp_enter_e4m3_m1_norm_par_kernel<r4dchain>),
+                                   dim3((unsigned)(hc + 1)), dim3(kThreads), 0,
+                                   (const unsigned short*)h->data, (const unsigned short*)e->data,
+                                   (const float*)wh->data, (const float*)we->data,
+                                   m1s, (long)n, (int)hc, eps, wadd);
+            else
+                emit_rc = R4D_EMIT(stream, (mtp_enter_e4m3_m1_norm_par_kernel<R4dUnchained>),
+                                   dim3((unsigned)(hc + 1)), dim3(kThreads), 0,
+                                   (const unsigned short*)h->data, (const unsigned short*)e->data,
+                                   (const float*)wh->data, (const float*)we->data,
+                                   m1s, (long)n, (int)hc, eps, wadd);
+        }
+        if (emit_rc != RAD_OK) return emit_rc;
+        constexpr int kNc = 2;
+        constexpr int kGmw = kWaves;
+        const unsigned nb = (unsigned)((n + kGmw * kNc - 1) / (kGmw * kNc));
+#define MTP_M1_GEMV(HC_, CH_)                                                                    \
+        emit_rc = R4D_EMIT(stream, (mtp_enter_e4m3_m1_gemv_kernel<HC_, kNc, CH_>), dim3(nb),     \
+                           dim3(kGmw * kWave), 0, (const unsigned short*)m1s,                        \
+                           (const unsigned char*)fch->data, (const unsigned char*)fce->data,     \
+                           (long)fld, (unsigned short*)x->data, (long)n, (int)hc)
+        if (hc == 4) {
+            if (chain) MTP_M1_GEMV(4, r4dchain);
+            else       MTP_M1_GEMV(4, R4dUnchained);
+        } else {
+            if (chain) MTP_M1_GEMV(0, r4dchain);
+            else       MTP_M1_GEMV(0, R4dUnchained);
+        }
+#undef MTP_M1_GEMV
+        if (emit_rc != RAD_OK) return emit_rc;
+        return (int)hipGetLastError();
+    }
     if ((f8 || rows >= kMtpTileMinRows) && tileable) {
         /* The tile for a row count; the E4M3 form's short tiles as kMtpTNTShort notes, where K
          * is a whole number of their passes. */
@@ -5730,7 +6081,9 @@ extern "C" int64_t r4d_rad_mtp_enter_scratch(const RadArgs* a) {
     const long long n  = r4d_geti_or(a, "n", 0);
     const long long hc = r4d_geti_or(a, "hc", 0);
     if (M <= 0 || n <= 0 || hc <= 0) return R4D_NO(RAD_E_SHAPE);
-    return M >= kMtpPrefillRows ? mtp_prefill_bytes(M, n, hc) : 0;
+    const int64_t pf = M >= kMtpPrefillRows ? mtp_prefill_bytes(M, n, hc) : 0;
+    const int64_t m1 = mtp_m1_scratch_bytes(n, hc);
+    return pf > m1 ? pf : m1;
 }
 /* `d` between the two kernels, with the per-stream norm scales beside it. Sized from the band's `M`,
  * not the operand: the arena is sized once per band and the launch checks the same number. */
