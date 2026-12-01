@@ -346,6 +346,7 @@ int Ctx::bind_ops() {
     unflushed_.reserve(P.ops.size());
     for (uint32_t i = 1; i < (uint32_t)P.ops.size(); ++i) unflushed_.push_back(i);
     op_domain_ = std::vector<std::atomic<uint8_t>>(P.ops.size());
+    host_op_count_.store(0, std::memory_order_relaxed);
     band_table_.clear();
     issue_table_.clear();
     gate_params_.clear();
@@ -467,6 +468,7 @@ int Ctx::bind_ops() {
         if (dom == RAD_DOMAIN_HOST) {
             int s = check_domain((rad_op)i, RAD_DOMAIN_HOST);
             if (s < 0) return s;
+            host_op_count_.fetch_add(1, std::memory_order_relaxed);
         }
     }
     return RAD_OK;
@@ -563,8 +565,12 @@ int Ctx::check_domain(rad_op h, int domain) const {
 int Ctx::set_op_domain(rad_op h, int domain) {
     int s = check_domain(h, domain);
     if (s < 0) return s;
-    if (op_domain_[h].exchange((uint8_t)domain, std::memory_order_relaxed) != (uint8_t)domain)
+    const uint8_t prev = op_domain_[h].exchange((uint8_t)domain, std::memory_order_relaxed);
+    if (prev != (uint8_t)domain) {
+        if (prev == RAD_DOMAIN_HOST) host_op_count_.fetch_sub(1, std::memory_order_relaxed);
+        if (domain == RAD_DOMAIN_HOST) host_op_count_.fetch_add(1, std::memory_order_relaxed);
         domain_epoch_.fetch_add(1, std::memory_order_relaxed);
+    }
     return RAD_OK;
 }
 

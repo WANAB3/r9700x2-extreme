@@ -669,6 +669,7 @@ private:
     PassTape*             rec_ = nullptr;      /* the tape being recorded, while one is */
     int                   rec_mark_ = 0;       /* the backend record its current play step starts at */
     std::atomic<uint64_t> domain_epoch_{0};    /* bumped by set_op_domain */
+    std::atomic<uint32_t> host_op_count_{0};   /* ops currently assigned to RAD_DOMAIN_HOST */
 
     int      run_pass(const RadBatch* b);
     int      record_pass(const RadBatch* b, uint64_t key, PassTape* out);

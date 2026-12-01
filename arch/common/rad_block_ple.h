@@ -139,8 +139,10 @@ struct PleLayer {
      * the fetch of their rows, last in it (see hint_ids()). */
     void hint_ids(RadCtx* c_, const RadBatch* batch) const;
     void hint_fetch(RadCtx* c_, const RadBatch* batch) const;
-    bool hints(const RadBatch* batch) const {
-        return op_hint_gather != 0 && !(batch->draft_pass > 1 && batch->spec_parent) &&
+    bool hints(RadCtx* c_, const RadBatch* batch) const {
+        return op_hint_gather != 0 &&
+               rad_ctx_op_domain(c_, op_hint_gather) == RAD_DOMAIN_HOST &&
+               !(batch->draft_pass > 1 && batch->spec_parent) &&
                (batch->draft_pass > 1 || (batch->draft_pass < 0 && batch->n_draft_out > 0));
     }
 };
@@ -534,7 +536,7 @@ inline void PleLayer::ids(RadCtx* c_, const RadBatch* batch) const {
  * whole pass and only waits for that one kernel, and the rows it reads arrive while the card
  * drafts. A history pass that drafts nothing gets neither. */
 inline void PleLayer::hint_ids(RadCtx* c_, const RadBatch* batch) const {
-    if (!hints(batch)) return;
+    if (!hints(c_, batch)) return;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const RadKVGroupBatch* tk = kv_batch(batch, kv_tok);
     const int32_t* tk_idx = tk ? tk->state_index : nullptr;
@@ -547,7 +549,7 @@ inline void PleLayer::hint_ids(RadCtx* c_, const RadBatch* batch) const {
 }
 
 inline void PleLayer::hint_fetch(RadCtx* c_, const RadBatch* batch) const {
-    if (!hints(batch)) return;
+    if (!hints(c_, batch)) return;
     const int64_t S = batch->n_seq;
     RAD_ISSUE_N(c_, op_hint_gather, S * c.heads,
                 brows(b_hint_ids, S), RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),

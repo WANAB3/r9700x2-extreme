@@ -1297,7 +1297,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
 
     if (dom == RAD_DOMAIN_HOST) {
         rad_dev_host_wrote();
-    } else if (touches_host) {
+    } else if (touches_host && host_op_count_.load(std::memory_order_relaxed) > 0) {
         const int l = lane_;
         if (!host_touch_ev_[l]) {
             const int ec = rad_event_create(&host_touch_ev_[l]);
@@ -1618,6 +1618,9 @@ int             rad_slot(RadCtx* c)       { return c ? static_cast<rad::Ctx*>(c)
 int             rad_world_size(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->world_size() : 1; }
 int             rad_ctx_wgp_count(RadCtx* c) {
     return c ? static_cast<rad::Ctx*>(c)->wgp_count() : 32;
+}
+int             rad_ctx_op_domain(RadCtx* c, rad_op op) {
+    return c ? static_cast<rad::Ctx*>(c)->op_domain(op) : RAD_E_INVAL;
 }
 RadStream       rad_stream(RadCtx* c)     { return c ? static_cast<rad::Ctx*>(c)->stream() : nullptr; }
 
