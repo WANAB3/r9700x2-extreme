@@ -1790,7 +1790,6 @@ __device__ __forceinline__ void hc_read_s_down_body(
     long lr, long hrow, long irow, float eps, float wadd, int ntd, long rows) {
     constexpr int RM = 16 * MT;                      /* rows the m-tiles hold */
     __shared__ float s_red[kWaves][16][RM];
-    __shared__ __attribute__((aligned(16))) float s_w[kHcGN];   /* this stream's w + wadd */
     __shared__ float s_ss[kWaves][RM];
     __shared__ float s_sc[RM];
     __shared__ unsigned s_last;
@@ -1815,49 +1814,43 @@ __device__ __forceinline__ void hc_read_s_down_body(
         rows = rows - r0 < RM ? rows - r0 : RM;
     }
 
-    /* ---- constant operands, before the chain wait (form G's) */
-    uint4 wc[kHcGChunks];
-    float wsc[3] = { 0.0f, 0.0f, 0.0f };
+    /* ---- constant operands: double-buffer W_down chunks to drop VGPRs (219 -> 88) and drop
+     * the 10 KiB zero-reuse s_w LDS buffer so hc_read_s_down and hc_up_w co-reside behind r4dchain. */
+    float wsc0 = 0.0f, wsc1 = 0.0f, wsc2 = 0.0f;
     const long g0 = kslice / r4d_hc8::kDownGroup;
+    const unsigned char* drow = nullptr;
+    const unsigned short* irow_w = injw + (long)(col < hc ? col : hc - 1) * HN;
+    uint4 wc_cur = make_uint4(0u, 0u, 0u, 0u), wc_cur2 = make_uint4(0u, 0u, 0u, 0u);
     if (!itile) {
         long k = (long)t * kHcGTile + col;
         if (k >= lr) k = lr - 1;
-        const unsigned char* row = downv + k * dld;
-#pragma unroll
-        for (int j = 0; j < kHcGChunks; ++j) wc[j] = *(const uint4*)(row + kl + 32 * j);
-        const float* sr = (const float*)(row + HN);
-#pragma unroll
-        for (int i = 0; i < 3; ++i) wsc[i] = sr[g0 + i < NG ? g0 + i : NG - 1];
+        drow = downv + k * dld;
+        wc_cur = *(const uint4*)(drow + kl);
+        const float* sr = (const float*)(drow + HN);
+        wsc0 = sr[g0 < NG ? g0 : NG - 1];
+        wsc1 = sr[g0 + 1 < NG ? g0 + 1 : NG - 1];
+        wsc2 = sr[g0 + 2 < NG ? g0 + 2 : NG - 1];
     } else {
-        const unsigned short* row = injw + (long)(col < hc ? col : hc - 1) * HN;
-#pragma unroll
-        for (int j = 0; j < kHcGChunks / 2; ++j) {
-            wc[2 * j]     = *(const uint4*)(row + kl + 32 * j);
-            wc[2 * j + 1] = *(const uint4*)(row + kl + 32 * j + 8);
-        }
-    }
-#pragma unroll
-    for (int p = 0; p < kHcGPer; ++p) {
-        const long i = tid + (long)p * kThreads;
-        s_w[i] = w[(long)c * kHcGN + i] + wadd;
+        wc_cur  = *(const uint4*)(irow_w + kl);
+        wc_cur2 = *(const uint4*)(irow_w + kl + 8);
     }
     if constexpr (CH) r4d_chain_wait();
-    __syncthreads();
 
-    /* ---- the dots, A = bf16(h * (w + wadd)) per fragment, squares alongside */
-    const float* wl = s_w + (kl - (long)c * kHcGN);
-    const unsigned short* irow_w = injw + (long)(col < hc ? col : hc - 1) * HN;
+    /* ---- the dots, A = bf16(h * (w + wadd)) per fragment, squares alongside.
+     * w is read directly via L1-broadcast float4 loads (exact bit-for-bit match to s_w). */
+    const float* const wl = w + kl;
     float ss[MT];
     float P[MT][8];
 #pragma unroll 1
     for (int mt = 0; mt < MT; ++mt) {
         const long r = 16 * mt + col;
         const unsigned short* hrp = h + (r < rows ? r : rows - 1) * hrow + kl;
-        if (itile && mt > 0) {
-#pragma unroll
-            for (int jj = 0; jj < kHcGChunks / 2; ++jj) {
-                wc[2 * jj]     = *(const uint4*)(irow_w + kl + 32 * jj);
-                wc[2 * jj + 1] = *(const uint4*)(irow_w + kl + 32 * jj + 8);
+        uint4 c0 = wc_cur, c1 = wc_cur2;
+        if (mt > 0) {
+            if (!itile) c0 = *(const uint4*)(drow + kl);
+            else {
+                c0 = *(const uint4*)(irow_w + kl);
+                c1 = *(const uint4*)(irow_w + kl + 8);
             }
         }
         float ssm = 0.0f, Pm[8];
@@ -1865,37 +1858,41 @@ __device__ __forceinline__ void hc_read_s_down_body(
         for (int e = 0; e < 8; ++e) Pm[e] = 0.0f;
         v8f D = {};
         int gi = 0;
-#pragma unroll
+#pragma unroll 1
         for (int j = 0; j < kHcGChunks; ++j) {
+            uint4 n0 = make_uint4(0u, 0u, 0u, 0u), n1 = make_uint4(0u, 0u, 0u, 0u);
+            if (j + 1 < kHcGChunks) {
+                if (!itile) {
+                    n0 = *(const uint4*)(drow + kl + 32 * (j + 1));
+                } else {
+                    n0 = *(const uint4*)(irow_w + kl + 32 * (j + 1));
+                    n1 = *(const uint4*)(irow_w + kl + 32 * (j + 1) + 8);
+                }
+            }
             if (!itile) {
                 const int g = (int)((kslice + 32 * j) / r4d_hc8::kDownGroup - g0);
                 if (g != gi) {
+                    const float scg = (gi == 0) ? wsc0 : (gi == 1) ? wsc1 : wsc2;
 #pragma unroll
-                    for (int e = 0; e < 8; ++e) { Pm[e] = fmaf(D[e], wsc[gi], Pm[e]); D[e] = 0.0f; }
+                    for (int e = 0; e < 8; ++e) { Pm[e] = fmaf(D[e], scg, Pm[e]); D[e] = 0.0f; }
                     gi = g;
-                }
-            } else if (j == kHcGChunks / 2) {
-#pragma unroll
-                for (int jj = 0; jj < kHcGChunks / 2; ++jj) {
-                    const long o = kl + 32 * (jj + kHcGChunks / 2);
-                    wc[2 * jj]     = *(const uint4*)(irow_w + o);
-                    wc[2 * jj + 1] = *(const uint4*)(irow_w + o + 8);
                 }
             }
             v8bf bA, bB;
             if (!itile) {
-                bA = hcg_e4m3_v8bf(wc[j].x, wc[j].y);
-                bB = hcg_e4m3_v8bf(wc[j].z, wc[j].w);
+                bA = hcg_e4m3_v8bf(c0.x, c0.y);
+                bB = hcg_e4m3_v8bf(c0.z, c0.w);
             } else {
-                const int q = 2 * (j % (kHcGChunks / 2));
-                bA = hcg_v8bf(wc[q].x, wc[q].y, wc[q].z, wc[q].w);
-                bB = hcg_v8bf(wc[q + 1].x, wc[q + 1].y, wc[q + 1].z, wc[q + 1].w);
+                bA = hcg_v8bf(c0.x, c0.y, c0.z, c0.w);
+                bB = hcg_v8bf(c1.x, c1.y, c1.z, c1.w);
             }
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
                 const uint4 hv4 = *(const uint4*)(hrp + 32 * j + 8 * hf);
-                const float4 wa = *(const float4*)(wl + 32 * j + 8 * hf), wb = *(const float4*)(wl + 32 * j + 8 * hf + 4);
-                const float wf[8] = { wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w };
+                const float4 wa = *(const float4*)(wl + 32 * j + 8 * hf);
+                const float4 wb = *(const float4*)(wl + 32 * j + 8 * hf + 4);
+                const float wf[8] = { wa.x + wadd, wa.y + wadd, wa.z + wadd, wa.w + wadd,
+                                      wb.x + wadd, wb.y + wadd, wb.z + wadd, wb.w + wadd };
                 float v[8];
                 bf8_f(hv4, v);
                 float av[8];
@@ -1904,10 +1901,12 @@ __device__ __forceinline__ void hc_read_s_down_body(
                 const uint4 pa = f2bf8(av);
                 D = mma(hcg_v8bf(pa.x, pa.y, pa.z, pa.w), hf ? bB : bA, D);
             }
-            __builtin_amdgcn_sched_barrier(0);
+            c0 = n0;
+            c1 = n1;
         }
+        const float scg_end = (gi == 0) ? wsc0 : (gi == 1) ? wsc1 : wsc2;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) Pm[e] = itile ? D[e] : fmaf(D[e], wsc[gi], Pm[e]);
+        for (int e = 0; e < 8; ++e) Pm[e] = itile ? D[e] : fmaf(D[e], scg_end, Pm[e]);
         /* MT is 1 or 2: select into the per-m-tile arrays without a dynamic register index */
 #pragma unroll
         for (int q = 0; q < MT; ++q)
@@ -6252,7 +6251,8 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
     const long hcg_nt = (lr + kHcGTile - 1) / kHcGTile;
     unsigned int* hcg_ctr = nullptr;
     float* hcg_part = nullptr;
-    /* Form S: one block a (tile, stream) holds every row. */
+    /* Form S: one block a (tile, stream) holds every row (88 VGPR, 8.77 KiB LDS -> full
+     * co-residency with hc_up_w behind r4dchain). */
     const bool hcs = rows > 8 && rows <= 16 && (hrow % 8) == 0
                      && (((uintptr_t)h->data & 15u) == 0u) && (((uintptr_t)w->data & 15u) == 0u);
     const long hcg_rg = hcs ? 16 : rows <= 8 ? rows : 8;     /* rows a group of kernel A' */
