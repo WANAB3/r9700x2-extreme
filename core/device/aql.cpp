@@ -2821,7 +2821,11 @@ int a_event_elapsed_ms(RadEvent ra, RadEvent rb, float* out) {
 int blit_copy(Stream* s, void* dst, const void* src, int64_t bytes, uint8_t fence) {
     set_next_fence(fence);
     const bool link = (fence & (kFenceAcquireSystem | kFenceReleaseSystem)) != 0;
-    const int rc = rad_aql_blit_copy(dst, src, (uint64_t)bytes, s, link);
+    /* Chain small H2D copies (e.g. sampler params/couple/trav staging right after lm_head): the
+     * packet still carries kFenceAcquireSystem for host writes already in pinned RAM, while
+     * dropping the hardware pipeline barrier bit between chained dispatches. */
+    const bool chain_link = link && (fence & kFenceReleaseSystem) == 0 && bytes <= 65536;
+    const int rc = rad_aql_blit_copy(dst, src, (uint64_t)bytes, s, link, chain_link);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }

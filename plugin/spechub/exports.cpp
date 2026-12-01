@@ -51,7 +51,7 @@ extern "C" int rad_kernel_reference(int i) {
 
 extern "C" int rad_kernel_chain(int i) {
 #ifdef RAD_SPECHUB_WITH_DEVICE
-    return i == 0 ? 2 : 0;
+    return (i == 0 || i == 3) ? 2 : 0;
 #else
     (void)i;
     return 0;

@@ -98,6 +98,21 @@ __global__ __launch_bounds__(kLinkThreads) void aql_copy_link(const u32x4* __res
     }
 }
 
+__global__ __launch_bounds__(kLinkThreads) void r4dchain_copy_link(const u32x4* __restrict__ src,
+                                                                   u32x4* __restrict__ dst, uint64_t n) {
+    rad_chain_wait();
+    for (uint64_t i = threadIdx.x; i < n; i += kLinkThreads) dst[i] = src[i];
+    rad_chain_done();
+}
+
+__global__ __launch_bounds__(kThreads) void r4dchain_copy1(const unsigned char* __restrict__ src,
+                                                           unsigned char* __restrict__ dst, uint64_t n) {
+    rad_chain_wait();
+    const uint64_t stride = (uint64_t)gridDim.x * kThreads;
+    for (uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += stride) dst[i] = src[i];
+    rad_chain_done();
+}
+
 __global__ __launch_bounds__(kThreads) void aql_copy1(const unsigned char* __restrict__ src,
                                                       unsigned char* __restrict__ dst, uint64_t n) {
     const uint64_t stride = (uint64_t)gridDim.x * kThreads;
@@ -199,15 +214,20 @@ inline int launched() { return hipGetLastError() == hipSuccess ? 0 : -1; }
 }  // namespace
 
 extern "C" int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream,
-                                 bool link) {
+                                 bool link, bool chain_link) {
     if (bytes == 0) return 0;
     const hipStream_t s = (hipStream_t)stream;
+    const bool ch = rad_dev_chain_enabled();
     if (aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | bytes)) {
         const uint64_t n = bytes / 16;
-        if (link)
-            hipLaunchKernelGGL(aql_copy_link, dim3(1), dim3(kLinkThreads), 0, s,
-                               (const u32x4*)src, (u32x4*)dst, n);
-        else if (rad_dev_chain_enabled())
+        if (link) {
+            if (chain_link && ch)
+                hipLaunchKernelGGL(r4dchain_copy_link, dim3(1), dim3(kLinkThreads), 0, s,
+                                   (const u32x4*)src, (u32x4*)dst, n);
+            else
+                hipLaunchKernelGGL(aql_copy_link, dim3(1), dim3(kLinkThreads), 0, s,
+                                   (const u32x4*)src, (u32x4*)dst, n);
+        } else if (ch)
             hipLaunchKernelGGL(r4dchain_copy16, dim3(blocks_for(n, 4 * kThreads)), dim3(kThreads),
                                0, s, (const u32x4*)src, (u32x4*)dst, n);
         else
@@ -217,8 +237,12 @@ extern "C" int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, voi
         /* Unaligned: byte copies have one byte per thread in flight, so across the link they
          * use 16 workgroups instead of the aligned path's one. */
         const uint64_t cap = link ? kLinkByteBlocks : kMaxBlocks;
-        hipLaunchKernelGGL(aql_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)), dim3(kThreads),
-                           0, s, (const unsigned char*)src, (unsigned char*)dst, bytes);
+        if (ch && (!link || chain_link))
+            hipLaunchKernelGGL(r4dchain_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)), dim3(kThreads),
+                               0, s, (const unsigned char*)src, (unsigned char*)dst, bytes);
+        else
+            hipLaunchKernelGGL(aql_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)), dim3(kThreads),
+                               0, s, (const unsigned char*)src, (unsigned char*)dst, bytes);
     }
     return launched();
 }

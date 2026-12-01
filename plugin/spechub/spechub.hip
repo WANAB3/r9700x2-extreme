@@ -1051,13 +1051,13 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
 
 }  /* namespace */
 
-__global__ __launch_bounds__(kThreads) void trav_verify(
+__device__ __forceinline__ void trav_verify_body(
     const int32_t* idx, const float* values, const uint32_t* params, const uint32_t* state,
     int32_t* token, const int32_t* topo, uint32_t M, uint32_t n_cand, uint32_t vocab, uint32_t ld0,
     uint32_t ld1, uint32_t ld2, uint32_t ld3, uint32_t ld4, uint32_t ld_topo) {
     const uint32_t row = blockIdx.x;
     if (row >= M) return;
-    if (topo[(uint64_t)row * ld_topo] >= 0) return;   /* not a request's root */
+    if (topo[(uint64_t)row * ld_topo] >= 0) return;   /* not a request root */
     const TravArgs c{ idx, values, params, state, token, topo, M, n_cand, vocab, ld0, ld1, ld2, ld3, ld4, ld_topo };
 #ifdef RAD_TRAV_REPEAT
     /* microbenchmark build: the request is decided RAD_TRAV_REPEAT times back to back (idempotent) */
@@ -1067,15 +1067,32 @@ __global__ __launch_bounds__(kThreads) void trav_verify(
 #endif
 }
 
+__global__ __launch_bounds__(kThreads) void trav_verify(
+    const int32_t* idx, const float* values, const uint32_t* params, const uint32_t* state,
+    int32_t* token, const int32_t* topo, uint32_t M, uint32_t n_cand, uint32_t vocab, uint32_t ld0,
+    uint32_t ld1, uint32_t ld2, uint32_t ld3, uint32_t ld4, uint32_t ld_topo) {
+    trav_verify_body(idx, values, params, state, token, topo, M, n_cand, vocab, ld0, ld1, ld2, ld3, ld4, ld_topo);
+}
+
+__global__ __launch_bounds__(kThreads) void r4dchain_trav_verify(
+    const int32_t* idx, const float* values, const uint32_t* params, const uint32_t* state,
+    int32_t* token, const int32_t* topo, uint32_t M, uint32_t n_cand, uint32_t vocab, uint32_t ld0,
+    uint32_t ld1, uint32_t ld2, uint32_t ld3, uint32_t ld4, uint32_t ld_topo) {
+    r4d_chain_wait();
+    trav_verify_body(idx, values, params, state, token, topo, M, n_cand, vocab, ld0, ld1, ld2, ld3, ld4, ld_topo);
+    r4d_chain_done();
+}
+
 int rad_mine_mtp_trav_verify_launch(const RadArgs* a, RadStream stream) {
     RadMtpTravCall c{};
     const int rc = rad_mtp_trav_verify_args(a, &c);
     if (rc != RAD_OK) return rc;
-    /* the kernel's geometry is 32-bit */
+    /* the kernel geometry is 32-bit */
     for (int i = 0; i < 5; ++i)
         if (c.v.ld[i] < 0 || c.v.ld[i] > INT32_MAX) return RAD_E_UNSUPPORTED;
     if (c.ld_topo < 0 || c.ld_topo > INT32_MAX) return RAD_E_UNSUPPORTED;
-    return R4D_EMIT(stream, trav_verify, dim3((unsigned)c.v.M), dim3(kThreads), 0,
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && c.v.M <= 64;
+    return R4D_EMIT(stream, (chain ? r4dchain_trav_verify : trav_verify), dim3((unsigned)c.v.M), dim3(kThreads), 0,
                     c.v.idx, c.v.val, c.v.params, c.v.state, c.v.token, c.topo, c.v.M, c.v.n_cand,
                     c.v.vocab, c.v.ld[0], c.v.ld[1], c.v.ld[2], c.v.ld[3], c.v.ld[4], c.ld_topo);
 }

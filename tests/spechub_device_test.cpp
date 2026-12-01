@@ -145,7 +145,7 @@ TEST(the_verify_kernels_ask_for_little_scratch) {
         fprintf(stderr, "  couple_verify private segment %u bytes\n", (unsigned)k.private_size);
     }
     CHECK_EQ(seen, 1);
-    CHECK_EQ(seen_trav, 1);
+    CHECK_EQ(seen_trav, 2);   /* plain trav_verify + chained r4dchain_trav_verify, both 0 B scratch */
 }
 
 TEST(the_device_verify_row_agrees_with_the_host_row) {
