@@ -1365,19 +1365,107 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
 
 int Ctx::play_pass(PassTape& t) {
     const int l0 = lane_;
-    for (const TapeStep& st : t.steps) {
+    /* Pre-pass hoist: refresh all weight tables whose mover transfers are already complete
+     * before record 0, gathered per lane into one chained r4dchain_wtab_patch dispatch. That
+     * removes mid-pass mover barrier drains while leaving any still-in-flight transfer at its
+     * original kTapeTable point so layer compute still overlaps the DMA copy. */
+    if (!xp_ && residency_) {
+        auto table_ready_now = [&](const WeightTable& wt, int lane) -> bool {
+            if (!wt.checked) return false;
+            const std::vector<uint32_t>& waited = waited_gen_[lane];
+            auto entry_ready = [&](int64_t e) -> bool {
+                const rad_weight w = (rad_weight)(wt.first + e);
+                const WeightSlot* sl = residency_->lookup(w);
+                if (!sl || !sl->ready || waited[w] == sl->generation) return true;
+                return rad_event_query(sl->ready) == 1;
+            };
+            if (wt.full) {
+                for (int64_t e = 0; e < wt.n; ++e)
+                    if (!entry_ready(e)) return false;
+            } else {
+                for (int32_t e : wt.pend)
+                    if (!entry_ready(e)) return false;
+            }
+            return true;
+        };
+        for (int hl = 0; hl < 2; ++hl) {
+            bool started = false;
+            for (const TapeStep& st : t.steps) {
+                if (st.kind != kTapeTable || st.lane != hl) continue;
+                WeightTable& wt = wtabs_[(size_t)st.a];
+                if (!(wt.full || !wt.pend.empty())) continue;
+                if (!table_ready_now(wt, hl)) continue;
+                if (!started) {
+                    lane_ = hl;
+                    wtab_acc_.n = 0;
+                    wtab_gather_ = true;
+                    started = true;
+                }
+                const int rc = table_refresh((rad_op)st.b, st.opd, wt);
+                if (rc < 0) {
+                    wtab_gather_ = false;
+                    wtab_acc_.n = 0;
+                    lane_ = l0;
+                    if (step_status_ >= 0) step_status_ = rc;
+                    return rc;
+                }
+            }
+            if (started) {
+                const int rc = wtab_flush();
+                wtab_gather_ = false;
+                lane_ = l0;
+                if (rc < 0) {
+                    if (step_status_ >= 0) step_status_ = rc;
+                    return rc;
+                }
+            }
+        }
+    }
+
+    for (size_t si = 0; si < t.steps.size(); ++si) {
+        const TapeStep& st = t.steps[si];
         int rc = RAD_OK;
         switch (st.kind) {
-        case kTapePlay:
-            rc = tape_play(t.dev, st.a, st.b);
+        case kTapePlay: {
+            int32_t a = st.a, b = st.b;
+            /* Coalesce contiguous kTapePlay stretches separated only by empty kTapeTable steps. */
+            while (si + 1 < t.steps.size()) {
+                size_t j = si + 1;
+                while (j < t.steps.size() && t.steps[j].kind == kTapeTable) {
+                    const WeightTable& wt = wtabs_[(size_t)t.steps[j].a];
+                    if (wt.full || !wt.pend.empty()) break;
+                    ++j;
+                }
+                if (j < t.steps.size() && t.steps[j].kind == kTapePlay && t.steps[j].a == b) {
+                    b = t.steps[j].b;
+                    si = j;
+                } else {
+                    break;
+                }
+            }
+            rc = tape_play(t.dev, a, b);
             if (rc < 0) step_fail_ = fmt("a recorded pass could not be submitted: %s",
                                          rad_dev_last_error());
             break;
+        }
         case kTapeTable: {
-            WeightTable& wt = wtabs_[(size_t)st.a];
-            if (wt.full || !wt.pend.empty()) {
-                lane_ = st.lane;
-                rc = table_refresh((rad_op)st.b, st.opd, wt);
+            WeightTable& wt0 = wtabs_[(size_t)st.a];
+            if (wt0.full || !wt0.pend.empty()) {
+                const int tl = st.lane;
+                lane_ = tl;
+                wtab_acc_.n = 0;
+                wtab_gather_ = true;
+                rc = table_refresh((rad_op)st.b, st.opd, wt0);
+                while (rc >= 0 && si + 1 < t.steps.size() &&
+                       t.steps[si + 1].kind == kTapeTable && t.steps[si + 1].lane == tl) {
+                    ++si;
+                    WeightTable& wtn = wtabs_[(size_t)t.steps[si].a];
+                    if (wtn.full || !wtn.pend.empty())
+                        rc = table_refresh((rad_op)t.steps[si].b, t.steps[si].opd, wtn);
+                }
+                if (rc >= 0) rc = wtab_flush();
+                wtab_gather_ = false;
+                wtab_acc_.n = 0;
                 lane_ = l0;
             }
             break;

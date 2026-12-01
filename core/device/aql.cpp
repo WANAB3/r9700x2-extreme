@@ -624,6 +624,8 @@ struct Stream {
     volatile uint32_t* hdp = nullptr;         /* Dev::hdp_flush where `karg` is VRAM */
     std::atomic<bool> busy{false};
     uint64_t        wr = 0;                   /* next packet index */
+    uint64_t        last_barrier_wr = 0;      /* wr right after last barrier() packet */
+    int             last_barrier_acq = 0;     /* acquire scope of that barrier() packet */
     uint64_t        rd = 0;                   /* last read index seen */
     int64_t         last_sys_acq = -(int64_t)kQueuePackets;
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
@@ -1369,6 +1371,8 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
         s->epoch = G().host_epoch.load(std::memory_order_acquire);
     }
     publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
+    s->last_barrier_wr = s->wr;
+    s->last_barrier_acq = acq;
     s->unlock();
     return RAD_OK;
 }
@@ -2278,6 +2282,15 @@ int a_event_wait(RadStream rs, RadEvent re) {
      * or the host needs system scope. */
     const int acq = e->cur->agent.handle == s->agent.handle ? HSA_FENCE_SCOPE_AGENT
                                                             : HSA_FENCE_SCOPE_SYSTEM;
+    /* If the producer already completed before this wait, coalesce back-to-back waits into a
+     * single immediate acquire barrier (no signal dependency, no redundant barrier drains). */
+    if (!capturing() && hsa_signal_load_scacquire(e->cur->h) == 0) {
+        s->lock();
+        const bool covered = (s->wr == s->last_barrier_wr && s->last_barrier_acq >= acq);
+        s->unlock();
+        if (covered) return RAD_OK;
+        return barrier(s, hsa_signal_t{0}, hsa_signal_t{0}, acq, HSA_FENCE_SCOPE_NONE, &idx);
+    }
     RAD_TRY(barrier(s, e->cur->h, hsa_signal_t{0}, acq, HSA_FENCE_SCOPE_NONE, &idx));
     e->cur->waiters.emplace_back(s->id, idx);
     return RAD_OK;
