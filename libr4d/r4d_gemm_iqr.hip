@@ -420,11 +420,9 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
             nxt = D::fetch(c, rt, kb + KW, lane, true);
             bload(0u, kb + KW, bn, true);
         }
-        uint32_t w[16];
-        D::rows(cur, c, rb_ratio<F>(c, row0 + (lane & 15u), kb), w);
-        D::unzero(c, rt, kb, w);
+        D::rows_to_tr(cur, c, rb_ratio<F>(c, row0 + (lane & 15u), kb), tr, lane, rt, kb);
         Stage8 a8[2];
-        frag(w, tr, lane, a8);
+        frag_load(tr, lane, a8);
         float wsr[8];   /* the lane's eight rows' (row, block) scales, where the form has them */
         if constexpr (!BIAS) {
             if constexpr (F::SC == kBf16 && F::LRB == 0) {

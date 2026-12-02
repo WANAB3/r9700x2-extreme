@@ -456,10 +456,9 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
                 nxt = D::fetch(c, rt, kb + KW, lane, true);
                 bload(0u, kb + KW, bn);
             }
-            uint32_t w[16];
-            D::rows(cur, c, 1.0f, w);
+            D::rows_to_tr(cur, c, 1.0f, s_tr + wave * kTrBytes, lane, rt, kb);
             Stage8 a8[2];
-            frag(w, s_tr + wave * kTrBytes, lane, a8);
+            frag_load(s_tr + wave * kTrBytes, lane, a8);
             const float fb = fold_f32<F>(c, row0, kb);
 #pragma unroll
             for (uint32_t j = 0; j < NT; ++j) {
