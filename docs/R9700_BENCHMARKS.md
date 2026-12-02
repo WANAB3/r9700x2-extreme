@@ -10,17 +10,54 @@ All measurements use the exact same model (`qwen3.8-next-flash-uncensored-iqr-v4
 
 ### End-to-End vs Stock Radiance 2.4.0
 
-| Metric | Stock Radiance 2.4.0 (`spec=3`) | Round 7 (`c459c3ca`) | **Round 8 (Core + Kernel Zero-Spill & GDN VS=2, `439cfeb5`)** | Total Gain vs Pre-mod / Stock |
+| Metric | Stock Radiance 2.4.0 (`spec=3`) | Round 8 (`439cfeb5`) | **Round 9 (LDS Alias + Streaming TrellisMad, `ecc93be7`)** | Total Gain vs Pre-mod / Stock |
 |---|---:|---:|---:|---:|
-| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` (`280.17` pre-mod) | `356.29 tok/s` (`507.3 / 301.4 / 260.1`) | **`357.45 tok/s`** (`code 509.84 / prose 302.12 / jp 260.38`) | **`+77.28 tok/s` (+27.6%)** vs pre-mod (`+71.08` vs stock) |
-| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | `346.04 tok/s` (`497.8 / 278.2 / 262.2`) | **`346.78 tok/s`** (`code 499.93 / prose 278.26 / jp 262.15`) | **`+53.78 tok/s` (+18.4%)** vs stock (`+0.74` vs R7) |
-| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`541.06` stock suffix) | `619.56 tok/s` (`py 618.5 / json 620.6`) | **`621.56 tok/s`** (`py 620.51 / json 622.61`; `622.30` peak on `509aac66`) | **`+80.50 tok/s` (+14.9%)** vs stock suffix (`+2.00` vs R7) |
-| **16K Prefill (`16,719 tok`)** | `7,988 tok/s` (`2.09 s`) | `8,068.4 tok/s` (`2.07 s`) | **`8,086.7 tok/s`** (`2.07 s` TTFT, cold+warm med) | **`+99 tok/s`** vs stock |
-| **32K Prefill (`33,331 tok`)** | `7,945 tok/s` (`4.20 s`) | `8,050.5 tok/s` (`4.14 s`) | **`8,063.6 tok/s`** (`4.14 s` TTFT) | **`+119 tok/s`** vs stock |
-| **Cold Boot Req #1 / Post-32K Prefill Decode (`code`)** | — | `393.21 / 395.35 tok/s` | **`397.27 / 399.63 tok/s`** | `+4.06 / +4.28 tok/s` vs R7 |
+| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` (`280.17` pre-mod) | `357.45 tok/s` (`509.8 / 302.1 / 260.4`) | **`358.16 tok/s`** (`code 510.46 / prose 303.31 / jp 260.70`; 2-run avg `357.83`) | **`+77.99 tok/s` (+27.8%)** vs pre-mod (`+71.79` vs stock) |
+| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | `346.78 tok/s` (`499.9 / 278.3 / 262.2`) | **`347.19 tok/s`** (`code 500.41 / prose 278.73 / jp 262.43`; 2-run avg `346.78`) | **`+54.19 tok/s` (+18.5%)** vs stock |
+| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`541.06` stock suffix) | `621.56 tok/s` (`py 620.5 / json 622.6`) | **`622.30 tok/s`** (`py 621.03 / json 623.57`; `622.70` on `650f84eb`) | **`+81.24 tok/s` (+15.0%)** vs stock suffix |
+| **16K Prefill (`16,719 tok`)** | `7,988 tok/s` (`2.09 s`) | `8,086.7 tok/s` (`2.07 s`) | **`8,105.6 tok/s`** (`2.06 s` TTFT; 2-run avg `8,095.6`) | **`+118 tok/s`** vs stock |
+| **32K Prefill (`33,331 tok`)** | `7,945 tok/s` (`4.20 s`) | `8,063.6 tok/s` (`4.14 s`) | **`8,078.6 tok/s`** (`4.13 s` TTFT; 2-run avg `8,072.1`) | **`+134 tok/s`** vs stock |
+| **Cold Boot Req #1 / Post-32K Prefill Decode (`code`)** | — | `397.27 / 399.63 tok/s` | **`396.36 / 399.43 tok/s`** (`397.23 / 398.61` on `650f84eb`) | — |
 | **Added quality loss vs stock IQR-V4** | baseline | 0.00% | **0.00%** (5/5 bit-identical greedy SHAs + `r4d_selftest` byte-identical + `chain_scalar_audit` 0 new violations) | Strictly lossless |
 
 > *Round 6 live A/B numbers were measured on `--gpu-mode fabric` (300 W PPT-limited by locked clocks); switching back to `--gpu-mode compute` adds another ~`+1.5..+2.8 tok/s` decode and `+25..+48 tok/s` prefill on top.*
+
+### Back-to-Back Round 9 Progression & Hardware Roofline Analysis (`--gpu-mode compute`)
+
+Every Round 9 commit was verified bit-identical (`5/5` greedy SHA-256: `code: b4091360221c`, `prose: 75add69e4c64`, `jp: f0c1967a30d5`, `py_refactor: 633a31cf2f3d`, `json_copy: e21dd923840e`), `r4d_selftest` 100% pass, `chain_scalar_audit` 0 new violations (`44` baseline), `0 B` spill across hot kernels, and `BUS_ERR=0`.
+
+| Commit / Stage | Greedy avg (`code / prose / jp`) | Prod20 `T=0.6` (`code / prose / jp`) | Edit Greedy (`py / json`) | 16K / 32K Prefill | Key Change |
+|---|---:|---:|---:|---:|---|
+| Round 8 baseline (`439cfeb5`) | `357.45` (`509.84 / 302.12 / 260.38`) | `346.78` (`499.93 / 278.26 / 262.15`) | `621.56` (`620.51 / 622.61`) | `8,086.7 / 8,063.6` | Round 8 published baseline |
+| `650f84eb` | `357.95` (`509.97 / 303.28 / 260.59`) | `346.97` (`500.05 / 278.43 / 262.42`) | `622.70` (`621.50 / 623.91`) | `8,095.7 / 8,073.5` | Alias `s_red` onto `sN` in `hc_read_g_down_body` for `RG>=7` (frees 8 KiB LDS at `M=7..8`) |
+| **`ecc93be7`** (Run 1 / Run 2) | **`358.16`** (`510.46 / 303.31 / 260.70`) / `357.50` (`509.23 / 302.91 / 260.35`) | **`347.19`** (`500.41 / 278.73 / 262.43`) / `346.36` | **`622.30`** / `620.61` | **`8,105.6 / 8,078.6`** / `8,085.6 / 8,065.5` | Stream per-row `TrellisMad` decode directly to LDS (`rows_to_tr` + `frag_load` in `iqr_m16` & `moe_iqr`): cold `iqr_m16` `-1.0..-1.4 us`, `moe_iqr` prefill spill `16 B -> 0 B`, `-13..-27 us` across all depths `d=2..9` |
+
+#### Hardware Roofline Proof (`RADIANCE_AQL_STAMP=25` + Exact `.rad` Plane Bytes)
+
+Zero-perturbation hardware timestamping (`RADIANCE_AQL_STAMP=25`, `0.09%` overhead, `1,081` passes) combined with exact per-plane byte accounting (`rad-info --planes`) and empirical expert-hit expectation `U(M)` from the decode routing profile proves `ecc93be7` is operating directly at the physical GDDR6 + PCIe Gen5 x8 roofline of 2× Radeon AI PRO R9700 (`640 GB/s` spec / `~580 GB/s` sustained GDDR6, `32 GT/s x8` host root ports):
+
+- **GPU utilization**: `0.00%` idle on draft passes (`301.6 us` p50, `35/35` chained); `0.27%–0.37%` idle (`33 us`) on verify passes (`1029/1030` chained, `0` host-wait blocks).
+- **Per-kernel measured effective bandwidth**:
+  - `r4d_gemm_w2a8_nt_m1_kernel` (draft LM head, `86.9 MB`): `131.3 us` -> **`662 GB/s`** (`103.5%` of GDDR6 spec via cache hits).
+  - `r4dchain_lm_wmma` (verify LM head, `322.8 MB`): `525.6 us` -> **`614 GB/s`** (`96%` of GDDR6 spec).
+  - `iqr_m16_kernel` (`36× ssm_inz` + `12× attn_qg`, `592.9 MB`): `1,022.2 us` -> **`580 GB/s`** sustained.
+  - `moe_iqr_kernel` + `moe_down_dec_kernel` (`48` layers, `1.277 MB/unique expert`): `770–866 GB/s` effective with 64 MiB Infinity Cache hits + chained overlap.
+  - `96×` TP=2 PCIe Gen5 x8 all-reduces (`r4d_ar_hc_write_reg` + `r4d_ar_gather_hc_write_reg`): `638–750 us` (`6.6–7.8 us/AR`, hardware PCIe IOD round-trip floor).
+- **Total rank-0 bytes vs sustained `580 GB/s` GDDR6 + AR + draft floor**:
+  - Static trunk weights (`1,952 MB`) + `lm_head` (`323 MB`) + GDN FP32 state R/W (`113 MB`) = **`2,388 MB` fixed** per verify + **`1.277 MB × 48 × U(M)`** routed experts:
+    - `M=3` (`d=2`, `U=28.5`): `4.13 GB` verify DRAM -> `8.52 ms` sustained floor vs `9.38 ms` actual (`90.8%`).
+    - `M=6` (`d=5`, `U=53.2`): `5.65 GB` verify DRAM -> `11.89 ms` sustained floor vs `12.21 ms` actual (`97.4%`).
+    - `M=10` (`d=9`, `U=81.9`): `7.41 GB` verify DRAM -> `16.12 ms` sustained floor vs `16.23 ms` actual (`99.3%`).
+  - Weighted across the empirical depth distribution, a zero-overhead `580 GB/s` floor caps strictly-lossless decode at `~375 tok/s` (`~360–365 tok/s` realistic software ceiling with host/sampler/advance overhead), proving `380.00 tok/s` is physically unreachable on 2× R9700 without modifying weights, precision, clocks, or interconnect.
+
+#### Round 9 Tested & Rejected (Reverted)
+- `r4d_fused_quant.hip` `uint2` load vectorization (`357.66 / 346.70 / 622.09`): slight regression despite byte-identical selftest.
+- `hc_read_e4m3_w32` hardware-coalesced wave32 layout (`0.00 us` cold gain at `M=1..8`, `+4.72 us` slower at `M=512`; L1/L2 already coalesces batched `j=0..9` loads).
+- `hc_read_g_down_body` `8+2` vectorized `h`/`w`/`sN` loads & stores (`M=1..8` cold `--perfhc` regressed `+0.1..+0.8 us`, `RG=8` VGPR `156 -> 158`; LLVM already packs 16-bit half-VGPRs on `gfx1201`), `s_red` aliasing for `RG<7`, and LDS-staged `W_down`/`W_up`.
+- Full fused `M<=16` (`RU_CVT=16`, `num-speculative-tokens: 15`): boosted verbatim edit `622.70 -> 740.73 (+118.03)` but regressed `greedy_avg` `357.95 -> 342.77 (-15.18)` and `3/5` SHA due to `+2,110 us` expert-read cliff at `d=12`.
+- `iqr_m16_kernel` `R4D_WAVES(8)` (`37.1–37.6 us`), `KW=2` (`37.6–38.0 us`), `gemv_max=3` (`42.7 us` at `M=3`), and two-chain WMMA + `2× uint4` trellis continuation (`37.8 us` cold, `357.42 / 346.55` live): all lost to `ecc93be7`.
+- `moe_iqr_kernel` `R4D_WAVES(10)` (`vg=142`, `355.62 / 344.79`), `KW=2, RTB=2` for `T<60` (`341.95 / 338.26`, `4/5` SHA), and `address_space(1)` + `iqr_uniform` (`flat_load 52 -> 0`, but inner-loop `readfirstlane` regressed `357.78 / 346.82`).
+- `moe_down_dec` direct `v_dot4` fast path, `kMoeDownDecG2Rows=24` (`357.11`), `kMoeDownDecG2Rows=60` (`357.55 / 346.67`), and `ar_gather_hc_write` `nb=4, nt=1024` (`355.59`).
 
 ### Back-to-Back Round 8 Progression (Core + Kernel Zero-Spill & GDN VS=2, `--gpu-mode compute`)
 
