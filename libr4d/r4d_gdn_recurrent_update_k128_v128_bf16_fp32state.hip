@@ -212,6 +212,7 @@ struct RuConv {
   // A tree step's parents (TREE; RadBatch::spec_parent, one int32 a row), with or without the
   // convolution; null for a chain.
   const int* par;
+  float* vs_buf;
 };
 // NORM 4's arrival counters, one per (sequence, pair of value heads), are the same block's from
 // here on: the key heads' take the entries below it.
@@ -1197,6 +1198,403 @@ void r4d_gdn_recurrent_update_kernel(RU_PARAMS)
 }
 #undef RU_PARAMS
 
+// VS=2 folded conv + anchor + NORM=3 (128-wide FWHT int8) kernel: 2 workgroups per (sequence,
+// value head), 128 threads (4 waves) each owning NR=64 v-rows, doubling CU occupancy at B=1
+// (48 WGs on 64 CUs vs 24) and eliminating all LDS barriers inside the serial token loop.
+// Byte-identical to VS=1 (disjoint grp 0..1 / 2..3 factor slices, identical 8-wave wsum order,
+// race-free marker stamp in the 2-WG finisher).
+constexpr int kRuVs2MaxHeads   = 32;
+constexpr int kRuVs2HeadFloats = RU_CVT * (RU_V + 8);
+
+template <int NT, int CV, class CH>
+__global__ __launch_bounds__(RU_V)
+void r4d_gdn_conv_recurrent_vs2_kernel(
+    const void* __restrict__ av, const void* __restrict__ bv, long ab_stride,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    float* __restrict__ state, long st_slot, long st_head,
+    unsigned short* __restrict__ o, unsigned char* __restrict__ oq, float* __restrict__ os,
+    long oq_pitch, long os_ld, const int* __restrict__ cu, const int* __restrict__ sidx,
+    long sidx_stride, const int* __restrict__ naccept, const unsigned short* __restrict__ zg,
+    long zg_pitch, const float* __restrict__ nw, float neps, int nact, int H, int Hg,
+    float scale, float sp_thr, const RuConv cv)
+{
+  if (CH::on) r4d_chain_wait();
+  constexpr int NR  = RU_V / 2;   // 64 v-rows per workgroup
+  constexpr int CW  = R4D_GDN_CONV_W;
+  constexpr int CS  = R4D_GDN_CONV_W - 1;
+  constexpr int NH  = R4D_GDN_CONV_W - 2;
+  const int n   = blockIdx.x, hv = blockIdx.y, z = blockIdx.z;
+  const int tid = threadIdx.x;    // 0..127
+  const int row_l = tid >> 1;     // 0..63
+  const int row   = row_l + z * NR;
+  const int half  = tid & 1;
+  const int k0    = half * RU_HK;
+  const int hk    = hv / (H / Hg);
+  const int G     = H / Hg;
+  const int bos   = cu[n];
+  const int T     = cu[n + 1] - bos;
+  const bool empty = (T <= 0);
+
+  const float a_log_h = A_log[hv], dtb = dt_bias[hv];
+
+  __shared__ unsigned short cvq[RU_CVT * RU_K];
+  __shared__ unsigned short cvk[RU_CVT * RU_K];
+  __shared__ unsigned short cvv[RU_CVT * NR];
+  __shared__ unsigned short cvhq[(CS - 1 + RU_CVT) * RU_K];
+  __shared__ unsigned short cvhk[(CS - 1 + RU_CVT) * RU_K];
+  __shared__ float sab[2 * RU_CVT];
+  __shared__ int cvlast;
+  __shared__ unsigned int s_pair;
+
+  unsigned short cha_q = 0, cha_k = 0;
+  unsigned short chb[CS];
+  unsigned short* spq = nullptr;
+  unsigned short* spk = nullptr;
+  unsigned short* spb = nullptr;
+  unsigned int arrived = 0;
+
+  if (!empty) {
+    const int cslot = cv.cidx[(size_t)n * cv.ci_stride];
+    if (cslot < 0) { if (CH::on) r4d_chain_done(); return; }
+    const int off = naccept ? naccept[n] - 1 : 0;
+    const int cq  = hk * RU_K + tid;
+    const int ck  = (Hg + hk) * RU_K + tid;
+    const int cb  = (2 * Hg + hv) * RU_V + z * NR + tid;
+    const unsigned short* xr = cv.x + (size_t)bos * cv.xpitch;
+#pragma unroll
+    for (int t = 0; t < RU_CVT; ++t) {
+      if (t < T) {
+        cvhq[(CS - 1 + t) * RU_K + tid] = xr[(size_t)t * cv.xpitch + cq];
+        cvhk[(CS - 1 + t) * RU_K + tid] = xr[(size_t)t * cv.xpitch + ck];
+      }
+    }
+    spq = cv.cs + (size_t)cslot * cv.cs_seq + (size_t)cq * cv.cs_dim;
+    spk = cv.cs + (size_t)cslot * cv.cs_seq + (size_t)ck * cv.cs_dim;
+    cha_q = spq[(size_t)off * cv.cs_tok];
+    cha_k = spk[(size_t)off * cv.cs_tok];
+#pragma unroll
+    for (int i = 1; i < CS; ++i) {
+      cvhq[(i - 1) * RU_K + tid] = spq[(size_t)(off + i) * cv.cs_tok];
+      cvhk[(i - 1) * RU_K + tid] = spk[(size_t)(off + i) * cv.cs_tok];
+    }
+    if (tid < NR) {
+#pragma unroll
+      for (int t = 0; t < RU_CVT; ++t)
+        if (t < T) cvv[t * NR + tid] = xr[(size_t)t * cv.xpitch + cb];
+      spb = cv.cs + (size_t)cslot * cv.cs_seq + (size_t)cb * cv.cs_dim;
+#pragma unroll
+      for (int i = 0; i < CS; ++i) chb[i] = spb[(size_t)(off + i) * cv.cs_tok];
+    }
+    if (tid < 2 * T)
+      sab[tid] = tid < T ? ru_ab<1>(av, (size_t)(bos + tid) * ab_stride + hv)
+                         : ru_ab<1>(bv, (size_t)(bos + tid - T) * ab_stride + hv);
+  }
+
+  const int nacc = naccept ? naccept[n] : 1;
+  const int sa0  = sidx[(size_t)n * sidx_stride + 0];
+  const int sa1  = sidx[(size_t)n * sidx_stride + 1];
+  const int sa2  = sidx[(size_t)n * sidx_stride + 2];
+  const int sf0  = sidx[(size_t)n * sidx_stride + 3];
+  const int sf   = sidx[(size_t)n * sidx_stride + 4];
+  const int sf2  = sidx[(size_t)n * sidx_stride + 5];
+  if (sa0 < 0 || sa1 < 0 || sa2 < 0 || sf0 < 0 || sf < 0 || sf2 < 0) {
+    if (CH::on) r4d_chain_done();
+    return;
+  }
+  float* const fb  = state + (size_t)sf  * st_slot + (size_t)hv * st_head;
+  float* const fb0 = state + (size_t)sf0 * st_slot + (size_t)hv * st_head;
+  float* const fb2 = state + (size_t)sf2 * st_slot + (size_t)hv * st_head;
+  const bool dup_a = RU_ANC_DUP && (sa0 != sa2 || sa1 != sa2);
+  const bool dup_f = RU_ANC_DUP && (sf0 != sf || sf2 != sf);
+  int acol = RU_ANC_MARK ? 2 : 1;
+  int mrk  = 1;
+  if (RU_ANC_MARK) {
+    const int m = (int)(fb[RU_MARK_OFF] + 0.5f) - 1;
+    mrk  = (m >= 0 && m <= 2) ? m : 1;
+    acol = 3 - mrk;
+  }
+  const float* const fr = (RU_ANC_MARK && (RU_ANC_FRD || !RU_ANC_DUP))
+      ? (const float*)(state + (size_t)(mrk == 0 ? sf2 : (mrk == 1 ? sf : sf0)) * st_slot
+                       + (size_t)hv * st_head)
+      : (const float*)fb;
+  const int si = sidx[(size_t)n * sidx_stride + acol];
+  if (si < 0) { if (CH::on) r4d_chain_done(); return; }
+
+  const int grp = __builtin_amdgcn_readfirstlane(row >> 5);
+
+  float h[RU_HK];
+  {
+    const float* p = state + (size_t)si * st_slot + (size_t)hv * st_head + (size_t)row * RU_K + k0;
+#pragma unroll
+    for (int j = 0; j < RU_HK; j += 8) ru_load8<NT, 0>(&h[j], p + j);
+  }
+  for (int t = 0; t < nacc; ++t) {
+    const float* f = fr + (size_t)t * RU_FSTR;
+    float kk[RU_HK];
+#pragma unroll
+    for (int j = 0; j < RU_HK; j += 8) ru_load8<0, 0>(&kk[j], f + grp * RU_K + k0 + j);
+    const float vv = f[4 * RU_K + row];
+    const float eg = __expf(f[4 * RU_K + RU_V + 2 * grp]);
+    const float bt = f[4 * RU_K + RU_V + 2 * grp + 1];
+    float dot = 0.0f;
+#pragma unroll
+    for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
+    dot += r4d_xor_lane<1>(dot);
+    const float u = (vv - dot) * bt;
+#pragma unroll
+    for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
+  }
+  {
+    const size_t rowoff = (size_t)hv * st_head + (size_t)row * RU_K + k0;
+    float* p  = state + (size_t)(RU_ANC_MARK ? sa2 : sa1) * st_slot + rowoff;
+    float* p0 = state + (size_t)sa0 * st_slot + rowoff;
+    float* p2 = state + (size_t)sa2 * st_slot + rowoff;
+#pragma unroll
+    for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, 0>(p + j, &h[j]);
+    if (dup_a && !RU_ANC_MARK) {
+#pragma unroll
+      for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, 0>(p0 + j, &h[j]);
+#pragma unroll
+      for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, 0>(p2 + j, &h[j]);
+    }
+  }
+  __syncthreads();
+
+  float* const head_buf = cv.vs_buf + ((size_t)n * H + hv) * kRuVs2HeadFloats;
+  float* const on_buf   = head_buf;
+  float* const ss_buf   = head_buf + RU_CVT * RU_V;
+
+  if (!empty) {
+    using CWT = std::conditional_t<CV == 2, float, unsigned short>;
+    const CWT* const cw = (const CWT*)cv.w;
+    const int cq = hk * RU_K + tid;
+    const int ck = (Hg + hk) * RU_K + tid;
+    const int cb = (2 * Hg + hv) * RU_V + z * NR + tid;
+
+    auto run_qk = [&](int ch, unsigned short ch0, const unsigned short* hist_lds,
+                      unsigned short* dst_lds) {
+      const cp_taps<CWT> w4 = *(const cp_taps<CWT>*)(cw + (size_t)ch * CW);
+      const float wt[CW] = { cp_tap(w4.x), cp_tap(w4.y), cp_tap(w4.z), cp_tap(w4.w) };
+      const float bs = cv.b ? bf2f(cv.b[ch]) : 0.0f;
+      float win[CW];
+      win[0] = bf2f(ch0);
+#pragma unroll
+      for (int i = 1; i < CS; ++i) win[i] = bf2f(hist_lds[(i - 1) * RU_K + tid]);
+#pragma unroll
+      for (int t = 0; t < RU_CVT; ++t) {
+        if (t < T) {
+          win[CW - 1] = bf2f(hist_lds[(CS - 1 + t) * RU_K + tid]);
+          float acc = bs;
+#pragma unroll
+          for (int i = 0; i < CW; ++i) acc += wt[i] * win[i];
+          dst_lds[t * RU_K + tid] = f2bf(cp_silu(acc));
+#pragma unroll
+          for (int i = 0; i < CW - 1; ++i) win[i] = win[i + 1];
+        }
+      }
+    };
+    run_qk(cq, cha_q, cvhq, cvq);
+    run_qk(ck, cha_k, cvhk, cvk);
+
+    if (tid < NR) {
+      const cp_taps<CWT> w4 = *(const cp_taps<CWT>*)(cw + (size_t)cb * CW);
+      const float cwb[CW] = { cp_tap(w4.x), cp_tap(w4.y), cp_tap(w4.z), cp_tap(w4.w) };
+      const float cbb = cv.b ? bf2f(cv.b[cb]) : 0.0f;
+#pragma unroll
+      for (int i = 0; i < NH; ++i) spb[(size_t)i * cv.cs_tok] = chb[i + 1];
+      float win[CW];
+#pragma unroll
+      for (int i = 0; i < CS; ++i) win[i] = bf2f(chb[i]);
+#pragma unroll
+      for (int t = 0; t < RU_CVT; ++t) {
+        if (t < T) {
+          const unsigned short raw = cvv[t * NR + tid];
+          spb[(size_t)(t + NH) * cv.cs_tok] = raw;
+          win[CW - 1] = bf2f(raw);
+          float acc = cbb;
+#pragma unroll
+          for (int i = 0; i < CW; ++i) acc += cwb[i] * win[i];
+          cvv[t * NR + tid] = f2bf(cp_silu(acc));
+#pragma unroll
+          for (int i = 0; i < CW - 1; ++i) win[i] = win[i + 1];
+        }
+      }
+    }
+    __syncthreads();
+    if (tid == 0)
+      arrived = __hip_atomic_fetch_add(cv.ctr + (size_t)n * Hg + hk, 1u, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_AGENT);
+
+    const float alog = __expf(a_log_h);
+    for (int t = 0; t < T; ++t) {
+      const unsigned short* qp = cvq + t * RU_K + k0;
+      const unsigned short* kp = cvk + t * RU_K + k0;
+      {
+        float kk[RU_HK];
+#pragma unroll
+        for (int j = 0; j < RU_HK; j += 8) {
+          const uint4 wk = *(const uint4*)(kp + j);
+          const unsigned short* sk = (const unsigned short*)&wk;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) kk[j + e] = bf2f(sk[e]);
+        }
+        float sk = 0.0f;
+#pragma unroll
+        for (int j = 0; j < RU_HK; ++j) sk += kk[j] * kk[j];
+        sk += r4d_xor_lane<1>(sk);
+        const float ks = __frsqrt_rn(sk + 1e-6f);
+#pragma unroll
+        for (int j = 0; j < RU_HK; ++j) kk[j] *= ks;
+
+        const float ra = sab[t], rb = sab[T + t];
+        const float g  = -alog * ru_softplus(ra + dtb, sp_thr);
+        const float bt = 1.0f / (1.0f + __expf(-rb));
+        const float eg = __expf(g);
+
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
+        dot += r4d_xor_lane<1>(dot);
+
+        const float vraw = bf2f(cvv[t * NR + row_l]);
+        const float u = (vraw - dot) * bt;
+
+        float* f  = fb  + (size_t)t * RU_FSTR;
+        float* f0 = fb0 + (size_t)t * RU_FSTR;
+        float* f2 = fb2 + (size_t)t * RU_FSTR;
+        if ((row & 31) == 0) {
+#pragma unroll
+          for (int j = 0; j < RU_HK; j += 8) {
+            float kn[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) kn[e] = kk[j + e];
+            ru_store8<0, 0>(f + grp * RU_K + k0 + j, kn);
+            if (dup_f) {
+              ru_store8<0, 0>(f0 + grp * RU_K + k0 + j, kn);
+              ru_store8<0, 0>(f2 + grp * RU_K + k0 + j, kn);
+            }
+          }
+          if (half == 0) {
+            f[4 * RU_K + RU_V + 2 * grp]     = g;
+            f[4 * RU_K + RU_V + 2 * grp + 1] = bt;
+            if (dup_f) {
+              f0[4 * RU_K + RU_V + 2 * grp]     = g;
+              f0[4 * RU_K + RU_V + 2 * grp + 1] = bt;
+              f2[4 * RU_K + RU_V + 2 * grp]     = g;
+              f2[4 * RU_K + RU_V + 2 * grp + 1] = bt;
+            }
+          }
+        }
+        if (half == 0) {
+          f[4 * RU_K + row] = vraw;
+          if (dup_f) { f0[4 * RU_K + row] = vraw; f2[4 * RU_K + row] = vraw; }
+        }
+#pragma unroll
+        for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
+      }
+
+      float on = 0.0f;
+      {
+        float qq[RU_HK];
+#pragma unroll
+        for (int j = 0; j < RU_HK; j += 8) {
+          const uint4 wq = *(const uint4*)(qp + j);
+          const unsigned short* sq = (const unsigned short*)&wq;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) qq[j + e] = bf2f(sq[e]);
+        }
+        float sq = 0.0f;
+#pragma unroll
+        for (int j = 0; j < RU_HK; ++j) sq += qq[j] * qq[j];
+        sq += r4d_xor_lane<1>(sq);
+        const float qs = __frsqrt_rn(sq + 1e-6f) * scale;
+#pragma unroll
+        for (int j = 0; j < RU_HK; ++j) { qq[j] *= qs; on += h[j] * qq[j]; }
+      }
+      on += r4d_xor_lane<1>(on);
+
+      if (half == 0) on_buf[(size_t)t * RU_V + row] = on;
+      float sq_v = (half == 0) ? on * on : 0.0f;
+      sq_v += r4d_xor_lane<16>(sq_v); sq_v += r4d_xor_lane<8>(sq_v); sq_v += r4d_xor_lane<4>(sq_v);
+      sq_v += r4d_xor_lane<2>(sq_v);  sq_v += r4d_xor_lane<1>(sq_v);
+      if ((tid & 31) == 0) ss_buf[(size_t)t * 8 + z * 4 + (tid >> 5)] = sq_v;
+    }
+
+    if (tid == 0) {
+      cvlast = (arrived == (unsigned)(2 * G - 1));
+      if (cvlast)
+        __hip_atomic_store(cv.ctr + (size_t)n * Hg + hk, 0u, __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_AGENT);
+    }
+    ru_lds_barrier();
+    if (cvlast) {
+#pragma unroll
+      for (int i = 0; i < NH; ++i) {
+        spq[(size_t)i * cv.cs_tok] = cvhq[i * RU_K + tid];
+        spk[(size_t)i * cv.cs_tok] = cvhk[i * RU_K + tid];
+      }
+#pragma unroll
+      for (int t = 0; t < RU_CVT; ++t) {
+        if (t < T) {
+          spq[(size_t)(t + NH) * cv.cs_tok] = cvhq[(CS - 1 + t) * RU_K + tid];
+          spk[(size_t)(t + NH) * cv.cs_tok] = cvhk[(CS - 1 + t) * RU_K + tid];
+        }
+      }
+    }
+  }
+
+  // 2-WG finisher: runs once both z=0 and z=1 have finished anchor read + token loop.
+  __threadfence();
+  __syncthreads();
+  unsigned int* const pc = cv.ctr + kRuPairCtr + (size_t)n * H + hv;
+  if (tid == 0)
+    s_pair = __hip_atomic_fetch_add(pc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+  ru_lds_barrier();
+  if (s_pair == 1u) {
+    if (tid == 0) __hip_atomic_store(pc, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    if (RU_ANC_MARK && tid == 0) {
+      fb0[RU_MARK_OFF] = 1.0f;
+      fb[RU_MARK_OFF]  = 2.0f;
+      fb2[RU_MARK_OFF] = 3.0f;
+    }
+    if (!empty) {
+      const int rw = tid >> 5, rl = tid & 31;
+      for (int t = rw; t < T; t += 4) {
+        const int tok = bos + t;
+        float tot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot += ss_buf[(size_t)t * 8 + i];
+        const float sc = __frsqrt_rn(tot * (1.0f / RU_V) + neps);
+        float rv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int ch = 4 * rl + j;
+          const float zr = bf2f(zg[(size_t)tok * zg_pitch + (size_t)hv * RU_V + ch]);
+          float ov = on_buf[(size_t)t * RU_V + ch];
+          ov *= sc * nw[ch] * ru_act(zr, nact);
+          const unsigned short ob = f2bf(ov);
+          o[((size_t)tok * H + hv) * RU_V + ch] = ob;
+          rv[j] = bf2f(ob);
+        }
+        r4d_fwht_wave<128>(rv, rl);
+        float m = fmaxf(fmaxf(fabsf(rv[0]), fabsf(rv[1])), fmaxf(fabsf(rv[2]), fabsf(rv[3])));
+        m = r4d_wave_max(m);
+        const float qs = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+        if (rl == 0) os[(size_t)tok * os_ld + hv] = qs;
+        const float inv = 1.0f / qs;
+        uint32_t pk = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          pk |= ((uint32_t)(int)rintf(fminf(fmaxf(rv[j] * inv, -127.0f), 127.0f)) & 0xFFu) << (8 * j);
+        *(uint32_t*)(oq + (size_t)tok * oq_pitch + (size_t)hv * RU_V + 4 * rl) = pk;
+      }
+    }
+  }
+  if (CH::on) r4d_chain_done();
+}
+
+
 // Non-temporal hint on the state load and store (TH_LOAD_NT / TH_STORE_NT): no result changes;
 // chosen per launch because its cost and saving land in different kernels. In isolation it makes
 // this kernel 43.8% slower (DRAM-write bound), but no state survives the 64 MB last-level cache
@@ -1346,6 +1744,11 @@ static unsigned int* ru_conv_ctr(RadStream s, const void* out) {
                           (size_t)kMaxConvCtr * sizeof(unsigned int));
 }
 
+static float* ru_vs2_buf(RadStream s, const void* out) {
+  return (float*)r4d::keyed_block(r4d::Keyed::GdnVs2, s, out,
+                                  (size_t)kRuVs2MaxHeads * kRuVs2HeadFloats * sizeof(float));
+}
+
 // The recurrent update with gdn_conv_update folded in, decode shape only (bf16 a/b, fused row
 // norm, one workgroup per (sequence, value head)). State contract, non-temporal choice and
 // factor-block bounds are as in ru_update_launch. `w_f32` is the conv weight's type. `oq_i8`:
@@ -1366,6 +1769,26 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
   const long slots_written = anc ? 1 : sidx_stride;
   const long flood = (long)N * slots_written * st_slot * (sdt ? 2 : 4);
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
+  static const bool g_vs2_on = [] {
+    const char* e = std::getenv("RADIANCE_GDN_VS2");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  if (g_vs2_on && anc && !sdt && oq_i8 == 2 && oq && os && N > 0 && H > 0 && N * H <= kRuVs2MaxHeads) {
+    float* vbuf = ru_vs2_buf(stream, o);
+    if (vbuf) {
+      RuConv cv2 = cv;
+      cv2.vs_buf = vbuf;
+      const dim3 g2(N, H, 2), b2(RU_V);
+#define VS2_L(NTC, CVC, CH_)                                                                         hipLaunchKernelGGL((r4d_gdn_conv_recurrent_vs2_kernel<NTC, CVC, CH_>), g2, b2, 0,                                (hipStream_t)stream, a, b, ab_stride, (const float*)A_log,                                    (const float*)dt_bias, (float*)state, st_slot, st_head,                                       (unsigned short*)o, (unsigned char*)oq, (float*)os, oq_pitch, os_ld,                          (const int*)cu, (const int*)sidx, sidx_stride, (const int*)nacc,                              (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact,                              H, Hg, scale, thr, cv2)
+#define VS2_CH(NTC, CVC) do { if (chain) VS2_L(NTC, CVC, r4dchain); else VS2_L(NTC, CVC, R4dUnchained); } while (0)
+#define VS2_NT(CVC) do { if (nt) VS2_CH(1, CVC); else VS2_CH(0, CVC); } while (0)
+      if (w_f32) VS2_NT(2); else VS2_NT(1);
+#undef VS2_NT
+#undef VS2_CH
+#undef VS2_L
+      return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+  }
   const dim3 grid(N, H, 1), blk(RU_V * 2);
 #define RC_LAUNCH(NTC, ANCC, SDTC, CVC)                                                       \
   do { if (oq_i8 == 3) RC_LAUNCH_NM(4, NTC, ANCC, SDTC, CVC);                                  \
