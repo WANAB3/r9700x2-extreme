@@ -517,25 +517,35 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
   const int kk = live ? k : (end > start ? start : 0);   // a thread without a word drops its loads
   const int row = kk / wpr, i0 = (kk - row * wpr) * 8;
 
-  r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);   // device-resident, replay-safe
-  const unsigned int s = s_seq;
-  const int slot = (int)s_slot;
-  int4* ps = peer_base + (size_t)slot * slot_stride16;
-  const int4* ms = my_base + (size_t)slot * slot_stride16;
-
-  /* Slot table: hoist independent s_w/s_g loads ahead of the first barrier to overlap sorted scan. */
-  for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
-  for (int x = tid; x < nrow * K; x += nt)
+  /* Overlap seq_ctrs/parity atomics + G.sorted[tid] + G.ew/G.sg loads before a single LDS barrier. */
+  {
+    unsigned int* const par = seq_ctrs + nbw;
+    const unsigned int pt = nt > 32 ? 32u : 0u;
+    if (tid == 0) s_seq = atomicAdd(&seq_ctrs[b], 1u) + 1u;
+    if ((unsigned int)tid == pt) s_slot = (atomicAdd(&par[b], 1u) + 1u) & 1u;
+    for (unsigned int j = (unsigned int)b + ((unsigned int)tid + 1u) * (unsigned int)nb;
+         j < nbw; j += (unsigned int)nt * (unsigned int)nb)
+      atomicAdd(&par[j], 1u);
+  }
+  const int f_pre = tid < G.T ? G.sorted[tid] : -1;
+  for (int x = tid; x < nrow * K; x += nt) {
+    s_i[x] = -1;
     s_w[x] = bf2f(G.ew[(long)(row_lo + x / K) * G.ew_ld + x % K]);
+  }
   if (G.sh)
     for (int r = tid; r < nrow; r += nt) {
       const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
       s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
     }
   r4d_lds_barrier();
+  const unsigned int s = s_seq;
+  const int slot = (int)s_slot;
+  int4* ps = peer_base + (size_t)slot * slot_stride16;
+  const int4* ms = my_base + (size_t)slot * slot_stride16;
   {
     const int lo = row_lo * K, hi = (row_lo + nrow) * K;
-    for (int i = tid; i < G.T; i += nt) {
+    if (tid < G.T && f_pre >= lo && f_pre < hi) s_i[f_pre - lo] = tid;
+    for (int i = tid + nt; i < G.T; i += nt) {
       const int f = G.sorted[i];
       if (f >= lo && f < hi) s_i[f - lo] = i;
     }
@@ -543,7 +553,7 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
   r4d_lds_barrier();
 
   int4 v = make_int4(0, 0, 0, 0);
-  if (live) v = r4d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, row, row - row_lo, i0);
+  if (live) v = r4d_ar_gather_word<false, 10>(G, nullptr, s_i, s_w, s_g, row, row - row_lo, i0);
   R4dArHcPre pre;
   int4 m = make_int4(0, 0, 0, 0);
   r4d_ar_word_handshake_w(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,

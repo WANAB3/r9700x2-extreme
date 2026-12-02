@@ -5069,20 +5069,20 @@ static const RadConstraint cAttnPrefillH256G12Bf16[] = {
 };
 static const RadConstraint cAttnDecodeH256G12Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnDecodeGqH256G12Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnTreeDecodeH256G12Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnTreeDecodeGqH256G12Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 /* Six queries per KV head, head_dim 256, paged block 4 (r4d_attn_paged_h256_gqa6_bs4.hip): the
@@ -5117,11 +5117,20 @@ static const RadConstraint cAttnPrefillH256G12I8[] = {
 };
 static const RadConstraint cAttnDecodeH256G12I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnDecodeGqH256G12I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnTreeDecodeH256G12I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnTreeDecodeGqH256G12I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnPrefillH256G6Bs4I8[] = {
@@ -8888,6 +8897,26 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa12_i8, r4d_rad_attn_decode_h256_gqa12_i8_scratch,
   nullptr, nullptr,
   nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
+
+{ "attn_tree_decode_h256_gqa12_i8", "attn_paged_tree", "attn",
+  "paged causal attention over a tree verify, split-KV",
+  "head_dim 256, 12 queries per kv head, paged block 4, q_len <= 16, no window",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), i32 parents, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnTreeDecodeH256G12I8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_tree_decode_h256_gqa12_i8, r4d_rad_attn_decode_h256_gqa12_i8_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_tree_decode_ghq_h256_gqa12_i8", "attn_paged_tree_gate_had_quant", "attn",
+  "paged causal tree-verify decode attention with the output gate and rotated int8 quantiser in the merge",
+  "attn_tree_decode_h256_gqa12_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), i32 parents, bf16 gated out, int8 rotated codes + f32 scales",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnTreeDecodeGqH256G12I8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_tree_decode_ghq_h256_gqa12_i8, r4d_rad_attn_decode_h256_gqa12_i8_scratch,
+  nullptr, nullptr,
+  nullptr },
 
 { "attn_prefill_h256_gqa6_bs4_i8", "attn_paged", "attn",
   "paged causal attention, query-tiled (prefill / chunked prefill)",
@@ -12771,6 +12800,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and its tree verify at up to six waves (O_TREE instances, the same merge) */
         "attn_tree_decode_h256_gqa6_i8", "attn_tree_decode_h256_gqa6_bf16kv",
         "attn_tree_decode_h256_gqa12_bf16kv", "attn_tree_decode_ghq_h256_gqa12_bf16kv",
+        "attn_tree_decode_h256_gqa12_i8", "attn_tree_decode_ghq_h256_gqa12_i8",
         /* a layer's plain experts beside a quantised table: their bf16 routed GEMM with its run
          * map and the gated product between the pair, up to a decode step's routed slots */
         "moe_gemm_bf16", "silu_mul_bf16",

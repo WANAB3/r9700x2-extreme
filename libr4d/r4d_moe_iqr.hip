@@ -278,6 +278,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
         const uint32_t r0 = (blockIdx.x / kRows) * kRows, jrun = blockIdx.x % kRows;
         if (r0 >= T) return;
         const uint32_t rN = r0 + kRows < T ? r0 + kRows : T;
+        if (jrun >= rN - r0) return;
         if (wave == 0u) {
             uint32_t cv[NPT + 1];
 #pragma unroll

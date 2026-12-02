@@ -109,6 +109,7 @@ struct MtpHcBlock {
         /* Vocab-parallel pairs, declared only when the head is sharded: (int32 id, f32 value)
          * pairs stored as f32, this rank's top-R and the all-gathered world * R. */
         rad_buf dpair = 0, dgath = 0;
+        rad_buf cidx = 0, cval = 0, cpair = 0, cgath = 0;
         /* --draft-coupling: [max_seqs] draws and [depth, max_seqs] states, both PERSIST across
          * the serial passes (round 1 resets the logical stream, not the plane). */
         rad_buf couple_draws = 0, couple_state = 0;
@@ -169,6 +170,7 @@ struct MtpHcBlock {
     rad_op op_dsel = 0, op_dback = 0, op_tree_carry = 0;
     rad_op op_logits = 0, op_dquant = 0, op_dlogits = 0, op_dtopk = 0, op_drerank = 0;
     rad_op op_dgather = 0, op_dmerge = 0;
+    rad_op op_dmerge_c = 0, op_drerank_c = 0, op_dgather_c = 0;
     /* --draft-coupling: one op a round. The ABI freezes `round` as a parameter, so a round
      * cannot be an operand and each gets its own declared op. */
     rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
@@ -406,6 +408,9 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
          * ids this rank cannot score.
          *
          * `vocab_off` is always passed: this op has one form, and at world 1 it is 0. */
+        const char* dhv_env = std::getenv("RADIANCE_DRAFT_HEAD_VOCAB");
+        const bool cross_bal_decl = dh_shard && dhv_env && std::strncmp(dhv_env, "bal:", 4) == 0 &&
+                                    g.world == 2 && w.cidx && w.cval && w.cpair && w.cgath;
         const bool rerank = dh_shard || g.world <= 1;
         if (rerank) {
             op_drerank = RAD_OP(b, "logit_rerank",
@@ -433,14 +438,52 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                           RAD_INT("row", kDraftTopR * 2)),
                                RAD_NOWEIGHTS),
                            {w.dpair}, {w.dgath});
-            op_dmerge = rw(b, RAD_OP(b, "row_topk_merge",
-                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                         RAD_INT("R", kDraftTopR),
-                                         RAD_INT("world_size", g.world),
-                                         RAD_STR("dtype", g.dtype)),
-                              RAD_NOWEIGHTS),
-                          {w.dgath}, {w.didx, w.dval});
-            if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
+            if (cross_bal_decl && op_drerank) {
+                constexpr int64_t kCoarseR = 16;
+                op_dmerge_c = rw(b, RAD_OP(b, "row_topk_merge",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                               RAD_INT("R", kCoarseR),
+                                               RAD_INT("world_size", 1),
+                                               RAD_STR("dtype", g.dtype)),
+                                    RAD_NOWEIGHTS),
+                                {w.dgath}, {w.cidx, w.cval});
+                op_drerank_c = RAD_OP(b, "logit_rerank",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                             RAD_INT("R", kCoarseR), RAD_INT("n_vocab", g.n_vocab),
+                                             RAD_INT("n_embd", g.n_embd),
+                                             RAD_INT("vocab_off", g.vocab_off),
+                                             RAD_STR("dtype", g.dtype)),
+                                  RAD_WEIGHTS(w_lm));
+                if (!op_dmerge_c || !op_drerank_c) return RAD_E_INVAL;
+                rad_buf rd_c[2] = { w.hout, w.cidx };
+                rad_buf wr_c[3] = { w.cidx, w.cval, w.cpair };
+                rad_op_reads (b, op_drerank_c, rd_c, 2);
+                rad_op_writes(b, op_drerank_c, wr_c, 3);
+                op_dgather_c = rw(b, RAD_OP(b, "all_gather",
+                                    RAD_PARAMS(RAD_INT("world_size", g.world),
+                                               RAD_INT("numel", g.max_logit_rows * kCoarseR * 2),
+                                               RAD_STR("dtype", "f32"),
+                                               RAD_INT("row", kCoarseR * 2)),
+                                    RAD_NOWEIGHTS),
+                                {w.cpair}, {w.cgath});
+                op_dmerge = rw(b, RAD_OP(b, "row_topk_merge",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                             RAD_INT("R", kDraftTopR),
+                                             RAD_INT("world_size", g.world * (kCoarseR / kDraftTopR)),
+                                             RAD_STR("dtype", g.dtype)),
+                                  RAD_NOWEIGHTS),
+                              {w.cgath}, {w.didx, w.dval});
+                if (!op_dgather || !op_dgather_c || !op_dmerge) return RAD_E_INVAL;
+            } else {
+                op_dmerge = rw(b, RAD_OP(b, "row_topk_merge",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                             RAD_INT("R", kDraftTopR),
+                                             RAD_INT("world_size", g.world),
+                                             RAD_STR("dtype", g.dtype)),
+                                  RAD_NOWEIGHTS),
+                              {w.dgath}, {w.didx, w.dval});
+                if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
+            }
         }
         if (!op_dquant || !op_dlogits || !op_dtopk) return RAD_E_INVAL;
         /* The coupled proposal: one op a round, after the final rerank/merge, over the shortlist
@@ -472,9 +515,10 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         if (op_couple[0]) last = op_couple[depth - 1];
         if (rad_op_reads(b, last, &w.hin, 1) < 0) return RAD_E_INVAL;
         if (q2 && op_dmerge && op_drerank && w.hout) {
-            /* Keep w.hout live through op_dmerge so cross-rank balanced shortlist can run
+            /* Keep w.hout live through coarse merge so cross-rank balanced shortlist can run
              * gather->merge->rerank->gather->merge without aliasing w.dgath onto w.hout. */
-            if (rad_op_reads(b, op_dmerge, &w.hout, 1) < 0) return RAD_E_INVAL;
+            if (rad_op_reads(b, op_dmerge_c ? op_dmerge_c : op_dmerge, &w.hout, 1) < 0)
+                return RAD_E_INVAL;
         }
     }
     return RAD_OK;
@@ -619,10 +663,17 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
             }();
             RAD_ISSUE_N(c, op_dtopk, L, brows(w.dlog, L), brows(w.didx, L), brows(w.dval, L),
                         brows(w.dpair, L));
-            if (cross_bal && op_drerank) {
-                /* Cross-rank 50/50 balanced hot-vocab draft head: gather coarse top-8 from both
-                 * halves, merge to global coarse top-8, rescore owned ids against exact lm_head
-                 * (unowned ids become -1 pads), gather exact pairs, merge to exact global top-8. */
+            if (cross_bal && op_drerank_c && op_dmerge_c && op_dgather_c) {
+                /* Cross-rank 50/50 balanced hot-vocab draft head: gather 8 coarse candidates per
+                 * rank (16 total), order them into cidx[16], rescore all 16 against exact lm_head
+                 * (unowned ids become -1 pads), gather 32 pairs, merge to exact global top-8. */
+                RAD_ISSUE(c, op_dgather, brows(w.dpair, L), brows(w.dgath, L));
+                RAD_ISSUE_N(c, op_dmerge_c, L, brows(w.dgath, L), brows(w.cidx, L), brows(w.cval, L));
+                RAD_ISSUE_N(c, op_drerank_c, L, brows(w.hout, L), RAD_W(w_lm), brows(w.cidx, L),
+                            brows(w.cidx, L), brows(w.cval, L), brows(w.cpair, L));
+                RAD_ISSUE(c, op_dgather_c, brows(w.cpair, L), brows(w.cgath, L));
+                RAD_ISSUE_N(c, op_dmerge, L, brows(w.cgath, L), brows(w.didx, L), brows(w.dval, L));
+            } else if (cross_bal && op_drerank) {
                 RAD_ISSUE(c, op_dgather, brows(w.dpair, L), brows(w.dgath, L));
                 RAD_ISSUE_N(c, op_dmerge, L, brows(w.dgath, L), brows(w.didx, L), brows(w.dval, L));
                 RAD_ISSUE_N(c, op_drerank, L, brows(w.hout, L), RAD_W(w_lm), brows(w.didx, L),

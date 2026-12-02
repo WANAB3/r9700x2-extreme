@@ -35,7 +35,7 @@ struct R4dArGather {
 // With INV, slots come from the inverse table inv[token * top_k + slot] (the sorted row holding
 // it, or -1) and weights and gate from global memory. Without it they come from the block's LDS
 // table, where `r` is the row's index.
-template <bool INV>
+template <bool INV, int KU = 4>
 __device__ __forceinline__ int4 r4d_ar_gather_word(const R4dArGather& G,
                                                    const int* __restrict__ inv, const int* s_i,
                                                    const float* s_w, const float* s_g, int row,
@@ -44,20 +44,28 @@ __device__ __forceinline__ int4 r4d_ar_gather_word(const R4dArGather& G,
   float acc[8];
 #pragma unroll
   for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
-  /* Four slot rows in flight at once: all four loads issue before any add, so they do not
-   * serialise behind the empty-slot test. An empty slot reads row 0, which always exists, and is
-   * skipped in the ascending add. */
-  constexpr int kU = 4;
-  for (int j0 = 0; j0 < K; j0 += kU) {
-    int4 v[kU];
-    int ii[kU];
+  /* Prefetch shared arm concurrently with expert slot loads so G.sh does not add a tail round trip. */
+  int4 sh_v = make_int4(0, 0, 0, 0);
+  float gate = 0.0f;
+  if (G.sh) {
+    sh_v = *reinterpret_cast<const int4*>(G.sh + (long)row * G.sh_ld + i0);
+    if (INV) {
+      const float v0 = bf2f(G.sg[(long)row * G.sg_ld]);
+      gate = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+    } else {
+      gate = s_g[r];
+    }
+  }
+  for (int j0 = 0; j0 < K; j0 += KU) {
+    int4 v[KU];
+    int ii[KU];
 #pragma unroll
-    for (int u = 0; u < kU; ++u) {
+    for (int u = 0; u < KU; ++u) {
       ii[u] = j0 + u < K ? (INV ? inv[(long)row * K + j0 + u] : s_i[r * K + j0 + u]) : -1;
       v[u] = *reinterpret_cast<const int4*>(G.ye + (long)(ii[u] < 0 ? 0 : ii[u]) * G.ye_ld + i0);
     }
 #pragma unroll
-    for (int u = 0; u < kU; ++u) {
+    for (int u = 0; u < KU; ++u) {
       if (ii[u] < 0) continue;
       const float wj = INV ? bf2f(G.ew[(long)row * G.ew_ld + j0 + u]) : s_w[r * K + j0 + u];
       const unsigned short* ve = reinterpret_cast<const unsigned short*>(&v[u]);
@@ -71,14 +79,7 @@ __device__ __forceinline__ int4 r4d_ar_gather_word(const R4dArGather& G,
 #pragma unroll
     for (int e = 0; e < 8; ++e) oe[e] = arg_bf16_rne(acc[e]);
   } else {
-    float gate;
-    if (INV) {
-      const float v0 = bf2f(G.sg[(long)row * G.sg_ld]);
-      gate = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
-    } else {
-      gate = s_g[r];
-    }
-    const unsigned short* shp = G.sh + (long)row * G.sh_ld + i0;
+    const unsigned short* shp = reinterpret_cast<const unsigned short*>(&sh_v);
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       const unsigned short g = arg_bf16_rne(acc[e]);

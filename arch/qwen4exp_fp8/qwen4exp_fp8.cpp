@@ -229,6 +229,7 @@ struct Model {
      * head writes the states on the card, across a step boundary. */
     rad_buf     b_mtp_couple_draws = 0, b_mtp_couple_state = 0;
     rad_buf     b_mtp_dpair = 0, b_mtp_dgath = 0;
+    rad_buf     b_mtp_cidx = 0, b_mtp_cval = 0, b_mtp_cpair = 0, b_mtp_cgath = 0;
 
     HcEnter   enter;
     HyperConn mixer;            /* the 97th connection: no write half */
@@ -745,7 +746,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         RadKVGroupDecl sd{};
         sd.kind         = RAD_KV_LINEAR;
-        sd.dtype        = RAD_F32;   /* f16 trades draft acceptance for a sliver of step time */
+        sd.dtype        = ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
+        if (sd.dtype == RAD_F16) rad_note(b, "GDN state cache f16 (--state-cache-dtype f16)");
         sd.n_head_kv    = m.gcfg.n_head_v;
         sd.state_dim[0] = m.gcfg.head_v;
         sd.state_dim[1] = m.gcfg.head_k;
@@ -1494,6 +1496,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        {g.max_logit_rows, kDraftTopR, 2});
                 m.b_mtp_dgath = decl_b(b, nm.f("mtp_dgath"), RAD_F32,
                                        {g.max_logit_rows, (int64_t)g.world * kDraftTopR, 2});
+                const char* dhv = std::getenv("RADIANCE_DRAFT_HEAD_VOCAB");
+                if (dhv && std::strncmp(dhv, "bal:", 4) == 0 && g.world == 2) {
+                    m.b_mtp_cidx  = decl_b(b, nm.f("mtp_cidx"), RAD_I32, {g.max_logit_rows, 16});
+                    m.b_mtp_cval  = decl_b(b, nm.f("mtp_cval"), RAD_F32, {g.max_logit_rows, 16});
+                    m.b_mtp_cpair = decl_b(b, nm.f("mtp_cpair"), RAD_F32, {g.max_logit_rows, 16, 2});
+                    m.b_mtp_cgath = decl_b(b, nm.f("mtp_cgath"), RAD_F32,
+                                           {g.max_logit_rows, (int64_t)g.world * 16, 2});
+                }
             }
             /* The proposal: a draft round's token comes from row_topk, never the sampler.
              * kDraftTopR columns, of which a draft reads column 0; the rest are the coarse head's
@@ -1536,6 +1546,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         tw.dq   = m.b_mtp_dq;   tw.ds = m.b_mtp_ds;    tw.dsum = m.b_mtp_dsum;
         tw.dlog = m.b_mtp_dlog; tw.didx = m.b_mtp_didx; tw.dval = m.b_mtp_dval;
         tw.dpair = m.b_mtp_dpair; tw.dgath = m.b_mtp_dgath;
+        tw.cidx = m.b_mtp_cidx; tw.cval = m.b_mtp_cval; tw.cpair = m.b_mtp_cpair; tw.cgath = m.b_mtp_cgath;
         tw.couple_draws = m.b_mtp_couple_draws; tw.couple_state = m.b_mtp_couple_state;
         /* The head reuses the trunk's working buffers, all dead by the time a draft round runs (a
          * second set would be 150 MiB). Only the wide stream and the carry are its own, since
@@ -2093,6 +2104,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* The gated attention block declares the streamed store and the resolve
      * (rad_block_attn_gated_q.h). */
     out->kv_stream_ok = 1;
+    out->state_f16_ok = 1;
     out->draft_depth = 0;
     if (meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0)
         out->draft_depth = 3;

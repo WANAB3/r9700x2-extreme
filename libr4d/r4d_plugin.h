@@ -480,6 +480,8 @@ int64_t r4d_rad_attn_prefill_h256_gqa12_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa12_i8(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_gq_h256_gqa12_i8(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h256_gqa12_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_h256_gqa12_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_ghq_h256_gqa12_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa12_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h256_gqa6_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h256_gqa6_i8_scratch(const RadArgs*);

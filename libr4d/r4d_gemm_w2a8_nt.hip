@@ -483,7 +483,7 @@ extern "C" int r4d_rad_gemm_w2a8(const RadArgs* a, RadStream s) {
                 wq_addr = (long)(uintptr_t)sl->hot_wq;
                 ws_addr = (long)(uintptr_t)sl->hot_ws;
                 N_eff   = sl->n_hot;
-                force_cached = ((size_t)N_eff * (size_t)g.K / 4u) <= (42u << 20);
+                force_cached = ((size_t)N_eff * (size_t)g.K / 4u) <= (57u << 20);
             }
         }
     }

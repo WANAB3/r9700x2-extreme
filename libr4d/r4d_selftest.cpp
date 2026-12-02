@@ -5700,7 +5700,7 @@ static int64_t i8_code_misses(const uint16_t* x, int64_t x_ld, const int8_t* q, 
  * stores it, and leaves the pair's in bf16: the values are bf16's, so the bytes must not change. */
 static void gdn_conv_fold_run(const Plugin& pl, const char* nm, const char* form,
                               bool i8 = false, bool f32w = false, bool had = false,
-                              bool wide = false) {
+                              bool wide = false, bool f16s = false) {
     /* `had`: the rotated row, against the pair writing `o` and had_quant_act_i8g over it. `wide`:
      * at IQ8R's group, one scale per 256 columns (two value heads), against had_quant_act_iq8r. */
     if (had) i8 = true;
@@ -5751,7 +5751,12 @@ static void gdn_conv_fold_run(const Plugin& pl, const char* nm, const char* form
         if (d && h) st_memcpy(d, h, bytes, hipMemcpyHostToDevice);
         return d;
     };
-    const size_t in_b = (size_t)(Td * in_w) * 2, st_b = hst.size() * 4, cs_b = hcs.size() * 2;
+    std::vector<uint16_t> hst16;
+    if (f16s) {
+        hst16.resize(hst.size());
+        for (size_t i = 0; i < hst.size(); ++i) hst16[i] = rad_f32_to_f16(hst[i]);
+    }
+    const size_t in_b = (size_t)(Td * in_w) * 2, st_b = hst.size() * (f16s ? 2 : 4), cs_b = hcs.size() * 2;
     const size_t o_b = (size_t)(Td * H * V) * 2, oq_b = (size_t)(Td * H * V);
     const size_t os_b = (size_t)(Td * H * V / qg) * 4;
     void* d_in = dev(nullptr, in_b);
@@ -5770,7 +5775,7 @@ static void gdn_conv_fold_run(const Plugin& pl, const char* nm, const char* form
     void* d_v = dev(nullptr, (size_t)(Td * H * V) * 2);
     void* d_cs[2]; void* d_st[2]; void* d_o[2]; void* d_oq[2]; void* d_os[2];
     for (int i = 0; i < 2; ++i) {
-        d_cs[i] = dev(hcs.data(), cs_b);  d_st[i] = dev(hst.data(), st_b);
+        d_cs[i] = dev(hcs.data(), cs_b);  d_st[i] = dev(f16s ? (const void*)hst16.data() : (const void*)hst.data(), st_b);
         d_o[i] = dev(nullptr, o_b); d_oq[i] = dev(nullptr, oq_b); d_os[i] = dev(nullptr, os_b);
     }
     if (!d_in || !d_ab || !d_cs[1] || !d_os[1]) { ok(nm, false, "hipMalloc"); return; }
@@ -5793,7 +5798,7 @@ static void gdn_conv_fold_run(const Plugin& pl, const char* nm, const char* form
     const RadTensor tna = T(d_nacc, RAD_I32, { N }), tcu = T(d_cu, RAD_I32, { N + 1 });
     RadTensor none; std::memset(&none, 0, sizeof(none));
     auto cs = [&](int i) { return T(d_cs[i], RAD_BF16, { CSLOTS, conv_dim, SL }); };
-    auto st = [&](int i) { return T(d_st[i], RAD_F32, { SSLOTS, H, V, K }); };
+    auto st = [&](int i) { return T(d_st[i], f16s ? (uint32_t)RAD_F16 : (uint32_t)RAD_F32, { SSLOTS, H, V, K }); };
     auto to = [&](int i) { return T(d_o[i], RAD_BF16, { Td, H, V }); };
     auto toq = [&](int i) { return T(d_oq[i], i8 ? RAD_I8 : RAD_F8E4M3, { Td, H * V }); };
     auto tos = [&](int i) { return T(d_os[i], RAD_F32, { Td, H * V / qg }); };
@@ -5896,6 +5901,8 @@ static void gdn_conv_fold(const Plugin& pl) {
         gdn_conv_fold_run(pl, "gdn_conv_recurrent_update is byte-identical to the pair at int8 "
                               "codes, which are quant_act_i8g's, per_candidate",
                           "per_candidate", true);
+        gdn_conv_fold_run(pl, "gdn_conv_recurrent_update f16 state is byte-identical to the pair, "
+                              "per_candidate", "per_candidate", false, false, false, false, true);
     }
     if (sel(row) || sel(nma)) gdn_conv_fold_run(pl, nma, "anchor");
     if (sel(row) || sel("gdn_conv_recurrent_update_had")) {
@@ -5910,6 +5917,9 @@ static void gdn_conv_fold(const Plugin& pl) {
         gdn_conv_fold_run(pl, "gdn_conv_recurrent_update_had at one scale a 256 is byte-identical "
                               "to the pair then had_quant_act_iq8r, anchor", "anchor", true, false,
                           true, true);
+        gdn_conv_fold_run(pl, "gdn_conv_recurrent_update_had f16 state is byte-identical to the pair "
+                              "then had_quant_act_i8g, per_candidate", "per_candidate", true, false,
+                          true, false, true);
     }
     if (sel(row) || sel(nmf)) gdn_conv_fold_run(pl, nmf, "per_candidate", false, true);
 }
@@ -37419,6 +37429,7 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_prefill_h256_gqa12_i8",     256, 12, 100, "i8", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa12_i8",      256, 12, 1,   "i8", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa12_i8",      256, 12, 5,   "i8", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa12_i8",      256, 12, 16,  "i8", 0, 2048, 4);
     attn_numeric_case(pl, "attn_prefill_h256_gqa6_bs4_i8",  256, 6,  100, "i8", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i8",   256, 6,  1,   "i8", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i8",   256, 6,  10,  "i8", 0, 2048, 4);
@@ -37453,6 +37464,8 @@ static void device_phase(const Plugin& pl) {
     attn_tree_case(pl, "attn_tree_decode_h256_gqa6_i8",     "i8");
     attn_tree_case(pl, "attn_tree_decode_h256_gqa6_bf16kv", "bf16");
     attn_tree_case(pl, "attn_tree_decode_h256_gqa12_bf16kv", "bf16", 12, 4, 10, 1);
+    attn_tree_case(pl, "attn_tree_decode_h256_gqa12_bf16kv", "bf16", 12, 4, 16, 1);
+    attn_tree_case(pl, "attn_tree_decode_h256_gqa12_i8",     "i8",   12, 4, 16, 1);
     /* The prefill KV split on every head-256 prefill row, each at a rank's production geometry
      * and every cache layout it has: Qwen3.8-27B (gqa 6, 2 KV heads at TP2), Flash-Next's QSA
      * layers (gqa 12 over 4-token pages, 1 KV head at TP2; gqa 6 over 4-token pages, 1 at TP4),

@@ -313,6 +313,9 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     else if (nw == 1) G8_LAUNCH(1, O_V8);
     else if (nw == 2) G8_LAUNCH(2, 0);
     else if (nw == 3) G8_LAUNCH(3, 0);
+#if G8_MAX_DECODE_ROWS > 128
+    else if (nw > 8)  G8_LAUNCH(12, 0);
+#endif
 #if G8_MAX_DECODE_ROWS > 64
     /* Five to eight waves take eight; a wave past the last query row computes a copy of it and
      * stores nothing. */
@@ -743,6 +746,25 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _##TAG)(const RadArgs* a
     return g8_decode_launch<256, 0, (XOPT)>(&r, stream, &gq);                                  \
 }
 G8_I8_ENTRIES(i8, 516, O_KVI8)
+#if defined(G8_TREE) && G8_TREE
+extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_h256_gqa, _i8)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    int rc = g8_decode_common(a, &r, 256, 516);
+    if (rc == RAD_OK) rc = g8_tree_operand(a, &r, 8);
+    if (rc != RAD_OK) return rc;
+    return g8_decode_launch<256, 0, O_KVI8 | O_TREE>(&r, stream);
+}
+extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_ghq_h256_gqa, _i8)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    int rc = g8_decode_common(a, &r, 256, 516);
+    if (rc == RAD_OK) rc = g8_tree_operand(a, &r, 11);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = g8_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return g8_decode_launch<256, 0, O_KVI8 | O_TREE>(&r, stream, &gq);
+}
+#endif
 /* The rotated int4 and int6 caches (kv-cache-dtype i4r, i6r): a token's row 256 + 4 = 260 bytes and
  * 384 + 4 = 388. Only at the 4-token page, Qwen3.8-Flash-Next's (gqa 6 at four ranks, 12 at one or
  * two). */
