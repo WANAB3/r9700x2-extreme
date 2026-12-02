@@ -411,9 +411,13 @@ void Planner::build_units(const Program& prog, Plan* p) {
               (in_.file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
                weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
             mu.file_direct = false;
-        /* The drafter's own weights (the "mtp." namespace) run on every draft pass of every
-         * decode step; the expert fill pins them in the host pool ahead of everything ranked. */
-        if (wi.name.rfind("mtp.", 0) == 0) mu.draft_head = true;
+        /* The drafter's own weights (both "mtp." and draft-head layers at/past meta.n_layers,
+         * e.g. blk.48 on Qwen4Exp) run on every draft pass of every decode step; the expert fill
+         * gives them highest VRAM priority ahead of trunk units. */
+        if (wi.name.rfind("mtp.", 0) == 0 ||
+            (prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0 &&
+             layer >= (int32_t)prog.meta.n_layers))
+            mu.draft_head = true;
         if (wi.first_use_op >= 0 && (mu.first_use_op < 0 || wi.first_use_op < mu.first_use_op))
             mu.first_use_op = wi.first_use_op;
         if (wi.last_use_op > mu.last_use_op) mu.last_use_op = wi.last_use_op;
@@ -474,7 +478,38 @@ void Planner::build_classes(Plan* p) {
 /* ------------------------------------------------------------------ the ranking */
 /* Rank-invariant: every sort key comes from the model or the container, never from the rank,
  * a clock or the device, so all TP ranks get the same order (planner.h, MoveUnit). */
+static float expert_pin_threshold(const Config* cfg, const Plan* p, int64_t* n_shares) {
+    if (!cfg || cfg->expert_pin_top <= 0.0f) {
+        if (n_shares) *n_shares = 0;
+        return 1.0f;
+    }
+    std::vector<float> shares;
+    for (const MoveUnit& mu : p->units)
+        if (mu.expert >= 0 && mu.tier != Tier::Mapped) shares.push_back(mu.profile_share);
+    if (n_shares) *n_shares = (int64_t)shares.size();
+    if (shares.empty()) return 1.0f;
+    std::sort(shares.begin(), shares.end());
+    const double keep = (double)cfg->expert_pin_top * (double)shares.size();
+    const size_t hot = keep <= 0.0 ? 0 : std::min(shares.size(), (size_t)std::ceil(keep));
+    return hot == 0 ? shares.back() + 1.0f
+                    : (hot < shares.size() ? shares[shares.size() - hot - 1] : -1.0f);
+}
+
+static bool should_prioritize_draft_experts(const Plan* p, const Config* cfg) {
+    if (p->vram_budget <= 0) return true;
+    if (cfg && cfg->expert_pin_top > 0.0f) return true;
+    int64_t cond_vram = p->vram_budget;
+    int64_t draft_cond = 0;
+    for (const MoveUnit& mu : p->units) {
+        if (mu.preplaced()) continue;
+        if (mu.access != RAD_ACCESS_CONDITIONAL) cond_vram -= mu.slot_bytes;
+        else if (mu.draft_head) draft_cond += mu.slot_bytes;
+    }
+    return draft_cond > 0 && cond_vram >= 4 * draft_cond;
+}
+
 void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
+    const bool prio_draft = should_prioritize_draft_experts(p, in_.config);
     order->clear();
     order->reserve(p->units.size());
     for (int32_t i = 0; i < (int32_t)p->units.size(); ++i) order->push_back(i);
@@ -482,9 +517,11 @@ void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
         const MoveUnit& ua = p->units[(size_t)a];
         const MoveUnit& ub = p->units[(size_t)b];
         /* The drafter's weights run on every draft pass of every decode step -- more often than
-         * anything the profile could rank -- so they take the pool first, before heat or the
-         * share order gets a vote. */
-        if (ua.draft_head != ub.draft_head) return ua.draft_head > ub.draft_head;
+         * anything the profile could rank -- so they take VRAM first whenever the card is not
+         * severely VRAM-starved relative to the draft layer. */
+        const bool da = ua.draft_head && (prio_draft || ua.layer < 0);
+        const bool db = ub.draft_head && (prio_draft || ub.layer < 0);
+        if (da != db) return da > db;
         if (ua.profile_share != ub.profile_share) return ua.profile_share > ub.profile_share;
         /* Expert-major tie-break, which is the whole policy without a profile (every share is
          * 0.0). Layer-major would fill layer 0, then layer 1, and leave the layers past the
@@ -759,12 +796,26 @@ int Planner::assign_expert_tiered(Plan* p) {
             mu.movable = p->dynamic && mu.tier != Tier::SSD;
         }
 
-        /* Slots used per class, which sizes the spares. A static plan reserves no shadow slots. */
-        std::vector<int64_t> resident(p->classes.size(), 0), staged(p->classes.size(), 0),
-            on_disk(p->classes.size(), 0);
+        /* Slots used per class, which sizes the spares. A static plan reserves no shadow slots.
+         * Account for experts that pin_hot will lock in VRAM so we neither waste 128 shadow slots
+         * when zero budgeted experts remain movable nor starve lent-slot swaps. */
+        const bool pin_draft = should_prioritize_draft_experts(p, in_.config);
+        const float pin_thr = expert_pin_threshold(in_.config, p, nullptr);
+        const bool check_pin = in_.config && in_.config->expert_pin_top > 0.0f;
+        auto will_pin = [&](const MoveUnit& mu) {
+            if (mu.expert < 0 || mu.host_forced) return false;
+            if (pin_draft && mu.draft_head) return true;
+            return check_pin && mu.profile_share > pin_thr;
+        };
+        std::vector<int64_t> resident(p->classes.size(), 0), pinned_vram(p->classes.size(), 0),
+            pooled(p->classes.size(), 0), staged(p->classes.size(), 0), on_disk(p->classes.size(), 0);
         for (const MoveUnit& mu : p->units) {
             if (mu.slab_class < 0) continue;
-            if (mu.movable && mu.tier == Tier::VRAM) ++resident[(size_t)mu.slab_class];
+            if (mu.movable && mu.tier == Tier::VRAM) {
+                if (will_pin(mu)) ++pinned_vram[(size_t)mu.slab_class];
+                else ++resident[(size_t)mu.slab_class];
+            }
+            if (mu.movable && mu.tier == Tier::HostPinned) ++pooled[(size_t)mu.slab_class];
             if (mu.tier == Tier::SSD) ++on_disk[(size_t)mu.slab_class];
             /* The staging ring is slab memory too. finish() sizes it from the staged units,
              * known only after the fill, so it is reserved the same two-pass way as the shadow
@@ -782,9 +833,12 @@ int Planner::assign_expert_tiered(Plan* p) {
          * k.spare like any shadow slot. */
         for (size_t c = 0; c < p->classes.size(); ++c) {
             const int64_t ring = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]);
-            const int64_t shadow = (p->dynamic && resident[c] > 0)
-                ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, std::max<int64_t>(1, resident[c] / 4))
-                : 0;
+            const int64_t shadow = !p->dynamic ? 0
+                : resident[c] > 0
+                    ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, std::max<int64_t>(1, resident[c] / 4))
+                    : (pinned_vram[c] > 0 && pooled[c] > 0 && room > 0
+                           ? std::min<int64_t>(16, std::min(pooled[c], pinned_vram[c]))
+                           : 0);
             const int64_t hot = (p->dynamic && on_disk[c] > 0 && resident[c] > 0)
                 ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, resident[c]) : 0;
             p->classes[c].n_shadow = std::max(shadow, hot);
@@ -933,7 +987,7 @@ void Planner::finish(const Program& prog, Plan* p) {
     }
     for (size_t c = 0; c < p->classes.size(); ++c) {
         p->classes[c].n_slots = next[c];
-        p->classes[c].movable = next[c] > 0;
+        p->classes[c].movable = next[c] > 0 || (p->dynamic && p->classes[c].n_shadow > 0);
         /* The staging ring, capped at the number of staged units in the class. */
         p->classes[c].n_stage = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]);
         /* n_shadow comes from the assignment pass, which reserved it out of the budget; do not
@@ -1150,33 +1204,52 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
  * leave on the host stays there and is counted, since pinning it would need VRAM the card does
  * not have. */
 void Planner::pin_hot(const Config& cfg, Plan* p) const {
-    if (cfg.expert_pin_top <= 0.0f) return;
-    std::vector<float> shares;
-    for (const MoveUnit& mu : p->units)
-        if (mu.expert >= 0 && mu.tier != Tier::Mapped) shares.push_back(mu.profile_share);
-    if (shares.empty()) return;
-    std::sort(shares.begin(), shares.end());
-    /* The cut sits after the coldest (1 - F) of the plane, so the hottest F are pinned. */
-    const double keep = (double)cfg.expert_pin_top * (double)shares.size();
-    const size_t hot = keep <= 0.0 ? 0 : std::min(shares.size(), (size_t)std::ceil(keep));
-    const float threshold = hot == 0 ? shares.back() + 1.0f
-                                     : (hot < shares.size() ? shares[shares.size() - hot - 1] : -1.0f);
-    p->pin_threshold = threshold;
-    p->profile_units = (int64_t)shares.size();
+    const bool pin_draft = should_prioritize_draft_experts(p, &cfg);
     int64_t pinned = 0, left = 0;
-    for (MoveUnit& mu : p->units) {
-        if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
-        if (mu.profile_share <= threshold) continue;
-        if (mu.tier != Tier::VRAM) { ++left; continue; }
-        mu.pinned = true;
-        mu.movable = false;
-        ++pinned;
+    if (cfg.expert_pin_top > 0.0f) {
+        std::vector<float> shares;
+        for (const MoveUnit& mu : p->units)
+            if (mu.expert >= 0 && mu.tier != Tier::Mapped) shares.push_back(mu.profile_share);
+        if (!shares.empty()) {
+            std::sort(shares.begin(), shares.end());
+            /* The cut sits after the coldest (1 - F) of the plane, so the hottest F are pinned. */
+            const double keep = (double)cfg.expert_pin_top * (double)shares.size();
+            const size_t hot = keep <= 0.0 ? 0 : std::min(shares.size(), (size_t)std::ceil(keep));
+            const float threshold = hot == 0 ? shares.back() + 1.0f
+                                             : (hot < shares.size() ? shares[shares.size() - hot - 1] : -1.0f);
+            p->pin_threshold = threshold;
+            p->profile_units = (int64_t)shares.size();
+            for (MoveUnit& mu : p->units) {
+                if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
+                if (mu.profile_share <= threshold) continue;
+                if (mu.tier != Tier::VRAM) { ++left; continue; }
+                mu.pinned = true;
+                mu.movable = false;
+                ++pinned;
+            }
+            RAD_INFO("placement: --expert-pin-top %.4g pins %lld of %lld routed experts resident (share "
+                     "above %.4g); %lld of the hot set had no VRAM slot and stay where the strategy put "
+                     "them", (double)cfg.expert_pin_top, (long long)pinned, (long long)shares.size(),
+                     (double)threshold, (long long)left);
+        }
+    }
+    if (pin_draft) {
+        int64_t draft_pinned = 0, draft_left = 0;
+        for (MoveUnit& mu : p->units) {
+            if (!mu.draft_head || mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
+            if (mu.tier != Tier::VRAM) { ++draft_left; continue; }
+            if (!mu.pinned) {
+                mu.pinned = true;
+                mu.movable = false;
+                ++pinned;
+            }
+            ++draft_pinned;
+        }
+        if (draft_pinned > 0 || draft_left > 0)
+            RAD_INFO("placement: pinned %lld draft-head routed experts in VRAM (%lld off-device)",
+                     (long long)draft_pinned, (long long)draft_left);
     }
     p->pinned_units = pinned;
-    RAD_INFO("placement: --expert-pin-top %.4g pins %lld of %lld routed experts resident (share "
-             "above %.4g); %lld of the hot set had no VRAM slot and stay where the strategy put "
-             "them", (double)cfg.expert_pin_top, (long long)pinned, (long long)shares.size(),
-             (double)threshold, (long long)left);
 }
 
 /* ------------------------------------------------------------------ plan */

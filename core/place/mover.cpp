@@ -1578,23 +1578,25 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
 
 int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
     if (room <= 0) return RAD_OK;
-    struct Cand { float h; float prof; int32_t layer; int32_t unit; };
+    struct Cand { bool draft; float h; float prof; int32_t layer; int32_t unit; };
     std::vector<Cand> cand;
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         const UnitState& us = unit_[(size_t)u];
         if (us.klass != (int32_t)klass || us.tier != Tier::HostPinned || us.pool_slot < 0) continue;
         if (!plan_->units[(size_t)u].movable) continue;
         if (heat && heat->busy(u)) continue;
-        cand.push_back(Cand{ heat ? heat->heat(u) : 0.0f,
+        cand.push_back(Cand{ plan_->units[(size_t)u].draft_head,
+                             heat ? heat->heat(u) : 0.0f,
                              plan_->units[(size_t)u].profile_share,
                              plan_->units[(size_t)u].layer, u });
     }
     std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+        if (a.draft != b.draft) return a.draft > b.draft;
         if (a.h != b.h) return a.h > b.h;
         return a.prof > b.prof;
     });
 
-    /* Hottest first (live heat, then --expert-profile share); on an exact tie, the layer with
+    /* Hottest first (draft-head, then live heat, then --expert-profile share); on an exact tie, the layer with
      * the fewest resident units. Every promotion here is issued before any retires, so the heat
      * engine's resident count does not move during the batch and `added` tracks it instead;
      * otherwise a fill of a cold slab (all heats zero) would put the whole batch into whichever
@@ -1603,7 +1605,8 @@ int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
     int64_t issued = 0;
     for (size_t i = 0; i < cand.size() && issued < room;) {
         size_t j = i;
-        while (j < cand.size() && cand[j].h == cand[i].h && cand[j].prof == cand[i].prof) ++j;
+        while (j < cand.size() && cand[j].draft == cand[i].draft &&
+               cand[j].h == cand[i].h && cand[j].prof == cand[i].prof) ++j;
         std::map<int32_t, std::vector<int32_t>> by_layer;            /* one heat, per layer */
         for (size_t k = j; k-- > i;) by_layer[cand[k].layer].push_back(cand[k].unit);
         using Key = std::pair<int32_t, int32_t>;                      /* (residents, layer) */
@@ -1721,6 +1724,9 @@ int Mover::balance(HeatEngine* heat) {
             }
             /* The coldest first (live heat, then --expert-profile share), and on a tie the lower unit. */
             auto colder = [this](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                const bool da = plan_->units[(size_t)a.second].draft_head;
+                const bool db = plan_->units[(size_t)b.second].draft_head;
+                if (da != db) return da < db;
                 if (a.first != b.first) return a.first < b.first;
                 const float pa = plan_->units[(size_t)a.second].profile_share;
                 const float pb = plan_->units[(size_t)b.second].profile_share;
@@ -1748,6 +1754,7 @@ int Mover::balance(HeatEngine* heat) {
                 if (us.klass != (int32_t)c || us.slab_slot < 0 || cp.is_flex(us.slab_slot)) continue;
                 if (us.tier != Tier::VRAM || us.site != Site::Device || us.pool_slot >= 0) continue;
                 if (!plan_->units[(size_t)u].movable && !unit_[(size_t)u].hot) continue;
+                if (plan_->units[(size_t)u].draft_head) continue;
                 if (heat && heat->busy(u)) continue;
                 const float h = heat ? heat->heat(u) : 0.0f;
                 if (victim < 0 || h < coldest) { victim = u; coldest = h; }

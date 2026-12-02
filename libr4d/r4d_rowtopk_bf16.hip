@@ -684,9 +684,12 @@ extern "C" int r4d_rad_rowtopk(const RadArgs* a, RadStream stream) {
                 N_eff = sl->n_hot;
                 lut   = sl->hot_lut;
                 if (sl->global_ids) off_eff = 0;
+                // Keep at least min(nch, ceil(N_eff / 512)) chunks (and >= scaled) so small bal:<N>
+                // shortlists still occupy WGPs across the GPU while staying within allocated scratch (nch).
                 int scaled = (int)(((long long)NCH * (long long)N_eff + (long long)N - 1) / (long long)N);
-                if (scaled < 1) scaled = 1;
-                if (r4d_rowtopk_bf16_chunks(N_eff, scaled) <= nch) NCH_eff = scaled;
+                int target = std::max(scaled, std::min(nch, (N_eff + 511) / 512));
+                if (target < 1) target = 1;
+                if (r4d_rowtopk_bf16_chunks(N_eff, target) <= nch) NCH_eff = target;
             }
         }
     }

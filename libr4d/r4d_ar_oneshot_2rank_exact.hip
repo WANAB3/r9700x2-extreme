@@ -456,10 +456,8 @@ __global__ void r4d_ar_hc_write_reg_kernel(
   const int wpr = n >> 3;                 // 16B words a row
   const int row = kk / wpr, i0 = (kk - row * wpr) * 8;
 
-  /* Everything that does not depend on the peer, issued before the first atomic returns. */
+  /* Load only the word to push before the sequence atomic; overlap h/inj loads with the flag wait. */
   const int4 v = y4[kk];
-  R4dArHcPre pre;
-  r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
 
   r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);   // device-resident, replay-safe
   const unsigned int s = s_seq;
@@ -467,10 +465,14 @@ __global__ void r4d_ar_hc_write_reg_kernel(
   int4* ps = peer_base + (size_t)slot * slot_stride16;
   const int4* ms = my_base + (size_t)slot * slot_stride16;
 
+  R4dArHcPre pre;
   int4 m = make_int4(0, 0, 0, 0);
-  r4d_ar_word_handshake(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
+  r4d_ar_word_handshake_w(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
       [&](unsigned int& hh) {
         if (live) { ps[k] = v; hh = r4d_archk_u4(v, 4u * (unsigned)k); }
+      },
+      [&]() {
+        if (live) r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
       },
       [&](unsigned int& hh) {
         if (live) { m = ms[k]; hh += r4d_archk_u4(m, 4u * (unsigned)k); }
@@ -515,25 +517,14 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
   const int kk = live ? k : (end > start ? start : 0);   // a thread without a word drops its loads
   const int row = kk / wpr, i0 = (kk - row * wpr) * 8;
 
-  R4dArHcPre pre;
-  r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
-
   r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);   // device-resident, replay-safe
   const unsigned int s = s_seq;
   const int slot = (int)s_slot;
   int4* ps = peer_base + (size_t)slot * slot_stride16;
   const int4* ms = my_base + (size_t)slot * slot_stride16;
 
-  /* Slot table, as r4d_ar_gather_hc_write_kernel's; barriers order LDS only so pre stays cached. */
+  /* Slot table: hoist independent s_w/s_g loads ahead of the first barrier to overlap sorted scan. */
   for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
-  r4d_lds_barrier();
-  {
-    const int lo = row_lo * K, hi = (row_lo + nrow) * K;
-    for (int i = tid; i < G.T; i += nt) {
-      const int f = G.sorted[i];
-      if (f >= lo && f < hi) s_i[f - lo] = i;
-    }
-  }
   for (int x = tid; x < nrow * K; x += nt)
     s_w[x] = bf2f(G.ew[(long)(row_lo + x / K) * G.ew_ld + x % K]);
   if (G.sh)
@@ -542,13 +533,25 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
       s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
     }
   r4d_lds_barrier();
+  {
+    const int lo = row_lo * K, hi = (row_lo + nrow) * K;
+    for (int i = tid; i < G.T; i += nt) {
+      const int f = G.sorted[i];
+      if (f >= lo && f < hi) s_i[f - lo] = i;
+    }
+  }
+  r4d_lds_barrier();
 
   int4 v = make_int4(0, 0, 0, 0);
   if (live) v = r4d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, row, row - row_lo, i0);
+  R4dArHcPre pre;
   int4 m = make_int4(0, 0, 0, 0);
-  r4d_ar_word_handshake(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
+  r4d_ar_word_handshake_w(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
       [&](unsigned int& hh) {
         if (live) { ps[k] = v; hh = r4d_archk_u4(v, 4u * (unsigned)k); }
+      },
+      [&]() {
+        if (live) r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
       },
       [&](unsigned int& hh) {
         if (live) { m = ms[k]; hh += r4d_archk_u4(m, 4u * (unsigned)k); }

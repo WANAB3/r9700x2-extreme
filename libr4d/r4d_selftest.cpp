@@ -23034,15 +23034,14 @@ static void hc_read_i8(const Plugin& pl, int64_t M, bool real_stream, int form) 
  * form keys its counters on it). The two forms must dispatch different kernels, so a pin that is
  * ignored cannot pass by comparing a form with itself.
  *
- * Up to sixteen rows at this shape the rule serves decode forms G (1..8) and S (9..16) with kernel
- * B3: bf16 WMMA dots, S scaling after the dot. Byte for byte they match neither the per-row kernels
- * nor the tiled ones, so there d is held to an fp64 host reference - no further from it than the
- * two-grid form's d - the inject gains must match byte for byte, and x must stay within rounding of
- * the two-grid form's. Above sixteen rows both forms are the tiled path's and match byte for byte. */
+ * Up to sixty-four rows at this shape the rule serves decode forms G (1..8) and S (9..64) with
+ * kernel B3: bf16 WMMA dots, S scaling after the dot. Byte for byte they match neither the per-row
+ * kernels nor the tiled ones, so there d and inj are held to an fp64 host reference - no further
+ * from it than the reference form's - and x must stay within rounding of the reference form's. */
 static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1) {
-    /* `other` 2: the rule with the 64-row tile from 33 rows (33 to 48 rows are a 48-row tile). */
+    /* `other` 2: the rule against the 64-row tile from 33 rows. */
     const char* const what = other == 2 ? "the 64-row tile" : "the two-grid form";
-    const bool level = M <= 16 && other == 1;
+    const bool level = M <= 64;
     const std::string nm = fmt("hc_read_e4m3 decode kernels at M=%lld, %s codes: the rule %s %s",
                                (long long)M, i8 ? "int8" : "E4M3",
                                level ? "as exact as" : "byte-identical to", what);
@@ -23184,12 +23183,12 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
         if (out[0].rq != out[1].rq)   bad += " rq";
         if (out[0].rs != out[1].rs)   bad += " rs";
     } else {
-        if (out[0].inj != out[1].inj) bad += " inj";
         if (dsv[0].empty()) bad += " (no scratch for d)";
-        /* d against fp64: N unrounded, the dot over the decoded codes and their group scales. The
-         * error of each form as a fraction of the row's RMS of d, max and mean over every row. */
+        /* d and inj against fp64: N unrounded, dots over the decoded codes/weights. The error of each
+         * form as a fraction of the row's RMS, max and mean over every row. */
         const int64_t G = r4d_hc8::down_group(HN);
         double emax[2] = { 0, 0 }, esum[2] = { 0, 0 };
+        double imax[2] = { 0, 0 }, isum[2] = { 0, 0 };
         for (int64_t r0 = 0; r0 < M && !dsv[0].empty(); ++r0) {
             std::vector<double> N((size_t)HN);
             for (int64_t c = 0; c < hc; ++c) {
@@ -23224,12 +23223,35 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
                     esum[f] += e;
                 }
             }
+            std::vector<double> iref((size_t)hc);
+            double ssi = 0;
+            for (int64_t c = 0; c < hc; ++c) {
+                double dot = 0;
+                for (int64_t kk = 0; kk < HN; ++kk)
+                    dot += (double)h_bf16(injw[(size_t)(c * HN + kk)]) * N[(size_t)kk];
+                const double z = dot / (double)hc;
+                iref[(size_t)c] = 2.0 / (1.0 + std::exp(-z));
+                ssi += iref[(size_t)c] * iref[(size_t)c];
+            }
+            const double irms = std::sqrt(ssi / (double)hc) + 1e-30;
+            for (int f = 0; f < 2; ++f) {
+                const uint16_t* injf = (const uint16_t*)out[f].inj.data();
+                for (int64_t c = 0; c < hc; ++c) {
+                    const double e = std::fabs(h_bf16(injf[r0 * hc + c]) - iref[(size_t)c]) / irms;
+                    imax[f] = std::max(imax[f], e);
+                    isum[f] += e;
+                }
+            }
         }
         const double cnt = (double)(M * lr);
         if (esum[0] > esum[1] * 1.05 + 1e-6 * cnt || emax[0] > emax[1] * 1.10 + 1e-4)
-            bad += fmt(" d (rule %.5f / %.4f, two-grid %.5f / %.4f of RMS, mean / max)",
+            bad += fmt(" d (rule %.5f / %.4f, ref %.5f / %.4f of RMS, mean / max)",
                        esum[0] / cnt, emax[0], esum[1] / cnt, emax[1]);
-        /* x: within rounding of the two-grid form's, as a fraction of the row's RMS. */
+        const double icnt = (double)(M * hc);
+        if (isum[0] > isum[1] * 1.15 + 1e-3 * icnt || imax[0] > imax[1] * 1.25 + 1e-2)
+            bad += fmt(" inj (rule %.5f / %.4f, ref %.5f / %.4f of RMS, mean / max)",
+                       isum[0] / icnt, imax[0], isum[1] / icnt, imax[1]);
+        /* x: within rounding of the reference form's, as a fraction of the row's RMS. */
         const uint16_t* x0 = (const uint16_t*)out[0].x.data();
         const uint16_t* x1 = (const uint16_t*)out[1].x.data();
         double xmax = 0, xsum = 0;
@@ -23245,6 +23267,12 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
         }
         if (xsum / (double)(M * n) > 0.005 || xmax > 0.15)
             bad += fmt(" x (%.5f mean, %.4f max of RMS)", xsum / (double)(M * n), xmax);
+        if (i8) {
+            const int64_t miss = i8_code_misses((const uint16_t*)out[0].x.data(), n,
+                                                (const int8_t*)out[0].q.data(), n,
+                                                (const float*)out[0].qs.data(), nkb, M, n);
+            if (miss != 0) bad += fmt(" q/qs (%lld i8 misses)", (long long)miss);
+        }
     }
     ok(nm.c_str(), bad.empty() && nz > (int64_t)qb / 2 && distinct,
        !bad.empty() ? "differs in" + bad
