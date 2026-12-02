@@ -1210,6 +1210,9 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
 }
 
 int Engine::declare() {
+    if (!cfg_.draft_head_vocab.empty() && !std::getenv("RADIANCE_DRAFT_HEAD_VOCAB")) {
+        setenv("RADIANCE_DRAFT_HEAD_VOCAB", cfg_.draft_head_vocab.c_str(), 0);
+    }
     /* An architecture that declares no streamed ops cannot stream, so with --kv-resident set on one
      * the flag is turned off here, with the decision named, before anything is planned for it. */
     (void)rad_tools_probe(plugins_, meta_, &arch_probe_, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);

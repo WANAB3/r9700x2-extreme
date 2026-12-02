@@ -959,6 +959,11 @@ void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
  * 32), 160 MiB, over the measured. */
 extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
     if (!p || p->is_host_backend || p->unified) return 0;
+    if (const char* e = std::getenv("RADIANCE_SCRATCH_RESERVE_MIB"); e && *e) {
+        char* end = nullptr;
+        const long long mib = std::strtoll(e, &end, 10);
+        if (end != e && mib >= 0 && mib <= 4096) return (int64_t)mib * 1024LL * 1024LL;
+    }
     return (int64_t)p->n_cu * (5LL * 1024 * 1024);
 }
 

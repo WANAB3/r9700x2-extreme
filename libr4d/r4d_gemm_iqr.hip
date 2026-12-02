@@ -372,10 +372,14 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave0 = __builtin_amdgcn_readfirstlane(tid / kWave);
     Ctx c = c0;
-    c.tab = s_tab;
     uint8_t* const tr = s_tr + wave0 * kTrBytes;
-    D::stage(s_tab, c, tid, NW * kWave);
-    lds_barrier();
+    if constexpr (!D::MAD) {
+        c.tab = s_tab;
+        D::stage(s_tab, c, tid, NW * kWave);
+        lds_barrier();
+    } else {
+        c.tab = nullptr;
+    }
 
     /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
     const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;

@@ -1805,11 +1805,27 @@ int Engine::step_loop() {
                 }
                 build_cv_.notify_all();
             }
-            barrier_->arrive_and_wait(400);   /* wait for them */
+            static const int kStepSpinUs = [] {
+                const char* e = std::getenv("RADIANCE_BARRIER_SPIN_US");
+                if (e && *e) {
+                    const long v = std::strtol(e, nullptr, 10);
+                    return (int)(v < 0 ? 0 : (v > 10000 ? 10000 : v));
+                }
+                return 400;
+            }();
+            barrier_->arrive_and_wait(kStepSpinUs);   /* wait for them */
         } else {
             /* The forward pass was issued ahead and the previous step has now committed, so the
              * sampler is staged from the correct state and its chain queued behind the running
              * pass. */
+            static const int kStepSpinUs = [] {
+                const char* e = std::getenv("RADIANCE_BARRIER_SPIN_US");
+                if (e && *e) {
+                    const long v = std::strtol(e, nullptr, 10);
+                    return (int)(v < 0 ? 0 : (v > 10000 ? 10000 : v));
+                }
+                return 400;
+            }();
             bst = stage_sampler();
             {
                 std::lock_guard<std::mutex> lk(build_mu_);
@@ -1819,7 +1835,7 @@ int Engine::step_loop() {
             issue_what_.store(kIssueSampler, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);
             barrier_->arrive_and_wait();
-            barrier_->arrive_and_wait(400);
+            barrier_->arrive_and_wait(kStepSpinUs);
         }
         if (t_on) phase_mark(PH_RANKS);
 
