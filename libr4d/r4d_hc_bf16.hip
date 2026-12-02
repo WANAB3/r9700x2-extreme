@@ -1595,7 +1595,8 @@ __device__ __forceinline__ void hc_read_g_down_body(
     float* __restrict__ scaleout, float* __restrict__ part, unsigned int* __restrict__ tctr,
     long lr, long hrow, long irow, float eps, float wadd, int ntd, long rows) {
     extern __shared__ __attribute__((aligned(16))) unsigned short sN[];   /* [RG][kHcGN] */
-    __shared__ float s_red[kWaves][16][16];
+    constexpr bool kAliasRed = (RG >= 7);
+    __shared__ float s_red_buf[kAliasRed ? 1 : kWaves][16][16];
     __shared__ float s_part[kWaves][RG];
     __shared__ float s_scale[RG];
     __shared__ unsigned s_last;
@@ -1728,6 +1729,8 @@ __device__ __forceinline__ void hc_read_g_down_body(
     }
 
     /* ---- the waves' partials, summed in ascending wave order; this block's into scratch */
+    if constexpr (kAliasRed) hc_lds_barrier();
+    float (*const s_red)[16][16] = kAliasRed ? reinterpret_cast<float (*)[16][16]>(sN) : s_red_buf;
 #pragma unroll
     for (int e = 0; e < 8; ++e) s_red[wave][col][8 * hh + e] = P[e];
     hc_lds_barrier();
