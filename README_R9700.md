@@ -10,14 +10,15 @@ All measurements use the exact same model (`qwen3.8-next-flash-uncensored-iqr-v4
 
 ### End-to-End vs Stock Radiance 2.4.0
 
-| Metric | Stock Radiance 2.4.0 (`spec=3`) | Round 5 (`compute` / `fabric`) | **Round 6 (`fabric`*; `spec=9, stat=path, stop=0.78`)** | Total Gain vs Pre-mod / R5 `fabric` |
+| Metric | Stock Radiance 2.4.0 (`spec=3`) | Round 6 (`max-num-seqs=2`, `fabric`*) | **Round 7 / M1–M3 + Polish (`max-num-seqs=1, tok=4096, qres=2`)** | Total Gain vs Pre-mod / Stock |
 |---|---:|---:|---:|---:|
-| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` (`280.17` pre-mod) | `347.11` / `345.65 tok/s` | **`351.00 tok/s`** (`code 498.3 / prose 297.5 / jp 257.2`) | **`+70.83 tok/s` (+25.3%)** vs pre-mod (`+5.35` vs R5 `fabric`) |
-| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | `323.61` / `320.77 tok/s` | **`338.03 tok/s`** (`code 488.4 / prose 274.5 / jp 251.2`; 40-seed `338.15`) | **`+45.0 tok/s` (+15.4%)** vs stock (`+17.26` vs R5 `fabric`) |
-| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`541.06` stock suffix) | `594.38` / `601.17 tok/s` | **`608.59 tok/s`** (`py 607.5 / json 609.7`) | **`+67.5 tok/s`** vs stock suffix (`+7.42` vs R5 `fabric`) |
-| **16K Prefill (`16,719 tok`, warm)** | `7,988 tok/s` (`2.09 s`) | `8,111.1` / `8,085.6 tok/s` | **`8,297.6 tok/s`** (`2.02 s`; cold+warm med `8,123.0`) | **`+310 tok/s`** vs stock (`+212.0` vs R5 `fabric`) |
-| **32K Prefill (`33,331 tok`, warm)** | `7,945 tok/s` (`4.20 s`) | `8,105.5` / `8,057.4 tok/s` | **`8,249.8 tok/s`** (`4.04 s`; cold+warm `8,097.7`) | **`+305 tok/s`** vs stock (`+192.4` vs R5 `fabric`) |
-| **Added quality loss vs stock IQR-V4** | baseline | 0.00% | **0.00%** (5/5 bit-identical greedy SHAs + 33/33 ctest + `r4d_selftest` byte-identical + exact RheoSampling traversal) | Strictly lossless |
+| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` (`280.17` pre-mod) | `351.00 tok/s` (`498.3 / 297.5 / 257.2`) | **`356.29 tok/s`** (`code 507.3 / prose 301.4 / jp 260.1`) | **`+76.12 tok/s` (+27.2%)** vs pre-mod (`+69.92` vs stock) |
+| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | `338.03 tok/s` (`488.4 / 274.5 / 251.2`) | **`346.04 tok/s`** (`code 497.8 / prose 278.2 / jp 262.2`) | **`+53.0 tok/s` (+18.1%)** vs stock (`+8.01` vs R6) |
+| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`541.06` stock suffix) | `608.59 tok/s` (`py 607.5 / json 609.7`) | **`619.56 tok/s`** (`py 618.5 / json 620.6`) | **`+78.5 tok/s`** vs stock suffix (`+10.97` vs R6) |
+| **16K Prefill (`16,719 tok`)** | `7,988 tok/s` (`2.09 s`) | `8,297.6` warm (`8,123.0` med) | **`8,068.4 tok/s`** (`2.07 s` TTFT, cold+warm med) | **`+80 tok/s`** vs stock (recovers `+250 tok/s` vs `tok=2048`) |
+| **32K Prefill (`33,331 tok`)** | `7,945 tok/s` (`4.20 s`) | `8,249.8` warm (`8,097.7` cold+warm) | **`8,050.5 tok/s`** (`4.14 s` TTFT) | **`+106 tok/s`** vs stock (recovers `+227 tok/s` vs `tok=2048`) |
+| **Cold Boot Req #1 / Post-32K Prefill Decode (`code`)** | — | — | **`393.21 / 395.35 tok/s`** | Instant startup loan prefill + 250 ms post-prefill recovery |
+| **Added quality loss vs stock IQR-V4** | baseline | 0.00% | **0.00%** (5/5 bit-identical greedy SHAs + `r4d_selftest` byte-identical + exact RheoSampling traversal) | Strictly lossless |
 
 > *Round 6 live A/B numbers were measured on `--gpu-mode fabric` (300 W PPT-limited by locked clocks); switching back to `--gpu-mode compute` adds another ~`+1.5..+2.8 tok/s` decode and `+25..+48 tok/s` prefill on top.*
 
@@ -124,6 +125,20 @@ Every change in this branch is modular, configurable, and passes `r4d_selftest` 
     - Enabled via `RADIANCE_DRAFT_HEAD_VOCAB=<N0[,N1]>|bal:<N_per_rank>` (off by default). Trims the 2-bit MTP draft head matvec to the hot vocabulary slice while preserving exact full-vocab target verification (`--draft-coupling on`).
     - On 10-seed `T=0.6` A/B testing, `102400,16384` boosted English (`prose +8.9 tok/s`, `code +6.8 tok/s`) while lowering Japanese (`-11.1 tok/s`) because JP tokens sit higher in Qwen's 248K vocab. Kept **OFF by default** for mixed JP+EN serving; recommended as an opt-in booster for English/code-only deployments.
 
+
+### Round 7 (M1–M3 + Final Lossless Polish, `max-num-seqs=1, max-num-batched-tokens=4096`)
+
+17. **Draft-head expert pinning, word-handshake AR, and `hc_up_w128_body` (M1, `6b6db781`)** (`core/place/{planner,mover}.cpp`, `libr4d/r4d_ar_seq.h`, `libr4d/r4d_hc_bf16.hip`, `libr4d/r4d_rowtopk_bf16.hip`)
+    - Pins all `512/512` `blk.48` draft-head routed experts in VRAM (`0` off-device), adds `r4d_ar_word_handshake_w` and `hc_up_w128_body` for `M <= 8` decode.
+18. **Zero-sync Dekker `RankBarrier`, tape burst coalescing, and RheoSampling tree tuning (M2, `da4872b1`)** (`core/runtime/{rank_barrier.*,ctx.cpp,issue.cpp}`, `core/device/aql.cpp`, `core/engine.cpp`, `core/engine_draft.cpp`)
+    - Dekker `seq_cst` spin `RankBarrier`, `Ctx::play_pass` `wtab_dirty_` + 1-play coalescing, `KVManager::follow()` `loan_tokens()` fast path, `PlayRun::end()`, and tuned `RADIANCE_MTP_TREE="rheo:w=2,b=8,d=2,bq=0.20,fq=0.55"`.
+19. **B=1 kernel/AR overlap & GQA-12 tree/i8 / GDN f16 wiring (M3, `33ed139f`)** (`libr4d/r4d_ar_hc.h`, `libr4d/r4d_ar_oneshot_2rank_exact.hip`, `libr4d/r4d_attn_paged_gqa8.hip`, `libr4d/r4d_moe_iqr.hip`, `libr4d/r4d_rows.cpp`, `arch/common/rad_block_mtp_hc.h`)
+    - `KU=10` gather+AR overlap, inline `r4d_ar_seq_take`, `moe_iqr` tail guard, and `M <= 16` GQA-12 tree decode + `i8` / `state=f16` plumbing.
+20. **Final lossless polish & VRAM/config audit (HEAD)** (`libr4d/r4d_gemm_iqr.hip`, `core/engine.cpp`, `core/engine_bringup.cpp`, `core/device/dispatch.cpp`, `configs/r9700-x2-flashnext-lossless.yaml`)
+    - Skips redundant `D::stage` + `lds_barrier()` for `D::MAD` (`TrellisMad`) in `iqr_m16_kernel` (`~8.7%` of B=1 GPU time; verified bit-exact by `r4d_selftest --case gemm_iqr_nt_m64` and `gemm_iqr_gated`, `0` scalar-audit violations).
+    - Wires `RADIANCE_BARRIER_SPIN_US` into `Engine::step_loop()`, propagates `--draft-head-vocab` before `Engine::declare()`, and adds opt-in `RADIANCE_SCRATCH_RESERVE_MIB`.
+    - Restores `max-num-batched-tokens: 4096` (extra 455 MiB activation arena is 100% lent back to experts during decode, gaining `+1.7..+2.3 tok/s` decode and `+227..+250 tok/s` prefill over `2048`) and sets `memory.queue-reserve: 2` for single-model serving.
+
 ## Environment Variables (Round 4 Controls)
 
 | Variable | Default | Description |
@@ -189,6 +204,14 @@ The following ideas were benchmarked and intentionally **reverted** or **kept of
 - Fused `attn_paged_gate_had_quant` *without* `r4dchain`: lost `-3.6 to -5.2 tok/s` until `r4dchain_attn_splitkv_combine[_vec]_gq` was added.
 - Fused routed `moe_gemm_iqr_mod4_gated` (8w / 16w) & shared-expert `gemm_i8a8_gated_m16`, `gemm_nt_q_multi`, host `-march=native -mtune=znver5`, `RADIANCE_HOST_SPIN_US=300`, `weight-prefetch: off` (`-17.1 tok/s`).
 
+- **Round 7 verified rejections** (clean KLD vs `seq=1, tok=2048` exact reference + live `r6_bench.py` A/B):
+  - `kv-cache-dtype: i8`: `95.34%` Top-1 (`KLD 0.01804`, `2/5` SHA), identical short-context decode expert residency (`492.5/513` vs `492.1/513` because `bf16` already lends unused KV VRAM to experts), and lower MTP acceptance (`-25.3 tok/s` greedy, `-6.0 tok/s` prod20).
+  - `state-cache-dtype: f16`: cuts GDN cycle by `-150..-218 µs/step` (`edit_g +8.2 tok/s`), but is lossy during decode (`3/5` greedy SHA, `-2.5 tok/s` greedy).
+  - `tp-wire: wht6` (`min-kb=0`): genuine `5.45%` Top-1 loss (`94.55%`, `KLD 0.02428`).
+  - Bilingual `RADIANCE_DRAFT_HEAD_VOCAB` shortlists (`65536,65536`, `bal:65536`, `bal:49152` + corpus): trimming 47–60% of Qwen3.8's 248K vocab hurts MTP acceptance (`-11.8..-17.1 tok/s` greedy, `-5.6..-10.9 tok/s` prod20, `3/5..4/5` SHA) far more than Infinity Cache cycle savings.
+  - Selective Hessian `u3` `ffn_gate_up_exps` requantization (M5-A 4-layer probe L40–L43): even at `98.24%` clean Top-1 (`KLD 0.00288`, `PPL ratio 0.99964`), untouched `blk.48` MTP draft-vs-target acceptance drops faster than the `-37..-130 µs/step` cycle gain (`-18.6 tok/s` greedy, `-1.9 tok/s` prod20, `3/5` SHA).
+  - `max-num-batched-tokens: 2048` (vs `4096` + `prefill-span: 2`) and `prefill-span: 1` at `4096`: both regress decode and prefill (`-1.6..-3.6 tok/s` greedy, `-200..-240 tok/s` prefill).
+
 ## Quick Start for 2× R9700 Owners
 
 ```bash
@@ -206,7 +229,7 @@ sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
 export RADIANCE_API_KEY="change-me"
 export HIP_VISIBLE_DEVICES=0,1
 export RADIANCE_HOME="$PWD/build/radiance_home"
-export RADIANCE_MTP_TREE=1
+export RADIANCE_MTP_TREE="rheo:w=2,b=8,d=2,bq=0.20,fq=0.55"
 # Optional English/code-only booster (leave unset for mixed JP+EN):
 # export RADIANCE_DRAFT_HEAD_VOCAB="102400,16384"
 ./build/bin/radiance --config configs/r9700-x2-flashnext-lossless.yaml

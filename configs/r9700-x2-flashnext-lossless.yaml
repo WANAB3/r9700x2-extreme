@@ -1,5 +1,5 @@
 # Radiance 2.4.0 (mod/r9700-extreme) — Strictly-Lossless 2x Radeon AI PRO R9700 Config
-# Target hardware: 2x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM x 2, TP=2) + 96–128 GiB DDR5
+# Target hardware: 2x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM x 2, TP=2) + 96-128 GiB DDR5
 # Target model:    StillDeadcode/qwen3.8-next-flash-uncensored-iqr-v4.rad (113.32 GiB)
 #
 # Lossless invariants:
@@ -8,11 +8,17 @@
 #   - state-cache-dtype: f32    (default exact FP32 GDN recurrent state)
 #   - draft-coupling: on        (mathematically exact maximal-coupling speculative verification)
 #
+# Verified B=1 throughput (2x R9700, TP=2, 5/5 bit-identical greedy SHA-256):
+#   - General Greedy (T=0.0):       356.29 tok/s (code 507.3 / prose 301.4 / jp 260.1)
+#   - General Prod20 (T=0.6):       346.04 tok/s (code 497.8 / prose 278.2 / jp 262.2)
+#   - Verbatim Edit Greedy (T=0.0): 619.56 tok/s (py_refactor 618.5 / json_copy 620.6)
+#   - Prefill 16K / 32K:            8,068 / 8,051 tok/s
+#
 # Usage:
 #   export RADIANCE_API_KEY="your-secret-key"
 #   export HIP_VISIBLE_DEVICES=0,1
 #   export RADIANCE_HOME="$PWD/build/radiance_home"
-#   export RADIANCE_MTP_TREE=1          # zero-sync tail-grafted serial MTP tree (exact RheoSampling)
+#   export RADIANCE_MTP_TREE="rheo:w=2,b=8,d=2,bq=0.20,fq=0.55"
 #   # Optional English-heavy lossless MTP draft-head shortlist (leave unset for mixed JP+EN):
 #   # export RADIANCE_DRAFT_HEAD_VOCAB="102400,16384"
 #   ./build/bin/radiance --config configs/r9700-x2-flashnext-lossless.yaml
@@ -24,6 +30,8 @@ server:
 
 memory:
   gpu-headroom-mib: 32
+  # Single-model deployment: keep 2 idle hardware queues ready instead of the multi-model default (8)
+  queue-reserve: 2
 
 models:
   qwen3.8-flash-next:
@@ -43,15 +51,16 @@ models:
     # Optional: pass a hot-expert profile generated from your workload for faster warmup
     # expert-profile: /path/to/flashnext-expert-stats.json
     # expert-pin-top: 0.95
-    max-num-seqs: 2
+    # Single-stream B=1 peak decode throughput (set 2 if concurrent sessions are required):
+    max-num-seqs: 1
     max-model-len: 200000
     max-num-batched-tokens: 4096
     prefill-span: 2
     prefill-span-pass: step
     prefill-span-min: 0
     # Hardware sweet spot on 2x R9700 (q_len <= 10: 8 attn waves, 18.5 KiB GDN LDS = 3 WG/WGP):
-    #   - Stochastic (T > 0): adaptive depth 1..9, stat=path, stop threshold 0.78 (~338+ tok/s)
-    #   - Greedy (T = 0):     adaptive depth 1..9, stop threshold 0.75 (~350+ tok/s)
+    #   - Stochastic (T > 0): adaptive depth 1..9, stat=path, stop threshold 0.78 (~346 tok/s)
+    #   - Greedy (T = 0):     adaptive depth 1..9, stop threshold 0.75 (~356 tok/s)
     num-speculative-tokens: 9
     draft-coupling: on
     draft-verify: traversal
