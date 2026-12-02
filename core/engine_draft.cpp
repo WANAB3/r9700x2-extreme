@@ -323,45 +323,42 @@ bool Engine::serial_drafting() const {
 
 /* One advance on every rank against the scheduler's latest build, over its first `rows` rows
  * when given, else all. */
-int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
-    for (size_t i = 0; i < ranks_.size(); ++i) {
-        Rank& rk = *ranks_[i];
-        AdvanceArgs a = sched_.advance_args((int)i);
-        if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
-        a.mode  = mode;
-        a.round = round;
-        a.st    = rk.step_slots;
-        a.eog   = rk.eog;
-        a.n_eog = rk.n_eog;
-        if (from_proposal) {
-            /* This rank's own handle: a buffer handle indexes the program that declared it, and a
-             * plugin may declare a different buffer list on each rank (DeepSeek-V4.1's drafter
-             * source rows exist on its attention ranks only), so rank 0's handle can name another
-             * buffer here, and an attention-zero rank would verify garbage proposals at positions
-             * of its own while the other ranks verify the head's. */
-            const RadDrafterDecl& dd = rk.program.drafter;
-            a.src = static_cast<const int32_t*>(dd.proposal ? rk.ctx.buf_ptr(dd.proposal)
-                                                            : rk.ctx.buf_ptr(rk.tok_buf));
-            a.src_pitch = (dd.proposal && dd.proposal_pitch > 0) ? dd.proposal_pitch : 1;
-            /* A tree drafter's parents, at the proposal's pitch (rad_drafter_tree). */
-            if (tree_ && mode == ADV_BTAKE) {
-                const rad_buf par = rk.program.drafter_parents;
-                a.par = static_cast<const int32_t*>(par ? rk.ctx.buf_ptr(par) : nullptr);
-                if (!a.par) {
-                    RAD_ERR("drafter '%s': rank %zu has no parents buffer", drafter_.name, i);
-                    return RAD_E_STATE;
-                }
+int Engine::advance_rank(int rank, int mode, int round, bool from_proposal, int rows) {
+    Rank& rk = *ranks_[(size_t)rank];
+    AdvanceArgs a = sched_.advance_args(rank);
+    if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
+    a.mode  = mode;
+    a.round = round;
+    a.st    = rk.step_slots;
+    a.eog   = rk.eog;
+    a.n_eog = rk.n_eog;
+    if (from_proposal) {
+        const RadDrafterDecl& dd = rk.program.drafter;
+        a.src = static_cast<const int32_t*>(dd.proposal ? rk.ctx.buf_ptr(dd.proposal)
+                                                        : rk.ctx.buf_ptr(rk.tok_buf));
+        a.src_pitch = (dd.proposal && dd.proposal_pitch > 0) ? dd.proposal_pitch : 1;
+        if (tree_ && mode == ADV_BTAKE) {
+            const rad_buf par = rk.program.drafter_parents;
+            a.par = static_cast<const int32_t*>(par ? rk.ctx.buf_ptr(par) : nullptr);
+            if (!a.par) {
+                RAD_ERR("drafter '%s': rank %d has no parents buffer", drafter_.name, rank);
+                return RAD_E_STATE;
             }
-        } else {
-            a.src = static_cast<const int32_t*>(rk.ctx.buf_ptr(rk.tok_buf));
         }
-        if (!a.src || !a.st) {
-            RAD_ERR("drafter '%s': rank %zu has no %s to advance from", drafter_.name, i,
-                    a.st ? "proposal buffer" : "step state");
-            return RAD_E_STATE;
-        }
-        RAD_TRY(step_advance(a, rk.ctx.stream()));
+    } else {
+        a.src = static_cast<const int32_t*>(rk.ctx.buf_ptr(rk.tok_buf));
     }
+    if (!a.src || !a.st) {
+        RAD_ERR("drafter '%s': rank %d has no %s to advance from", drafter_.name, rank,
+                a.st ? "proposal buffer" : "step state");
+        return RAD_E_STATE;
+    }
+    return step_advance(a, rk.ctx.stream());
+}
+
+int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
+    for (size_t i = 0; i < ranks_.size(); ++i)
+        RAD_TRY(advance_rank((int)i, mode, round, from_proposal, rows));
     return RAD_OK;
 }
 
@@ -815,6 +812,13 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         depth_load_step_ = depth_cfg_.load && n >= depth_cfg_.load_from;
     }
 
+    static const int kMainSpinUs = [] {
+        const char* e = std::getenv("RADIANCE_BARRIER_SPIN_US");
+        if (e && *e) return std::max(0, (int)std::strtol(e, nullptr, 10));
+        return 400;
+    }();
+    draft_burst_.store(n > 0, std::memory_order_release);
+
     /* Pass 0, then rounds 2..rounds: round 1 has no pass of its own. */
     for (int rd = 0; rd <= rounds; rd += rd == 0 ? 2 : 1) {
         if (rd > 0 && n <= 0) break;
@@ -850,29 +854,31 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
             RAD_ERR("'%s' history-only calibration cannot reserve draft proposals", drafter_.name);
             return RAD_E_STATE;
         }
-        RAD_TRY(advance_all(rd == 0 ? ADV_HIST : ADV_ROUND, rd, rd > 0));
         const auto tB = std::chrono::steady_clock::now();
 
-        /* Greedy, not the request's sampler: the target verifies against its own draw
-         * (core/sample/accept.h), so sampling a draft would spend the request's RNG stream and
-         * lower acceptance. A head with its own proposal buffer samples nothing (a zero-row
-         * chain). */
-        for (auto& rk : ranks_) {
-            int s = rk->sampler.build_greedy(drafter_.proposal ? 0 : drafted);
-            if (s < 0) {
-                RAD_ERR("drafter '%s': build_greedy: %s", drafter_.name, rad_strerror(s));
-                return s;
-            }
-        }
+        const int done_this = rd > 0 ? rd : (drafted > 0 ? 1 : 0);
+        const bool want_rb = adepth && done_this > 0 &&
+            done_this <= (int)RAD_MTP_COUPLE_MAX_ROUNDS && done_this <= (int)couple_planes_ &&
+            !depth_issued_[done_this - 1] &&
+            (done_this <= draft_depth_need(depth_cfg_, rounds) ||
+             (depth_load_step_ && depth_cfg_.late));
+
+        draft_adv_mode_  = rd == 0 ? ADV_HIST : ADV_ROUND;
+        draft_adv_round_ = rd;
+        draft_from_prop_ = rd > 0;
+        draft_adv_rows_  = -1;
+        draft_greedy_n_  = drafter_.proposal ? 0 : drafted;
+        draft_rb_round_  = want_rb ? done_this : 0;
+        draft_rb_n_      = n;
 
         const auto tC = std::chrono::steady_clock::now();
-        issue_what_.store(kIssueAll, std::memory_order_release);
+        issue_what_.store(kIssueDraftPass, std::memory_order_release);
         step_batch_.store(db, std::memory_order_release);
-        /* Timed separately: the first crossing releases the parked ranks (the wake), the second
-         * waits for them to finish issuing (the issue). */
-        barrier_->arrive_and_wait();
+        /* Timed separately: the first crossing releases the ranks, the second waits for them to
+         * advance + build_greedy + issue + depth_readback in parallel. */
+        barrier_->arrive_and_wait(kMainSpinUs);
         const auto tC2 = std::chrono::steady_clock::now();
-        barrier_->arrive_and_wait();
+        barrier_->arrive_and_wait(kMainSpinUs);
         const auto tD = std::chrono::steady_clock::now();
 
         int st = step_status_.load(std::memory_order_acquire);
@@ -894,13 +900,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         }
         if (rd > 0) serial_done_ = rd;
         else if (drafted > 0) serial_done_ = 1;
-        /* This round's states to the host, when a later round's decision reads them. */
-        /* The late choice reads every round but the last. */
-        if (adepth && serial_done_ == (rd > 0 ? rd : 1) &&
-            !depth_issued_[serial_done_ - 1] &&
-            (serial_done_ <= draft_depth_need(depth_cfg_, rounds) ||
-             (depth_load_step_ && depth_cfg_.late)))
-            RAD_TRY(depth_readback_issue(serial_done_, n));
+        if (want_rb) depth_issued_[done_this - 1] = true;
     }
     if (serial_done_ <= 0 || n <= 0) return RAD_OK;
     /* The late choice (--draft-depth-load-late): every row's verified prefix again, from the

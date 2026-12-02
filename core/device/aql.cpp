@@ -1462,7 +1462,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
  * as in dispatch(), since its acquire scope depends on host writes since recording. Argument
  * blocks were placed when the tape was made, so no fence precedes the header. Ring
  * before a reserve that would wait: the packet processor only takes announced packets. */
-constexpr int kPlayRing = 64;
+constexpr int kPlayRing = 128;
 
 /* Where this thread's plays last left each queue. If a queue has moved since, it holds packets
  * no recording saw (a weight-table patch or mover wait between played stretches, another thread's
@@ -1482,7 +1482,7 @@ struct PlayStamp {
 };
 
 struct PlayRun {
-    const Tape* tape = nullptr;   /* the tape played, for a chained record's argument bytes */
+    Tape*    tape = nullptr;      /* the tape played, for a chained record's argument bytes */
     Stream*  s = nullptr;
     uint64_t next = 0;        /* the write index after the last packet written */
     int      unrung = 0;
@@ -1500,6 +1500,13 @@ struct PlayRun {
     void end() {
         if (!s) return;
         ring();
+        if (tape && s->wr > 0) {
+            const uint64_t last_idx = s->wr - 1;
+            bool found = false;
+            for (auto& l : tape->last)
+                if (l.first == s->id) { l.second = last_idx; found = true; break; }
+            if (!found) tape->last.emplace_back(s->id, last_idx);
+        }
         int i = 0, empty = -1;
         while (i < kPlayLeft && t_left[i].q != s->id) {
             if (t_left[i].q == UINT32_MAX && empty < 0) empty = i;
@@ -2720,10 +2727,6 @@ int a_tape_play(RadTape rt, int from, int to) {
                 break;
             }
             if (sp) stamp.note(r, i, ps);
-            bool found = false;
-            for (auto& l : t->last)
-                if (l.first == r.s->id) { l.second = idx; found = true; break; }
-            if (!found) t->last.emplace_back(r.s->id, idx);
             if (g) {
                 /* Ring before the event names the signal, as a_event_record does, since another
                  * queue may wait on it next. The event lock is taken with no queue held. */

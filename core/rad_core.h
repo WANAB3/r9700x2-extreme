@@ -1279,6 +1279,9 @@ struct Config {
     /* The head's own rounds when --draft-suffix raised `n_spec` (the verify window) past them; 0 =
      * `n_spec` (set by the engine, not a flag). */
     int         n_spec_head = 0;
+    /* --draft-head-vocab SPEC: optional 2-bit MTP draft-head hot-vocab shortlist (e.g. "81920,65536"
+     * or "bal:98304"); overridden by RADIANCE_DRAFT_HEAD_VOCAB when set. */
+    std::string draft_head_vocab;
 
     /* ---------------- KL DIVERGENCE AGAINST A REFERENCE (core/kld.h) ----------------
      *

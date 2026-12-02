@@ -12,6 +12,7 @@
 #pragma once
 #include "../rad_core.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 
@@ -19,26 +20,26 @@ namespace rad {
 
 class RankBarrier {
 public:
-    explicit RankBarrier(int n_ranks) : n_(n_ranks < 1 ? 1 : n_ranks), waiting_(0), gen_(0) {}
+    explicit RankBarrier(int n_ranks) : n_(n_ranks < 1 ? 1 : n_ranks) {}
 
     RankBarrier(const RankBarrier&) = delete;
     RankBarrier& operator=(const RankBarrier&) = delete;
 
-    void arrive_and_wait();
+    void arrive_and_wait(int spin_us = 0);
 
     /* Release everyone regardless of how many have arrived, and make every later arrival return
      * at once. Called on shutdown and on a device fault, so ranks are not left parked on a barrier
      * an exited rank can no longer complete; the engine must be able to exit (spec §17). */
     void abort();
 
-
 private:
     std::mutex              m_;
     std::condition_variable cv_;
     int                     n_;
-    int                     waiting_;
-    uint64_t                gen_;
-    bool                    aborted_ = false;
+    std::atomic<int>        waiting_{0};
+    std::atomic<uint64_t>   gen_{0};
+    std::atomic<int>        sleepers_{0};
+    std::atomic<bool>       aborted_{false};
 };
 
 }  /* namespace rad */

@@ -537,6 +537,7 @@ private:
     void*   wtab_host_ = nullptr;
     void*   wtab_dev_ = nullptr;
     int64_t wtab_bytes_ = 0, wtab_used_ = 0;
+    int32_t wtab_dirty_ = 0;
     /* Which tables hold a weight, as a linked list per weight: `wmemb_head_[w]` indexes `wmemb_`,
      * -1 means none. Two ops may share a run, so a weight can be in several tables. */
     struct WMemb { int32_t slot, entry, next; };
@@ -632,6 +633,8 @@ private:
         int64_t  plays = 0;
         uint64_t used = 0;
         int32_t  dispatches = 0, unordered = 0;   /* its kernels, and those haz_mark left unordered */
+        int32_t  total_rec = 0;
+        bool     pure_play_route = false;
     };
     /* The byte ranges each device op of a recorded pass reads and writes, so haz_mark can leave
      * dispatches that depend on nothing still running without the barrier bit. Otherwise the

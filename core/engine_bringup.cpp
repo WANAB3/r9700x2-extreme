@@ -5439,6 +5439,7 @@ void Engine::clear_draft_head_shortlist() {
 
 void Engine::init_draft_head_shortlist() {
     const char* env = std::getenv("RADIANCE_DRAFT_HEAD_VOCAB");
+    if ((!env || !*env) && !cfg_.draft_head_vocab.empty()) env = cfg_.draft_head_vocab.c_str();
     if (!env || !*env || !reg_ || !vocab_ || !vocab_->ready() || ranks_.empty()) return;
 
     const bool balanced = (std::strncmp(env, "bal:", 4) == 0);
@@ -5475,11 +5476,12 @@ void Engine::init_draft_head_shortlist() {
     const int32_t n_vocab_tok = vocab_->n_tokens();
 
     auto decode_utf8 = [](const std::string& str, bool& all_ascii, bool& has_kana,
-                          bool& has_cjk, int& n_cp) {
-        all_ascii = true;
-        has_kana  = false;
-        has_cjk   = false;
-        n_cp      = 0;
+                          bool& has_cjk, bool& other_script, int& n_cp) {
+        all_ascii    = true;
+        has_kana     = false;
+        has_cjk      = false;
+        other_script = false;
+        n_cp         = 0;
         const unsigned char* b = reinterpret_cast<const unsigned char*>(str.data());
         const size_t len = str.size();
         size_t i = 0;
@@ -5506,13 +5508,54 @@ void Engine::init_draft_head_shortlist() {
                 }
             }
             ++n_cp;
-            if ((cp >= 0x3000u && cp <= 0x30FFu) || (cp >= 0xFF00u && cp <= 0xFFEFu) ||
-                (cp >= 0x2000u && cp <= 0x27FFu))
+            if ((cp >= 0x3000u && cp <= 0x30FFu) || (cp >= 0xFF65u && cp <= 0xFF9Fu))
                 has_kana = true;
             if ((cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu))
                 has_cjk = true;
+            if ((cp >= 0x0400u && cp <= 0x04FFu) || (cp >= 0x0600u && cp <= 0x06FFu) ||
+                (cp >= 0x0900u && cp <= 0x0EFFu) || (cp >= 0x1100u && cp <= 0x11FFu) ||
+                (cp >= 0xAC00u && cp <= 0xD7AFu))
+                other_script = true;
         }
     };
+
+    /* Optional corpus frequency table (RADIANCE_DRAFT_HEAD_CORPUS: .i32 token stream or text/jsonl). */
+    std::vector<uint32_t> corpus_freq;
+    if (const char* cp = std::getenv("RADIANCE_DRAFT_HEAD_CORPUS"); cp && *cp) {
+        FILE* cf = std::fopen(cp, "rb");
+        if (cf) {
+            corpus_freq.assign((size_t)n_vocab_tok, 0u);
+            const size_t plen = std::strlen(cp);
+            if (plen >= 4 && std::strcmp(cp + plen - 4, ".i32") == 0) {
+                int32_t buf[4096];
+                size_t got = 0;
+                while ((got = std::fread(buf, sizeof(int32_t), 4096, cf)) > 0) {
+                    for (size_t k = 0; k < got; ++k) {
+                        const int32_t tid = buf[k];
+                        if (tid >= 0 && tid < n_vocab_tok && corpus_freq[(size_t)tid] < UINT32_MAX)
+                            ++corpus_freq[(size_t)tid];
+                    }
+                }
+            } else {
+                std::fseek(cf, 0, SEEK_END);
+                const long sz = std::ftell(cf);
+                std::fseek(cf, 0, SEEK_SET);
+                if (sz > 0 && sz < (64L << 20)) {
+                    std::string txt((size_t)sz, '\0');
+                    if (std::fread(txt.data(), 1, (size_t)sz, cf) == (size_t)sz) {
+                        std::vector<int32_t> ids;
+                        if (tok.encode(txt, ids, false, false) == RAD_OK) {
+                            for (int32_t tid : ids) {
+                                if (tid >= 0 && tid < n_vocab_tok && corpus_freq[(size_t)tid] < UINT32_MAX)
+                                    ++corpus_freq[(size_t)tid];
+                            }
+                        }
+                    }
+                }
+            }
+            std::fclose(cf);
+        }
+    }
 
     if (balanced && ranks_.size() == 2) {
         using PrebuiltFn = int (*)(int, const void*, const void*,
@@ -5565,33 +5608,37 @@ void Engine::init_draft_head_shortlist() {
                     struct ScoredG { uint64_t key; int32_t gid; };
                     std::vector<ScoredG> scored;
                     scored.reserve((size_t)total_V);
-                    uint32_t r0_en_ord = 0, cjk_ord = 0, r1_asc_ord = 0, other_ord = 0;
+                    uint32_t r0_en_ord = 0, r1_en_ord = 0, cjk_1_ord = 0, cjk_m_ord = 0, other_ord = 0;
                     for (int32_t gid = 0; gid < (int32_t)total_V; ++gid) {
                         uint32_t tier = 6, sub = (uint32_t)gid;
                         if (gid < n_vocab_tok) {
                             const uint8_t ty = vocab_->type(gid);
+                            const uint32_t freq = !corpus_freq.empty() ? corpus_freq[(size_t)gid] : 0u;
                             if (ty == RAD_TT_CONTROL || ty == RAD_TT_USER_DEFINED || vocab_->is_eog(gid)) {
                                 tier = 0; sub = (uint32_t)gid;
                             } else if (gid < 256 || vocab_->token_byte(gid) >= 0) {
                                 tier = 1; sub = (uint32_t)gid;
+                            } else if (freq > 0) {
+                                tier = 2; sub = UINT32_MAX - freq;
                             } else {
                                 const std::string piece = tok.piece(gid, false);
-                                bool all_ascii = true, has_kana = false, has_cjk = false;
+                                bool all_ascii = true, has_kana = false, has_cjk = false, other_script = false;
                                 int n_cp = 0;
-                                decode_utf8(piece, all_ascii, has_kana, has_cjk, n_cp);
+                                decode_utf8(piece, all_ascii, has_kana, has_cjk, other_script, n_cp);
                                 if (has_kana) {
-                                    tier = 2; sub = (uint32_t)gid;
-                                } else if (has_cjk && n_cp == 1) {
                                     tier = 3; sub = (uint32_t)gid;
-                                } else if (has_cjk && gid >= 245000) {
-                                    tier = 3; sub = 0x100000u + (uint32_t)gid;
-                                } else if (gid < full_N && !has_cjk) {
-                                    /* All rank-0 English/code/typography tokens in BPE merge order. */
-                                    tier = 4; sub = r0_en_ord++;
-                                } else if (has_cjk) {
-                                    tier = 5; sub = cjk_ord++;
                                 } else if (all_ascii) {
-                                    tier = 5; sub = 0x100000u + r1_asc_ord++;
+                                    /* Bilingual 5:1 EN/code priority (r0 BPE 4x, r1 expanded 1x) vs CJK. */
+                                    tier = 4;
+                                    if (gid < full_N) sub = (r0_en_ord++) * 2u;
+                                    else              sub = (r1_en_ord++) * 8u + 5u;
+                                } else if (has_cjk && n_cp == 1) {
+                                    tier = 4; sub = (cjk_1_ord++) * 12u + 3u;
+                                } else if (has_cjk) {
+                                    const uint32_t o = (gid >= 245000) ? ((uint32_t)(gid - 245000)) : (2500u + cjk_m_ord++);
+                                    tier = 4; sub = o * 16u + 7u;
+                                } else if (!other_script) {
+                                    tier = 5; sub = other_ord++;
                                 } else {
                                     tier = 6; sub = other_ord++;
                                 }
@@ -5724,7 +5771,7 @@ void Engine::init_draft_head_shortlist() {
         struct Scored { uint64_t key; int32_t loc; };
         std::vector<Scored> scored;
         scored.reserve((size_t)full_N);
-        uint32_t ascii_ord = 0, cjk_ord = 0, other_ord = 0;
+        uint32_t ascii_ord = 0, cjk1_ord = 0, cjkm_ord = 0, other_ord = 0;
         const bool is_rank0 = (vocab_off == 0);
         for (int32_t loc = 0; loc < (int32_t)full_N; ++loc) {
             const int32_t gid = (int32_t)(vocab_off + loc);
@@ -5732,36 +5779,35 @@ void Engine::init_draft_head_shortlist() {
             uint32_t sub  = (uint32_t)loc;
             if (gid >= 0 && gid < n_vocab_tok) {
                 const uint8_t ty = vocab_->type(gid);
+                const uint32_t freq = !corpus_freq.empty() ? corpus_freq[(size_t)gid] : 0u;
                 if (ty == RAD_TT_CONTROL || ty == RAD_TT_USER_DEFINED || vocab_->is_eog(gid)) {
                     tier = 0; sub = (uint32_t)loc;
                 } else if (gid < 256 || vocab_->token_byte(gid) >= 0) {
                     tier = 1; sub = (uint32_t)loc;
+                } else if (freq > 0) {
+                    tier = 2; sub = UINT32_MAX - freq;
                 } else {
                     const std::string piece = tok.piece(gid, false);
-                    bool all_ascii = true, has_kana = false, has_cjk = false;
+                    bool all_ascii = true, has_kana = false, has_cjk = false, other_script = false;
                     int n_cp = 0;
-                    decode_utf8(piece, all_ascii, has_kana, has_cjk, n_cp);
+                    decode_utf8(piece, all_ascii, has_kana, has_cjk, other_script, n_cp);
                     if (has_kana) {
-                        tier = 2; sub = (uint32_t)loc;
-                    } else if (has_cjk && n_cp == 1) {
                         tier = 3; sub = (uint32_t)loc;
-                    } else if (!is_rank0 && has_cjk && gid >= 245000) {
-                        /* Qwen3.8 places Japanese 2-char Kanji compounds at the high end of rank 1. */
-                        tier = 3; sub = 0x100000u + (uint32_t)loc;
-                    } else if (is_rank0 && !has_cjk) {
-                        /* On rank 0 keep all English/code/typography BPE tokens in merge order first. */
-                        tier = 4; sub = ascii_ord++;
-                    } else if (has_cjk) {
-                        tier = is_rank0 ? 5 : 4;
-                        sub = cjk_ord++;
                     } else if (all_ascii) {
-                        tier = 4; sub = 0x100000u + ascii_ord++;
-                    } else {
+                        tier = 4; sub = (ascii_ord++) * 2u;
+                    } else if (has_cjk && n_cp == 1) {
+                        tier = 4; sub = (cjk1_ord++) * 12u + 3u;
+                    } else if (has_cjk) {
+                        const uint32_t o = (!is_rank0 && gid >= 245000) ? (uint32_t)(gid - 245000) : (2500u + cjkm_ord++);
+                        tier = 4; sub = o * 16u + 7u;
+                    } else if (!other_script) {
                         tier = 5; sub = other_ord++;
+                    } else {
+                        tier = 6; sub = other_ord++;
                     }
                 }
             } else {
-                tier = 6; sub = (uint32_t)loc;
+                tier = 7; sub = (uint32_t)loc;
             }
             scored.push_back({((uint64_t)tier << 32) | (uint64_t)sub, loc});
         }

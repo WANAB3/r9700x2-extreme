@@ -522,8 +522,16 @@ private:
      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
      * release must set it; a stale value would make a draft pass issue only its sampler. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2 };
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueDraftPass = 3, kIssueModelAdv = 4 };
     std::atomic<int>              issue_what_{kIssueAll};
+    std::atomic<bool>             draft_burst_{false};
+    int                           draft_adv_mode_ = 0;
+    int                           draft_adv_round_ = 0;
+    bool                          draft_from_prop_ = false;
+    int                           draft_adv_rows_ = -1;
+    int                           draft_greedy_n_ = 0;
+    int                           draft_rb_round_ = 0;
+    int                           draft_rb_n_ = 0;
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
     /* The error the step loop ended on; RAD_OK while running or after a clean stop. Written once
@@ -732,6 +740,7 @@ private:
      * before the step or pass that first reads them. */
     void clear_fresh_states();
     bool serial_drafting() const;
+    int  advance_rank(int rank, int mode, int round, bool from_proposal, int rows = -1);
     int  advance_all(int mode, int round, bool from_proposal, int rows = -1);
     int  issue_serial_drafter(int step, StepOut& so);
     /* The next step's forward pass, issued before this one is read back; null when the scheduler

@@ -362,6 +362,7 @@ static const Flag g_flags[] = {
     { "--draft-suffix-min-score", "D",  "cut the suffix chain where its path score (the product of the\n"
                                         "follower frequencies along it, SuffixDecoding's D) falls under D\n"
                                         "(default 0.3)" },
+    { "--draft-head-vocab",   "SPEC",   "2-bit MTP draft-head shortlist spec (e.g. \"81920,65536\" or \"bal:98304\")" },
     { "--draft-model",        "PATH",   "NOT IMPLEMENTED -- merge the drafter at convert time" },
 
     { "--host",               "ADDR",   "listen address" },
@@ -1235,6 +1236,10 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->draft_suffix_min_score = (float)d;
         }
+        else if (S("--draft-head-vocab")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->draft_head_vocab = v;
+        }
         else if (S("--draft-model")) {
             /* Refused, not ignored: separate draft models are not supported (spec §10), and the
              * drafter comes from the container (rad-convert --draft-model merges one in; an MTP
@@ -1994,6 +1999,7 @@ const ShowRow kShow[] = {
     { "--draft-suffix-min-match", [](const Config& c) { return num(c.draft_suffix_min_match); } },
     { "--draft-suffix-max",   [](const Config& c) { return num(c.draft_suffix_max); } },
     { "--draft-suffix-min-score", [](const Config& c) { return fnum(c.draft_suffix_min_score); } },
+    { "--draft-head-vocab",   [](const Config& c) { return or_none(c.draft_head_vocab, "full"); } },
     { "--draft-model",        [](const Config&) { return std::string("not implemented (the container's own drafter)"); } },
     { "--host",               [](const Config& c) { return c.host; } },
     { "--port",               [](const Config& c) { return num(c.port); } },
