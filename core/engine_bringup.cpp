@@ -1139,6 +1139,18 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     /* --kv-host-tokens, only under a ring: the id space kv_resolve declares as `blocks`, which must
      * be the residency map's length (KVStreamStore::context_blocks, kvstream_id_blocks). */
     bc.kv_host_tokens = cfg_.kv_resident > 0 ? cfg_.kv_host_tokens : 0;
+    {
+        const char* env_rep = std::getenv("RADIANCE_EMBED_REPLICATE");
+        bool rep = cfg_.tp > 1 && cfg_.embedding_placement == TablePlacement::Ram &&
+                   cfg_.embedding_placement_given;
+        if (env_rep && *env_rep) {
+            if (std::strcmp(env_rep, "0") == 0) rep = false;
+            else if (std::strcmp(env_rep, "1") == 0 && cfg_.tp > 1 &&
+                     cfg_.embedding_placement == TablePlacement::Ram)
+                rep = true;
+        }
+        bc.embed_replicated = rep ? 1 : 0;
+    }
     /* A streamed-only op is declared only when the architecture streams and the flag asks
      * (kvstream_op_gated). */
     bc.kv_stream_ok = arch_probe_.kv_stream_ok;

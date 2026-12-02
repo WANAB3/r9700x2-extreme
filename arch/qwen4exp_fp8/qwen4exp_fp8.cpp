@@ -273,6 +273,7 @@ struct Model {
      * the token embeddings, declared only when the container carries a tower and the deployment
      * asked for media (RadBuildCtx::max_enc_patches). */
     bool        media = false;
+    bool        embed_rep = false;
     VisionTower vit{};
     MediaRows   mrows{};
 
@@ -1062,8 +1063,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           nm.ckpt("model.language_model.embed_tokens.weight")));
     RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
                               nm.ckpt("model.language_model.embed_tokens.weight")));
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
+    m.embed_rep = g.world > 1 && ctx->embed_replicated != 0 && !m.media;
+    const int64_t tok_vocab = m.embed_rep ? g.n_vocab_all : g.n_vocab;
+    const int64_t tok_off   = m.embed_rep ? 0 : g.vocab_off;
+    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {tok_vocab, g.n_embd},
+                     RAD_ACCESS_VOCAB, m.embed_rep ? RAD_SHARD_NONE : RAD_SHARD_ROW, grp_model());
     m.w_lm_head = decl_w(b, nm.f("output.weight"),
                          weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
                          {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
@@ -1072,21 +1077,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * ranks) is split by rad_arch.h's rule (ceil to a 128-row block, last rank short), not the
      * core's even share. Where it divides, the span equals the even share. */
     if (g.world > 1) {
-        RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_tok,     g.vocab_off, g.vocab_off + g.n_vocab));
+        if (!m.embed_rep)
+            RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_tok, g.vocab_off, g.vocab_off + g.n_vocab));
         RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_lm_head, g.vocab_off, g.vocab_off + g.n_vocab));
     }
 
     m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
-                                  RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                  RAD_INT("vocab_offset", g.vocab_off)),
+                                  RAD_INT("n_vocab", tok_vocab), RAD_STR("dtype", g.dtype),
+                                  RAD_INT("vocab_offset", tok_off)),
                        RAD_WEIGHTS(m.w_tok)),
                    {}, {m.a_x.x});
     /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). */
-    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.a_x.x));
-    /* Always exact: this sums disjoint rows, a token's embedding coming from exactly one rank. */
-    if (g.world > 1)
+    /* Always exact: this sums disjoint rows, a token's embedding coming from exactly one rank.
+     * Skipped when token_embd.weight is replicated in host RAM (m.embed_rep). */
+    if (g.world > 1 && !m.embed_rep)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.a_x.x, g.n_embd, T, g.dtype);
 
     /* The stream's initial value: hc identical copies of the embedding. */
@@ -1633,7 +1639,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         m.mtp.media = m.media;
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)g.n_layer, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
-                                   m.w_tok, m.w_lm_head, m.hccfg, g.max_spec, tw, ts));
+                                   m.w_tok, m.w_lm_head, m.hccfg, g.max_spec, tw, ts, m.embed_rep));
         /* A head pass refills the rope table ahead of the head's ops (step), while the carry
          * `mtp_hin` still holds the rows the previous pass left. The refill is the trunk's
          * `rope_table` op, so the table's planned life would end at its last declared reader,
@@ -1727,7 +1733,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 static bool pipelined(const Model& m, int64_t T) {
     const int64_t R = m.piece_rows;
     if (!m.pipe_on || R <= 0 || T <= R) return false;
-    if (m.moecfg.calib || m.calib.on || dbg_resid_on() || !m.op_embed_ar) return false;
+    if (m.moecfg.calib || m.calib.on || dbg_resid_on() || m.g.world < 2) return false;
     for (const Layer& l : m.layers) {
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
         if (!l.mlp.issues_ar(T, R)) return false;
@@ -1806,8 +1812,10 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
     m.mrows.step(c, batch, m.a_x.x, T);
-    on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
-    wait1();
+    if (m.op_embed_ar) {
+        on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
+        wait1();
+    }
     if (m.ple_layer >= 0) m.ple.ids(c, batch);
     m.enter.step(c, T);
     if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))

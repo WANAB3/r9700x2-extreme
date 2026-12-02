@@ -9,10 +9,10 @@
 #   - draft-coupling: on        (mathematically exact maximal-coupling speculative verification)
 #
 # Verified B=1 throughput (2x R9700, TP=2, 5/5 bit-identical greedy SHA-256):
-#   - General Greedy (T=0.0):       356.29 tok/s (code 507.3 / prose 301.4 / jp 260.1)
-#   - General Prod20 (T=0.6):       346.04 tok/s (code 497.8 / prose 278.2 / jp 262.2)
-#   - Verbatim Edit Greedy (T=0.0): 619.56 tok/s (py_refactor 618.5 / json_copy 620.6)
-#   - Prefill 16K / 32K:            8,068 / 8,051 tok/s
+#   - General Greedy (T=0.0):       357.57 tok/s (code 509.0 / prose 302.9 / jp 260.8)
+#   - General Prod20 (T=0.6):       346.70 tok/s (code 498.9 / prose 278.6 / jp 262.6)
+#   - Verbatim Edit Greedy (T=0.0): 620.15 tok/s (py_refactor 618.8 / json_copy 621.5)
+#   - Prefill 16K / 32K:            8,094 / 8,060 tok/s
 #
 # Usage:
 #   export RADIANCE_API_KEY="your-secret-key"
@@ -43,9 +43,11 @@ models:
     tp-wire: exact
     kv-cache-dtype: bf16
     placement: expert_tiered
-    # Size host-pool-mib to fit non-resident experts alongside RAM n-grams (~48 GiB)
-    # on a 128 GiB DDR5 host (11264 MiB leaves generous room for prefix cache + OS).
-    host-pool-mib: 11264
+    # Size host-pool-mib to fit non-resident experts + replicated RAM token_embd.weight
+    # (embedding-placement: ram eliminates op_embed_ar across trunk + MTP at 0 extra VRAM)
+    # alongside RAM n-grams (~48 GiB) on a 128 GiB DDR5 host.
+    host-pool-mib: 12800
+    embedding-placement: ram
     ngram-placement: ram
     prefix-cache-mib: 6144
     # Optional: pass a hot-expert profile generated from your workload for faster warmup

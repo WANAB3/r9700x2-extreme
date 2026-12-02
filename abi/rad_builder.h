@@ -336,6 +336,11 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int64_t  kv_host_tokens;
+
+    /* Replicate token_embd.weight across ranks (RAD_SHARD_NONE) when pinned in host RAM,
+     * eliminating op_embed_ar on trunk and MTP passes at 0 extra VRAM (bit-identical).
+     * Trailing and zero-defaulted, so older callers/tests are unchanged. */
+    int      embed_replicated;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */

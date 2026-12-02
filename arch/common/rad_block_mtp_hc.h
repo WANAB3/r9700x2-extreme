@@ -182,14 +182,15 @@ struct MtpHcBlock {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup kv,
                  rad_kvgroup* qsa_bk, int64_t rotary_dim, rad_weight tok_embd, rad_weight lm_head,
-                 const HyperConn::Config& hc, int draft_depth, const Wire& wire, const Src& src);
+                 const HyperConn::Config& hc, int draft_depth, const Wire& wire, const Src& src,
+                 bool emb_replicated = false);
     void step(RadCtx* c, const RadBatch* batch) const;
 };
 
 inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup kv,
                                rad_kvgroup* qsa_bk, int64_t rotary_dim, rad_weight tok_embd,
                                rad_weight lm_head, const HyperConn::Config& hc, int draft_depth,
-                               const Wire& wire, const Src& src) {
+                               const Wire& wire, const Src& src, bool emb_replicated) {
     g = geom; w = wire; layer = l; w_tok = tok_embd; w_lm = lm_head;
     rows = g.max_tok; depth = draft_depth;
     /* The pre-fc norm over the wide stream is grouped, one rsqrt per sub-stream, like every gated
@@ -235,16 +236,18 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                   RAD_STR("dtype", g.dtype)),
                        RAD_NOWEIGHTS),
                    {w.src}, {w.hin});
+    const int64_t tok_vocab = emb_replicated ? g.n_vocab_all : g.n_vocab;
+    const int64_t tok_off   = emb_replicated ? 0 : g.vocab_off;
     op_embed = rw(b, RAD_OP(b, "embed_lookup",
                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
-                                RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                RAD_INT("vocab_offset", g.vocab_off)),
+                                RAD_INT("n_vocab", tok_vocab), RAD_STR("dtype", g.dtype),
+                                RAD_INT("vocab_offset", tok_off)),
                      RAD_WEIGHTS(w_tok)),
                  {}, {w.e});
     if (media) RAD_ARCH_TRY(mrows.declare(b, rows, g.n_embd, w.e));
-    /* The trunk's table is vocab-sharded, so the lookup is partial and needs an exact
-     * all-reduce. */
-    if (g.world > 1)
+    /* When the trunk's table is vocab-sharded, the lookup is partial and needs an exact
+     * all-reduce. When replicated in host RAM, every rank holds all rows already. */
+    if (g.world > 1 && !emb_replicated)
         op_embed_ar = decl_all_reduce_exact(b, g, w.e, g.n_embd, rows, g.dtype);
 
     op_enter = rw(b, RAD_OP(b, "mtp_enter",
