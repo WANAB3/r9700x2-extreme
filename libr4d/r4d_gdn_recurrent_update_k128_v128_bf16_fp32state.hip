@@ -1562,21 +1562,41 @@ void r4d_gdn_conv_recurrent_vs2_kernel(
       const int rw = tid >> 5, rl = tid & 31;
       for (int t = rw; t < T; t += 4) {
         const int tok = bos + t;
-        float tot = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) tot += ss_buf[(size_t)t * 8 + i];
+        const float4 s0 = *(const float4*)(ss_buf + (size_t)t * 8);
+        const float4 s1 = *(const float4*)(ss_buf + (size_t)t * 8 + 4);
+        const float tot = ((((((s0.x + s0.y) + s0.z) + s0.w) + s1.x) + s1.y) + s1.z) + s1.w;
         const float sc = __frsqrt_rn(tot * (1.0f / RU_V) + neps);
+        const int ch0 = 4 * rl;
+        const float4 on4 = *(const float4*)(on_buf + (size_t)t * RU_V + ch0);
+        const float4 nw4 = (((uintptr_t)nw & 15u) == 0u)
+            ? *(const float4*)(nw + ch0)
+            : make_float4(nw[ch0], nw[ch0 + 1], nw[ch0 + 2], nw[ch0 + 3]);
+        const unsigned short* zp = zg + (size_t)tok * zg_pitch + (size_t)hv * RU_V + ch0;
+        uint2 zv;
+        if (((uintptr_t)zp & 7u) == 0u) {
+          zv = *(const uint2*)zp;
+        } else {
+          zv.x = (uint32_t)zp[0] | ((uint32_t)zp[1] << 16);
+          zv.y = (uint32_t)zp[2] | ((uint32_t)zp[3] << 16);
+        }
+        const float on_a[4] = { on4.x, on4.y, on4.z, on4.w };
+        const float nw_a[4] = { nw4.x, nw4.y, nw4.z, nw4.w };
+        const unsigned short zr_a[4] = {
+          (unsigned short)(zv.x & 0xFFFFu), (unsigned short)(zv.x >> 16),
+          (unsigned short)(zv.y & 0xFFFFu), (unsigned short)(zv.y >> 16)
+        };
+        unsigned short ob_a[4];
         float rv[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const int ch = 4 * rl + j;
-          const float zr = bf2f(zg[(size_t)tok * zg_pitch + (size_t)hv * RU_V + ch]);
-          float ov = on_buf[(size_t)t * RU_V + ch];
-          ov *= sc * nw[ch] * ru_act(zr, nact);
-          const unsigned short ob = f2bf(ov);
-          o[((size_t)tok * H + hv) * RU_V + ch] = ob;
-          rv[j] = bf2f(ob);
+          float ov = on_a[j];
+          ov *= sc * nw_a[j] * ru_act(bf2f(zr_a[j]), nact);
+          ob_a[j] = f2bf(ov);
+          rv[j] = bf2f(ob_a[j]);
         }
+        *(uint2*)(o + ((size_t)tok * H + hv) * RU_V + ch0) = make_uint2(
+            (uint32_t)ob_a[0] | ((uint32_t)ob_a[1] << 16),
+            (uint32_t)ob_a[2] | ((uint32_t)ob_a[3] << 16));
         r4d_fwht_wave<128>(rv, rl);
         float m = fmaxf(fmaxf(fabsf(rv[0]), fabsf(rv[1])), fmaxf(fabsf(rv[2]), fabsf(rv[3])));
         m = r4d_wave_max(m);
