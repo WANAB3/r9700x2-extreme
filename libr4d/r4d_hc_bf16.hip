@@ -6081,7 +6081,7 @@ void mtp_prefill_gemm_kernel(const unsigned short* __restrict__ src, long srow,
 
     const long nk = n / MP_BK;
     for (long kt = 0; kt < nk; ++kt) {
-        __syncthreads();                                /* the previous tile's fragments are read */
+        hc_lds_barrier();                               /* the previous tile's fragments are read */
 #pragma unroll
         for (int i = 0; i < AL; ++i) {
             float f8v[8];
@@ -6104,7 +6104,7 @@ void mtp_prefill_gemm_kernel(const unsigned short* __restrict__ src, long srow,
                 *(r4d_u32x4*)wdst[i] = rw[i];
             }
         }
-        __syncthreads();
+        hc_lds_barrier();
         if (kt + 1 < nk) fetch((kt + 1) * MP_BK);
 #pragma unroll
         for (int s = 0; s < MP_BK / 16; ++s) {
@@ -6117,6 +6117,8 @@ void mtp_prefill_gemm_kernel(const unsigned short* __restrict__ src, long srow,
             for (int i = 0; i < MP_TM; ++i)
 #pragma unroll
                 for (int j = 0; j < MP_TN; ++j) acc[i][j] = mma(af[i], bf[j], acc[i][j]);
+            __builtin_amdgcn_sched_group_barrier(0x100, MP_TM + MP_TN, 0);
+            __builtin_amdgcn_sched_group_barrier(0x008, MP_TM * MP_TN, 0);
         }
     }
 
