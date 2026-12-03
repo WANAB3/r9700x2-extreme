@@ -23039,19 +23039,35 @@ static void hc_read_i8(const Plugin& pl, int64_t M, bool real_stream, int form) 
                    : "the int8 run changed" + bad);
 }
 
+/* The most rows the decode rule serves with form S: sixteen, or R4D_HC_FORM_S_MAX when it names
+ * 16..64. The launcher reads the same variable the same way (hcg_max in r4d_hc_bf16.hip). */
+static int64_t hc_form_s_max() {
+    const char* e = std::getenv("R4D_HC_FORM_S_MAX");
+    if (e && *e) {
+        const long v = std::atol(e);
+        if (v >= 16 && v <= 64) return v;
+    }
+    return 16;
+}
+
 /* The gated residual's read at its decode kernels: the launcher's rule against the two-grid form,
  * pinned through r4d_hc_read_pin_decode(1). E4M3 or int8 codes, on a real stream (the one-grid
  * form keys its counters on it). The two forms must dispatch different kernels, so a pin that is
  * ignored cannot pass by comparing a form with itself.
  *
- * Up to sixty-four rows at this shape the rule serves decode forms G (1..8) and S (9..64) with
- * kernel B3: bf16 WMMA dots, S scaling after the dot. Byte for byte they match neither the per-row
- * kernels nor the tiled ones, so there d and inj are held to an fp64 host reference - no further
- * from it than the reference form's - and x must stay within rounding of the reference form's. */
+ * Up to sixteen rows at this shape the rule serves decode forms G (1..8) and S (9..16) with kernel
+ * B3: bf16 WMMA dots, S scaling after the dot. Byte for byte they match neither the per-row kernels
+ * nor the tiled ones, so there d is held to an fp64 host reference - no further from it than the
+ * two-grid form's d - the inject gains must match byte for byte, and x must stay within rounding of
+ * the two-grid form's. Above sixteen rows both forms are the tiled path's and match byte for byte.
+ *
+ * R4D_HC_FORM_S_MAX hands form S more rows, up to sixty-four, in row groups of 32. Those rows are
+ * then B3's as well and are held to the reference form the same way, whichever tiled form is
+ * pinned, with the inject gains against fp64 too: no further from it than the reference form's. */
 static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1) {
-    /* `other` 2: the rule against the 64-row tile from 33 rows. */
+    /* `other` 2: the rule with the 64-row tile from 33 rows (33 to 48 rows are a 48-row tile). */
     const char* const what = other == 2 ? "the 64-row tile" : "the two-grid form";
-    const bool level = M <= 64;
+    const bool level = M <= hc_form_s_max() && (other == 1 || M > 16);
     const std::string nm = fmt("hc_read_e4m3 decode kernels at M=%lld, %s codes: the rule %s %s",
                                (long long)M, i8 ? "int8" : "E4M3",
                                level ? "as exact as" : "byte-identical to", what);
@@ -23194,6 +23210,7 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
         if (out[0].rs != out[1].rs)   bad += " rs";
     } else {
         if (dsv[0].empty()) bad += " (no scratch for d)";
+        if (M <= 16 && out[0].inj != out[1].inj) bad += " inj";
         /* d and inj against fp64: N unrounded, dots over the decoded codes/weights. The error of each
          * form as a fraction of the row's RMS, max and mean over every row. */
         const int64_t G = r4d_hc8::down_group(HN);

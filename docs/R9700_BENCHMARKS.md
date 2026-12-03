@@ -262,6 +262,7 @@ Every change in this branch is modular, configurable, and passes `r4d_selftest` 
 | `RADIANCE_DRAFT_HEAD_VOCAB` | unset (full 248K) | Opt-in lossless hot-vocab MTP draft head slice (e.g. `102400,16384` for English/code-only speedup; leave unset for mixed JP+EN). |
 | `RADIANCE_SUFFIX_MIN_EXPECT` | `6.0` | Minimum expected accepted tokens for hybrid `--draft-suffix` to replace the MTP chain. |
 | `RADIANCE_MTP_M1` | `1` | Set `0` to disable zero-LDS `M==1` `mtp_enter` matvec for bit-exact stock draft-head regression checks. |
+| `R4D_HC_FORM_S_MAX` | unset (`16`) | Most rows the `hc_read` decode rule serves with form S (kernel B3). `17`..`64` hands it more, in row groups of 32; `r4d_selftest --case hc_read_e4m3` then holds those rows to the reference form within a tolerance instead of byte for byte. |
 
 ## Verification Proof
 
@@ -269,15 +270,15 @@ What was run, and on which commit. A line that was not re-run for this section s
 
 ### Re-run on 2026-12-03 at `4f1a8d4d` (Round 12)
 
-- **Host unit tests** (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRAD_WITH_HIP=OFF`, then `ctest -L unit`): 183 tests, 172 pass, 5 fail, 6 skip themselves for want of a card.
+- **Host unit tests** (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRAD_WITH_HIP=OFF`, then `ctest -L unit`; `RAD_PYTHON3` a Python with NumPy, without which `vhead_test` skips itself): 183 tests, 173 pass, 5 fail, 5 skip themselves.
   - Pass, among them: `tests/advance_test` (54,822 checks / 17 cases), `tests/sched_test` (560,909 / 293), `tests/ref_test` (172,348 / 384), `tests/config_test` (3,650 / 81), `tests/mtp_couple_plan_test` (100 / 7), `tests/spechub_couple_test` (4,085,986 / 9), `tests/mtp_rrs_test` (37,626,902 / 27; the exact target distribution under adaptive depth, traversal verify and suffix chains), `tests/mtp_block_test` (2,056,927 / 7), `tests/spechub_accept_test` (120,012 / 3), `tests/spechub_cooperative_test` (1,171 / 3), `tests/spechub_dflash_couple_test` (9,818,675 / 6), `tests/spechub_wiring_test` (25 / 1), `tests/sample_test` (9,727 / 131), `tests/shipped_plugins_test` (1,212 / 8, the host plugins only), `tests/r4d_ar_links_test` (18 / 7), `tests/engine_quiet_test` (47 / 4).
   - **Fail here and pass on the unmodified v2.4.0 import (`2fc1f1ed`) in the same build**:
     - `tests/abi_layout_test`, 2 cases: `af9f3a37` appended `embed_replicated` to `RadBuildCtx` (232 to 240 bytes) and left the test's row list and size as they were.
     - `tests/arch_test`, 7 cases (35 checks): `a_4096_budget_without_a_span_is_the_pinned_graph_and_steps`, `flashnext_a_suffix_step_issues_the_heads_ops_over_eight_rows_and_lints_clean`, `qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select`, `qwen35_fp8_issues_a_mixed_steps_attention_once_per_band`, `qwen4exp_on_a_rotated_trunk_shares_the_block_inputs_rotated_codes`, `the_ple_windows_are_issued_once_per_half_of_a_step`, `with_every_op_declared_each_architecture_declares_its_unchanged_graph`.
   - Fail here and on the v2.4.0 import alike, so not a change of this fork: `tests/convert_test`, `tests/images_test`, `tests/videos_test`.
-  - Skip themselves: `glm_device_test`, `host_experts_test`, `nemotron35_device_test`, `r4d_bf16_capacity_test`, `r4d_ggml_wmma_device_test`, `vhead_test` (the import skips the first five and passes `vhead_test`).
+  - Skip themselves, the same five as on the v2.4.0 import: `glm_device_test`, `nemotron35_device_test`, `r4d_bf16_capacity_test` and `r4d_ggml_wmma_device_test` ask for a card; `host_experts_test` reports that `libavx` declares no `gated_had_quant_i8g`.
   - Not run: the card-labelled tests, `tests/spechub_device_test` among them.
-- **`r4d_selftest` on the cards**: not re-run for this section; each round's entry above names the suites it ran. `hc_read_e4m3` carries a caveat: since `7e3a0099` its decode-form check holds every row count up to 64 to a tolerance against the reference form, the inject gains included, where v2.4.0 required the inject gains byte for byte up to 16 rows and every output byte for byte above 16. A PASS of that suite does not show byte identity between the decode forms.
+- **`r4d_selftest --case hc_read_e4m3`** on 2× R9700, kernels built from this commit: 79 of 79 checks pass with the decode-form check back at v2.4.0's rule. On the default dispatch the inject gains match the two-grid form byte for byte up to 16 rows (M = 1 to 9, 12, 16), and every output matches byte for byte above 16 (M = 32, 33, 64 against the two-grid form; 33, 40, 47, 48 against the 64-row tile), for E4M3 and int8 codes. `7e3a0099` had made both a tolerance up to 64 rows; the tolerance now applies only to the rows `R4D_HC_FORM_S_MAX` hands to form S, and the suite passes with `R4D_HC_FORM_S_MAX=64` too (79 of 79). The other suites were not re-run for this section; each round's entry above names the ones it ran.
 - **Greedy digests and throughput**: not re-run for this section.
 
 ### Recorded by the rounds that measured it, not re-run since
