@@ -1516,6 +1516,8 @@ extern "C" int r4d_shape_gdn_gated_rmsnorm(const RadParam* p, int n_p, int opera
         opd((uint32_t)RAD_BF16, M, ch),
         opd((uint32_t)RAD_F32,  ch),      /* "bf16 x / z / out, fp32 weight" -- checked */
         opd((uint32_t)RAD_BF16, M, ch),
+        opd((uint32_t)RAD_I8,   M, ch),
+        opd((uint32_t)RAD_F32,  M),
     };
     R4D_PICK(l);
 }

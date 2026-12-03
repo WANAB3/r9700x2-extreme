@@ -828,6 +828,14 @@ static const RadOperandSpec oGdnGatedRmsNorm[] = {
     { "w", RAD_OPD_WEIGHT, 0 },
     { "o", RAD_OPD_OUT,    0 },
 };
+static const RadOperandSpec oGdnGatedRmsNormHadI8g[] = {
+    { "x",     RAD_OPD_IN,     0 },
+    { "z",     RAD_OPD_IN,     0 },
+    { "w",     RAD_OPD_WEIGHT, 0 },
+    { "o",     RAD_OPD_OUT,    1 },
+    { "q",     RAD_OPD_OUT,    1 },
+    { "scale", RAD_OPD_OUT,    1 },
+};
 
 /* Not in docs/OPS.md: the DFlash2 drafter's grouped dynamic depthwise convolution. It has no
  * unfused equivalent and no ref implementation, so the drafter has no fallback (spec §17). */
@@ -4192,6 +4200,8 @@ static const RadOpSchema kSchemas[] = {
            "unfused spelling cannot be written at all."),
     SCHEMA("gdn_gated_rmsnorm", pGdnGatedRmsNorm, oGdnGatedRmsNorm,
            "out = rms(x) . w . act(z) over a row."),
+    SCHEMA("gdn_gated_rmsnorm_had_quant_i8g", pGdnGatedRmsNorm, oGdnGatedRmsNormHadI8g,
+           "out = rms(x) . w . act(z) over 128-wide heads, followed by width-128 FWHT and per-128 int8 quantisation (matches had_quant_act_i8g)."),
     SCHEMA("dflash_conv", pDflashConv, oDflashConv,
            "DFlash2 grouped dynamic depthwise convolution, coefficient add and both taps in one "
            "pass."),
@@ -9600,6 +9610,14 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "gated rms norm over a row: out = rms(x) . w . act(z), for the prefill path only",
   "128 channels per row, one wave per row; silu or sigmoid gate",
   "bf16 x / z / out, fp32 weight",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGdnGatedRmsNorm), NOTUNE,
+  nullptr, nullptr, r4d_rad_gdn_gated_rmsnorm, nullptr, nullptr, nullptr,
+  r4d_shape_gdn_gated_rmsnorm },
+{ "gdn_gated_rmsnorm_had_quant_i8g_h128_bf16", "gdn_gated_rmsnorm_had_quant_i8g", "gdn",
+  "gated rms norm fused with width-128 FWHT and per-128 int8 quantisation (had_quant_act_i8g), prefill path",
+  "128 channels per row, one wave per row; silu or sigmoid gate; optional bf16 o, int8 q + f32 scale",
+  "bf16 x / z / optional o, fp32 weight, int8 q, f32 scale",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGdnGatedRmsNorm), NOTUNE,
   nullptr, nullptr, r4d_rad_gdn_gated_rmsnorm, nullptr, nullptr, nullptr,
