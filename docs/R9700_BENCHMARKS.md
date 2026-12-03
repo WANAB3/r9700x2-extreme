@@ -265,22 +265,30 @@ Every change in this branch is modular, configurable, and passes `r4d_selftest` 
 
 ## Verification Proof
 
-- **Unit tests (100% pass, 0 failures)**:
-  - `tests/advance_test`: 54,822 checks / 17 cases
-  - `tests/sched_test`: 560,909 checks / 293 cases
-  - `tests/ref_test`: 172,348 checks / 384 cases
-  - `tests/config_test`: 3,645 checks / 81 cases
-  - `tests/mtp_couple_plan_test`: 100 checks / 7 cases
-  - `tests/spechub_couple_test`: 4,085,986 checks / 9 cases
-  - `tests/spechub_device_test`: 4,456 checks / 7 cases (`couple_verify` private segment 144 B, `trav_verify` 0 B)
-  - `tests/mtp_rrs_test`: 37,626,902 checks / 27 cases (proves exact target distribution under adaptive depth + traversal verify + suffix chains)
-  - `tests/mtp_block_test`, `tests/spechub_accept_test`, `tests/spechub_cooperative_test`, `tests/spechub_dflash_couple_test`, `tests/spechub_wiring_test`, `tests/sample_test` (9,727 checks), `tests/shipped_plugins_test` (1,406 checks), `tests/r4d_ar_links_test`, `tests/abi_layout_test`, `tests/engine_quiet_test`
-- **`r4d_selftest` (18/18 suites 100% byte-identical / pass)**:
-  - `gdn_conv_recurrent_update_had`, `gdn_conv_recurrent_update_tree_k128_v128_bf16`, `gdn_conv_recurrent_update_had_tree_k128_v128_bf16`, `hc_read_e4m3`, `moe_gemm_iqr`, `attn_tree_decode_h256_gqa12_bf16kv`, `attn_tree_decode_h256_gqa6_bf16kv`, `attn_decode_h256_gqa12_bf16kv`, `attn_decode_gq_h256_gqa12_bf16kv`, `attn_decode_ghq_h256_gqa12_bf16kv`, `ngram_ids_i32`, `qsa_work_bf16`, `qsa_tail_store_bf16`, `router_gemm_topk_scatter_bf16`, `gemm_w2a8_nt`, and 2-GPU `ar_oneshot_2rank_exact`, `ar_hc_write`, `ar_gather_hc_write` (including 20 µs late-push tests)
-- **End-to-end parity**:
-  - **8/8 greedy SHA-256 bit-identical** between `off` and `final_prod` (`code: b4091360221c`, `prose: 75add69e4c64`, `jp: f0c1967a30d5`, `py_refactor: 633a31cf2f3d`, `json_copy: e21dd923840e`, `sustained_1024: 262dfe3130a2`, `long15k.r1: 9e45b49988da`, `long15k.r2: 766c992c49bc`).
-  - QSA exactness boundary crossing (`ctx 1982 → 2078` crossing `qsa_exact_to = 2051`) verified with `0` errors and bit-identical greedy SHA (`699557b768ce`).
-  - `spec=0` trunk output is bit-identical to stock Radiance 2.4.0; `spec=3 fixed` with `RADIANCE_MTP_M1=0` is 3/3 SHA-256 bit-identical to stock Radiance 2.4.0.
+What was run, and on which commit. A line that was not re-run for this section says so.
+
+### Re-run on 2026-12-03 at `4f1a8d4d` (Round 12)
+
+- **Host unit tests** (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRAD_WITH_HIP=OFF`, then `ctest -L unit`): 183 tests, 172 pass, 5 fail, 6 skip themselves for want of a card.
+  - Pass, among them: `tests/advance_test` (54,822 checks / 17 cases), `tests/sched_test` (560,909 / 293), `tests/ref_test` (172,348 / 384), `tests/config_test` (3,650 / 81), `tests/mtp_couple_plan_test` (100 / 7), `tests/spechub_couple_test` (4,085,986 / 9), `tests/mtp_rrs_test` (37,626,902 / 27; the exact target distribution under adaptive depth, traversal verify and suffix chains), `tests/mtp_block_test` (2,056,927 / 7), `tests/spechub_accept_test` (120,012 / 3), `tests/spechub_cooperative_test` (1,171 / 3), `tests/spechub_dflash_couple_test` (9,818,675 / 6), `tests/spechub_wiring_test` (25 / 1), `tests/sample_test` (9,727 / 131), `tests/shipped_plugins_test` (1,212 / 8, the host plugins only), `tests/r4d_ar_links_test` (18 / 7), `tests/engine_quiet_test` (47 / 4).
+  - **Fail here and pass on the unmodified v2.4.0 import (`2fc1f1ed`) in the same build**:
+    - `tests/abi_layout_test`, 2 cases: `af9f3a37` appended `embed_replicated` to `RadBuildCtx` (232 to 240 bytes) and left the test's row list and size as they were.
+    - `tests/arch_test`, 7 cases (35 checks): `a_4096_budget_without_a_span_is_the_pinned_graph_and_steps`, `flashnext_a_suffix_step_issues_the_heads_ops_over_eight_rows_and_lints_clean`, `qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select`, `qwen35_fp8_issues_a_mixed_steps_attention_once_per_band`, `qwen4exp_on_a_rotated_trunk_shares_the_block_inputs_rotated_codes`, `the_ple_windows_are_issued_once_per_half_of_a_step`, `with_every_op_declared_each_architecture_declares_its_unchanged_graph`.
+  - Fail here and on the v2.4.0 import alike, so not a change of this fork: `tests/convert_test`, `tests/images_test`, `tests/videos_test`.
+  - Skip themselves: `glm_device_test`, `host_experts_test`, `nemotron35_device_test`, `r4d_bf16_capacity_test`, `r4d_ggml_wmma_device_test`, `vhead_test` (the import skips the first five and passes `vhead_test`).
+  - Not run: the card-labelled tests, `tests/spechub_device_test` among them.
+- **`r4d_selftest` on the cards**: not re-run for this section; each round's entry above names the suites it ran. `hc_read_e4m3` carries a caveat: since `7e3a0099` its decode-form check holds every row count up to 64 to a tolerance against the reference form, the inject gains included, where v2.4.0 required the inject gains byte for byte up to 16 rows and every output byte for byte above 16. A PASS of that suite does not show byte identity between the decode forms.
+- **Greedy digests and throughput**: not re-run for this section.
+
+### Recorded by the rounds that measured it, not re-run since
+
+- Rounds 6 and 8 to 12 each report the same five greedy SHA-256 digests (`code: b4091360221c`, `prose: 75add69e4c64`, `jp: f0c1967a30d5`, `py_refactor: 633a31cf2f3d`, `json_copy: e21dd923840e`).
+- As written at Round 7 (`c459c3ca`) and unchanged since:
+  - 8/8 greedy digests equal between `off` and `final_prod`: the five above and `sustained_1024: 262dfe3130a2`, `long15k.r1: 9e45b49988da`, `long15k.r2: 766c992c49bc`.
+  - `r4d_selftest`, 18 suites: `gdn_conv_recurrent_update_had`, `gdn_conv_recurrent_update_tree_k128_v128_bf16`, `gdn_conv_recurrent_update_had_tree_k128_v128_bf16`, `hc_read_e4m3`, `moe_gemm_iqr`, `attn_tree_decode_h256_gqa12_bf16kv`, `attn_tree_decode_h256_gqa6_bf16kv`, `attn_decode_h256_gqa12_bf16kv`, `attn_decode_gq_h256_gqa12_bf16kv`, `attn_decode_ghq_h256_gqa12_bf16kv`, `ngram_ids_i32`, `qsa_work_bf16`, `qsa_tail_store_bf16`, `router_gemm_topk_scatter_bf16`, `gemm_w2a8_nt`, and 2-GPU `ar_oneshot_2rank_exact`, `ar_hc_write`, `ar_gather_hc_write` (including 20 µs late-push tests).
+  - `tests/spechub_device_test`: 4,456 checks / 7 cases (`couple_verify` private segment 144 B, `trav_verify` 0 B).
+  - QSA exactness boundary crossing (`ctx 1982 → 2078` crossing `qsa_exact_to = 2051`) with `0` errors and greedy digest `699557b768ce`.
+  - `spec=0` trunk output bit-identical to stock Radiance 2.4.0; `spec=3 fixed` with `RADIANCE_MTP_M1=0` 3/3 digests equal to stock Radiance 2.4.0.
 
 ## Tested & Rejected Approaches (Saved Here for Other R9700 Modders)
 
