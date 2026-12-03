@@ -3435,6 +3435,37 @@ void Scheduler::promote_next() {
 }
 
 /* ------------------------------------------------------------------ commit */
+void Scheduler::early_push_prefill(const int32_t* rows, int32_t n_rows,
+                                   const int32_t* first_row, int n_seq,
+                                   std::vector<uint8_t>* early_pushed,
+                                   std::vector<uint8_t>* early_overflow) {
+    if (!rows || n_rows <= 0 || !first_row || !early_pushed || !early_overflow) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!step_open_ || n_seq != (int)plan_.e.size()) return;
+    const int64_t pushed_ns = server::sink_now_ns();
+    const int64_t now_us    = mono_us();
+    early_pushed->assign((size_t)n_seq, 0);
+    early_overflow->assign((size_t)n_seq, 0);
+    for (int i = 0; i < n_seq; ++i) {
+        const StepEntry& e = plan_.e[(size_t)i];
+        if (!e.is_prefill || !e.produces_token || e.n_spec != 0) continue;
+        const int32_t fr = first_row[i];
+        if (fr < 0 || fr >= n_rows) continue;
+        SchedReq& s = *reqs_[(size_t)e.slot];
+        Request& r = *s.req;
+        if (r.state != ReqState::Running || r.embed || r.sp.n_probs >= 0) continue;
+        if (r.n_computed + e.n_tokens < (int64_t)r.prompt.size()) continue;
+        if (server::sink_cancelled(r.sink)) continue;
+        if (!s.first_tok_us) s.first_tok_us = now_us;
+        server::sink_prompt_progress(r.sink, r.n_computed + e.n_tokens,
+                                     (int32_t)r.prompt.size(), r.n_cached);
+        server::sink_prompt_stats(r.sink, (int32_t)r.prompt.size(), r.n_cached);
+        const bool ok = server::sink_push(r.sink, rows[fr], nullptr, pushed_ns);
+        (*early_pushed)[(size_t)i]   = 1;
+        (*early_overflow)[(size_t)i] = ok ? 0 : 1;
+    }
+}
+
 /* This may run while the card still runs the drafter's passes behind the step (Engine::StepOut::
  * early). It therefore issues no device work and allocates nothing: what it releases (KV blocks,
  * StepSlot cards, prefix-cache publications) may still be read by those passes, and is reused only
@@ -3507,18 +3538,21 @@ int Scheduler::commit(StepResult& res) {
             else pc_->commit_checkpoint(r, cpos);
         }
 
+        const bool was_early = res.early_pushed && res.early_pushed[i] != 0;
         if (e.is_prefill) {
             r.n_computed += e.n_tokens;
             /* The chunk is committed: a window group returns its blocks below the window now,
              * not at this sequence's next ensure(), which may be steps away. */
             kv_->trim_window(r.id, r.n_computed);
             step_prefill_tok_ += e.n_tokens;
-            server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(),
-                                         r.n_cached);
+            if (!was_early)
+                server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(),
+                                             r.n_cached);
             /* Once, when the prompt is fully placed: the usage block's admission accounting.
              * `n_cached` is what the prefix cache supplied. */
             if (r.n_computed >= (int64_t)r.prompt.size()) {
-                server::sink_prompt_stats(r.sink, (int32_t)r.prompt.size(), r.n_cached);
+                if (!was_early)
+                    server::sink_prompt_stats(r.sink, (int32_t)r.prompt.size(), r.n_cached);
                 /* From here a decode step reads the ring, and the engine checks the resolve's
                  * overflow. */
                 last_prefill_ids_.push_back(r.id);
@@ -3530,11 +3564,15 @@ int Scheduler::commit(StepResult& res) {
             } else if (e.produces_token && res.token) {
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
                 r.output.push_back(res.token[i]);
-                const TokenLogprobs* lp =
-                    res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
-                        ? &res.lp[res.first_row[i]] : nullptr;
-                if (lp && lp->token < 0) lp_failed = true;
-                else overflowed = !server::sink_push(r.sink, res.token[i], lp, pushed_ns);
+                if (was_early) {
+                    if (res.early_overflow && res.early_overflow[i]) overflowed = true;
+                } else {
+                    const TokenLogprobs* lp =
+                        res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
+                            ? &res.lp[res.first_row[i]] : nullptr;
+                    if (lp && lp->token < 0) lp_failed = true;
+                    else overflowed = !server::sink_push(r.sink, res.token[i], lp, pushed_ns);
+                }
                 /* The conv window absorbed this chunk; the cursor advances one committed
                  * position, as in decode. */
                 s.conv_cursor = (int32_t)((s.conv_cursor + 1) % (W ? W : 1));

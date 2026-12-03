@@ -492,6 +492,9 @@ private:
         /* [n_seq][RAD_SCHED_MAX_SPEC] on a tree step (StepPlan::spec_is_tree): each entry's
          * accepted nodes in commit order (accept_tree's path). Empty on a chain step. */
         std::vector<int32_t> path;
+        bool                  tok_synced = false;  /* tok_end_ already synced during adaptive draft */
+        std::vector<uint8_t>  early_pushed;        /* [n_seq] prefill token #1 already pushed */
+        std::vector<uint8_t>  early_overflow;      /* [n_seq] early push overflowed */
     };
 
     /* The text frontend, loaded from the container. The sampler's grammars walk `vocab_view_`,
@@ -656,6 +659,7 @@ private:
      * Split so the copy is issued before draft passes overwrite the ids. With `fence` the copy
      * records tok_end_, so the wait for the ids skips the passes (StepOut::early). */
     int  collect_issue(StepOut& so, bool fence = false);
+    void early_push_prefill(StepOut& so);
     int  collect_step(const RadBatch* b, StepOut& so);
     /* `row`'s logprobs for `token`, filed at `at` (default `row`): a tree verify emits a token from
      * its parent node's row but files it as the entry's j-th emitted token. */
@@ -840,7 +844,7 @@ private:
      * rounds every row ran. */
     int  depth_row_nodes(int i) const;
     int  depth_readback_issue(int round, int n);
-    int  depth_observe_upto(int round, int n, const StepOut& so);
+    int  depth_observe_upto(int round, int n, StepOut& so);
     void depth_log_stats(const char* when);
     /* `rows` are serial_row_ or block_row_ (Scheduler::SerialRow / BlockRow). */
     template <class Row> int stage_couple_draws(const Row* rows, int n);

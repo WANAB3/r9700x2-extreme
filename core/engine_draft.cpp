@@ -513,9 +513,16 @@ int Engine::depth_readback_issue(int round, int n) {
     return RAD_OK;
 }
 
+void Engine::early_push_prefill(StepOut& so) {
+    if (!so.early || !so.rb || so.n_rows <= 0 || !so.early_pushed.empty()) return;
+    sched_.early_push_prefill(so.rb, so.n_rows, so.first_row.data(),
+                              (int)so.first_row.size(),
+                              &so.early_pushed, &so.early_overflow);
+}
+
 /* Waits for the statistics of every round up to `round` and feeds them to the rows. A round whose
  * readback was never issued (its pass did not run) leaves the rows without a law. */
-int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
+int Engine::depth_observe_upto(int round, int n, StepOut& so) {
     while (depth_seen_ < round) {
         const int r = depth_seen_ + 1;
         const bool have = r <= (int)RAD_MTP_COUPLE_MAX_ROUNDS && depth_issued_[r - 1];
@@ -527,7 +534,13 @@ int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
                 const uint64_t* fl = depth_flags_ + (r - 1);
                 q = (__atomic_load_n(fl, __ATOMIC_ACQUIRE) >= depth_seq_) ? 1 : 0;
                 if (q == 0) {
-                    if (so.early && depth_seen_ == 0) RAD_TRY(rad_event_sync(tok_end_));
+                    if (so.early && depth_seen_ == 0) {
+                        if (!so.tok_synced) {
+                            RAD_TRY(rad_event_sync(tok_end_));
+                            so.tok_synced = true;
+                        }
+                        early_push_prefill(so);
+                    }
                     const auto t1 = std::chrono::steady_clock::now();
                     bool blocked = false;
                     for (uint32_t spin = 0;; ++spin) {
@@ -549,6 +562,10 @@ int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
                     }
                     ++depth_stats_.waits;
                 } else {
+                    if (so.early && depth_seen_ == 0) {
+                        so.tok_synced = true;
+                        early_push_prefill(so);
+                    }
                     ++depth_stats_.late;
                 }
             } else {
@@ -556,7 +573,13 @@ int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
                 q = rad_event_query(ev);
                 if (q < 0) return q;
                 if (q == 0) {
-                    if (so.early && depth_seen_ == 0) RAD_TRY(rad_event_sync(tok_end_));
+                    if (so.early && depth_seen_ == 0) {
+                        if (!so.tok_synced) {
+                            RAD_TRY(rad_event_sync(tok_end_));
+                            so.tok_synced = true;
+                        }
+                        early_push_prefill(so);
+                    }
                     const auto t1 = std::chrono::steady_clock::now();
                     bool blocked = false;
                     for (uint32_t spin = 0;; ++spin) {
@@ -576,6 +599,10 @@ int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
                     if (blocked) ++depth_stats_.blocked;
                     ++depth_stats_.waits;
                 } else {
+                    if (so.early && depth_seen_ == 0) {
+                        so.tok_synced = true;
+                        early_push_prefill(so);
+                    }
                     ++depth_stats_.late;
                 }
                 RAD_TRY(rad_event_sync(ev));

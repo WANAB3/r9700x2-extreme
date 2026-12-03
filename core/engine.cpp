@@ -1659,6 +1659,9 @@ int Engine::step_loop() {
          * (giving each position its RNG coordinate), so one push per row would stage (1+n)^2 rows.
          * `first_row` indexes sampled tokens, so it counts rows. */
         so.reqs.clear();
+        so.tok_synced = false;
+        so.early_pushed.clear();
+        so.early_overflow.clear();
         so.first_row.assign(plan.e.size(), -1);
         int32_t logit_row = 0;
         for (size_t i = 0; i < plan.e.size(); ++i) {
@@ -1935,6 +1938,10 @@ int Engine::step_loop() {
             res.first_row = so.first_row.data();
         }
         res.path = so.path.empty() ? nullptr : so.path.data();
+        if (!so.early_pushed.empty()) {
+            res.early_pushed   = so.early_pushed.data();
+            res.early_overflow = so.early_overflow.data();
+        }
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
         kv_test_before_commit(plan, so, b->step, ranks_);
 #endif
@@ -2012,6 +2019,9 @@ int Engine::collect_issue(StepOut& so, bool fence) {
     so.rb = nullptr;
     so.lg.clear();
     so.early = false;
+    so.tok_synced = false;
+    so.early_pushed.clear();
+    so.early_overflow.clear();
     if (so.n_rows <= 0) return RAD_OK;
     Rank& r0 = *ranks_[0];
     void* src = r0.ctx.buf_ptr(r0.tok_buf);
@@ -2544,7 +2554,8 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
     so.rows.resize((size_t)so.n_rows);
     /* Wait on an event, not the stream: a step issued ahead is queued behind it. With early ids
      * that is the ids' own copy; the step loop waits for the rest after the commit. */
-    RAD_TRY(rad_event_sync(so.early ? tok_end_ : step_end_));
+    if (!(so.early && so.tok_synced))
+        RAD_TRY(rad_event_sync(so.early ? tok_end_ : step_end_));
     std::memcpy(so.rows.data(), so.rb, (size_t)so.n_rows * sizeof(int32_t));
     so.rb = nullptr;
     RAD_TRY(collect_scored_rows());

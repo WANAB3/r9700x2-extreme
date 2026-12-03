@@ -192,6 +192,10 @@ public:
         /* A tree step's accepted nodes, [n_seq][RAD_SCHED_MAX_SPEC]: entry i's t-th accepted
          * draft is draft[path[i][t] - 1]. Null on a chain step, where it is draft[t]. */
         const int32_t*       path = nullptr;
+        /* Entries whose prefill-completion first token was already pushed to the sink while the
+         * drafter's adaptive passes were still running (Scheduler::early_push_prefill). */
+        const uint8_t*       early_pushed = nullptr;    /* [n_seq]: 1 = sink_push already done */
+        const uint8_t*       early_overflow = nullptr;  /* [n_seq]: 1 = early sink_push overflowed */
     };
 
     /* What commit left a sequence at: its committed length and whether it is still Running.
@@ -423,6 +427,13 @@ public:
     /* Fold the step's outcome back in: append tokens, roll back rejected speculation, retire
      * finished requests, feed the draft controller, and fill `r`'s report counts
      * (n_prefill_done, n_finished). */
+    /* Push prefill-completing first tokens to their sinks as soon as tok_end_ lands, while
+     * adaptive serial draft passes still run on the card. Marks early_pushed[i] = 1 so commit()
+     * does not push a duplicate. */
+    void            early_push_prefill(const int32_t* rows, int32_t n_rows,
+                                       const int32_t* first_row, int n_seq,
+                                       std::vector<uint8_t>* early_pushed,
+                                       std::vector<uint8_t>* early_overflow);
     int             commit(StepResult& r);
     /* Ends the step for timing; call once per loop iteration that ran a step, after the drafter,
      * so the draft rounds are charged to the step (see the definition). Without it the counters
