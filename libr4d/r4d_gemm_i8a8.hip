@@ -709,7 +709,7 @@ __global__ void splitk_reduce_kernel(const float* __restrict__ ws, uint16_t* __r
 }
 
 template <int RB = 0, uint32_t SB = kBlock>
-__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
+__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(SB == 256u ? 6 : 4)
 void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                              const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                              uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
@@ -721,7 +721,7 @@ void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restr
 /* The same int8 prefill tile over a row-major weight and row-major per-row scales: the container's
  * bytes, so a vision tower on the mapped tier needs no relayout. `w_ld` is the weight's row pitch
  * in bytes (one byte a code). */
-__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
+__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(4)
 void gemm_8a8_prefill_row_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                                  const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                                  uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,

@@ -820,12 +820,10 @@ struct IqrPre {
             typename D::Raw cur = D::fetch(cc, rt, wave, lane, wave < c.nkb), nxt;
             for (uint32_t kb = wave; kb < c.nkb; kb += kPWaves) {
                 if (kb + kPWaves < c.nkb) nxt = D::fetch(cc, rt, kb + kPWaves, lane, true);
-                uint32_t w[16];
-                D::rows(cur, cc, rb_ratio<F>(cc, rt * 16u + (lane & 15u), kb), w);
+                D::rows_to_tr(cur, cc, rb_ratio<F>(cc, rt * 16u + (lane & 15u), kb), tr, lane, rt, kb);
                 cur = nxt;
-                D::unzero(cc, rt, kb, w);
                 Stage8 s8[2];
-                frag(w, tr, lane, s8);
+                frag_load(tr, lane, s8);
 #pragma unroll
                 for (uint32_t h = 0; h < 2; ++h) {
                     uint8_t* d = fragp + ((size_t)rt * ksuper + 2u * kb + h) * kTileBytes +
