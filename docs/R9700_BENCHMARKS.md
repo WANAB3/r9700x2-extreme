@@ -10,18 +10,37 @@ All measurements use the exact same model (`qwen3.8-next-flash-uncensored-iqr-v4
 
 ### End-to-End vs Stock Radiance 2.4.0
 
-| Metric | Stock Radiance 2.4.0 (`spec=3`) | Round 9 (`ecc93be7`) | **Round 10 (TTFT & Prefill Kernels, `eb6dd467`)** | Total Gain vs Pre-mod / Stock |
+| Metric | Stock Radiance 2.4.0 (`spec=3`) | Round 10 (`2a7a77f0`) | **Round 11 (GDN + PF4 `RT=64` + GEMM Prefill, `42d206d4`)** | Total Gain vs Pre-mod / Stock |
 |---|---:|---:|---:|---:|
-| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` (`280.17` pre-mod) | `358.16 tok/s` (`510.5 / 303.3 / 260.7`) | **`358.23 tok/s`** (`code 509.91 / prose 303.64 / jp 261.15`) | **`+78.06 tok/s` (+27.9%)** vs pre-mod (`+71.86` vs stock) |
-| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | `347.19 tok/s` (`500.4 / 278.7 / 262.4`) | **`347.37 tok/s`** (`code 500.26 / prose 278.97 / jp 262.89`) | **`+54.37 tok/s` (+18.6%)** vs stock |
-| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`541.06` stock suffix) | `622.30 tok/s` (`py 621.0 / json 623.6`) | **`622.55 tok/s`** (`py 621.07 / json 624.03`) | **`+81.49 tok/s` (+15.1%)** vs stock suffix |
-| **16K Prefill (`16,722 tok` cold / `r6_bench`)** | `7,988 tok/s` (`2.09 s`) | `8,193.6 tok/s` (`2.04 s`) / `8,105.6` | **`9,045.4 tok/s`** (`1.85 s` TTFT) / **`8,907.3 tok/s`** (`1.88 s`) | **`+1,057 tok/s` (+13.2%)** vs stock (`-192.3 ms` vs R9) |
-| **32K Prefill (`33,332 tok` cold / `r6_bench`)** | `7,945 tok/s` (`4.20 s`) | `8,115.0 tok/s` (`4.11 s`) / `8,078.6` | **`9,045.7 tok/s`** (`3.69 s` TTFT) / **`8,941.1 tok/s`** (`3.73 s`) | **`+1,101 tok/s` (+13.9%)** vs stock (`-423.0 ms` vs R9) |
-| **Cold Boot Req #1 / Post-32K Prefill Decode (`code`)** | — | `396.36 / 399.43 tok/s` | **`397.36 / 401.06 tok/s`** | — |
-| **Added quality loss vs stock IQR-V4** | baseline | 0.00% | **0.00%** (5/5 bit-identical greedy SHAs + `r4d_selftest` 599/599 byte-identical + `chain_scalar_audit` 0 new violations) | Strictly lossless |
+| **General Greedy (`T=0.0`, 256 tok) avg** | `286.37 tok/s` (`280.17` pre-mod) | `358.23 tok/s` (`509.9 / 303.6 / 261.2`) | **`357.29 tok/s`** (`code 508.60 / prose 302.90 / jp 260.38`) | **`+77.12 tok/s` (+27.5%)** vs pre-mod (`+70.92` vs stock) |
+| **General Prod (`T=0.6, p=0.95, k=20`, 20-seed mean)** | `~293.0 tok/s` | `347.37 tok/s` (`500.3 / 279.0 / 262.9`) | **`346.60 tok/s`** (`code 498.88 / prose 278.40 / jp 262.53`) | **`+53.60 tok/s` (+18.3%)** vs stock |
+| **Verbatim Code Refactor / JSON Edit (`T=0.0`, 420 tok)** | — (`541.06` stock suffix) | `622.55 tok/s` (`py 621.1 / json 624.0`) | **`621.57 tok/s`** (`py 620.14 / json 623.00`) | **`+80.51 tok/s` (+14.9%)** vs stock suffix |
+| **16K Prefill (`16,722 tok` cold / `r6_bench`)** | `7,988 tok/s` (`2.09 s`) | `9,045.4 tok/s` (`1.85 s`) / `8,907.3` | **`9,218.4 tok/s`** (`1.816 s` TTFT, peak `9,241.7`) / **`9,014.9 tok/s`** | **`+1,230 tok/s` (+15.4%)** vs stock (`-34.4 ms` vs R10) |
+| **32K Prefill (`33,332 tok` cold / `r6_bench`)** | `7,945 tok/s` (`4.20 s`) | `9,045.7 tok/s` (`3.69 s`) / `8,941.1` | **`9,207.9 tok/s`** (`3.622 s` TTFT) / **`9,040.3 tok/s`** | **`+1,263 tok/s` (+15.9%)** vs stock (`-64.8 ms` vs R10) |
+| **Cold Boot Req #1 / Post-32K Prefill Decode (`code`)** | — | `397.36 / 401.06 tok/s` | **`405.66 / 400.83 tok/s`** | — |
+| **Added quality loss vs stock IQR-V4** | baseline | 0.00% | **0.00%** (5/5 bit-identical greedy SHAs + `r4d_selftest` 100% PASS across all 8 touched suites + `chain_scalar_audit` 0 new violations) | Strictly lossless |
 
 > *Round 6 live A/B numbers were measured on `--gpu-mode fabric` (300 W PPT-limited by locked clocks); switching back to `--gpu-mode compute` adds another ~`+1.5..+2.8 tok/s` decode and `+25..+48 tok/s` prefill on top.*
 
+
+### Back-to-Back Round 11 Progression (Strictly-Lossless Prefill Kernels with Decode Preserved at 350+ tok/s, `--gpu-mode compute`)
+
+Every Round 11 commit was verified bit-identical (`5/5` greedy SHA-256: `code: b4091360221c`, `prose: 75add69e4c64`, `jp: f0c1967a30d5`, `py_refactor: 633a31cf2f3d`, `json_copy: e21dd923840e`), `r4d_selftest` 100% PASS across all touched suites (`gdn_chunk_scan_k128_v128_c64_bf16`, `gdn_gated_rmsnorm_h128_bf16`, `gemm_i8a8_tiled`, `gemm_iqr_tiled`, `hc_read_e4m3`, `gated_quant_fp8`, `ar_hc_write`, `ar_gather_hc_write`), `chain_scalar_audit` 0 new violations (`44` baseline across 2,723 chained kernels), decode firmly preserved (`r6_bench`: `357.29 / 346.60 / 621.57 tok/s`), and `BUS_ERR=0`.
+
+| Commit / Stage | `t512` (`562 tok`) | `p4k` (`4,119 tok`) | `p16k` (`16,722 tok`) | `p16k_warm` (`16,725 tok`) | `p32k` (`33,332 tok`) | Key Change |
+|---|---:|---:|---:|---:|---:|---|
+| Round 10 baseline (`2a7a77f0`) | `103.0 ms` (`5,486`) | `474.2 ms` (`8,699`) | `1,850.0 ms` (`9,045.4`) | `302.8 ms` (`7,989`) | `3,687.2 ms` (`9,045.7`) | Locked Round 10 baseline (`r6_bench` `pf16k/pf32k`: `8,907.3 / 8,941.1 tok/s`) |
+| `f99c2379` + `6f4b68db` (Tracks C + D: GDN prefill) | `105.0 ms` (`5,405`) | `466.2 ms` (`8,851`) | `1,829.0 ms` (`9,180.8`, `-21.0 ms`) | `300.1 ms` (`8,066`) | `3,633.3 ms` (`9,180.2`, `-53.9 ms`) | Scoped `kb/vb` staging in `gdn_chunk_scan` (`136 -> 28 B` prologue/epilogue-only spill, 0 in-loop scratch ops; live `75.38 -> 60.11 ms`, `1.25×`); new fused op `gdn_gated_rmsnorm_had_quant_i8g` (`vgpr=36..42, spill=0`, omits dead bf16 `w.o.x`; live `32.31 -> 21.94 ms`, `1.47×`) |
+| **`9f63d283` + `42d206d4` (Tracks B/E0 + E1a: GEMM + `hc_read` PF4 `RT=64`)** | **`102.9 ms` (`5,515`)** | **`467.8 ms` (`8,847`)** | **`1,815.6 ms` (`9,218.4`, `-34.4 ms`)** | **`300.0 ms` (`8,065`, `-2.8 ms`)** | **`3,622.4 ms` (`9,207.9`, `-64.8 ms`)** | `gemm_i8a8` `R4D_WAVES(SB==256?6:4)` + `IqrPre::begin` streaming (`--perfiqr 6144: 473.1 -> 469.3 us`, `0 B` spill); `hc_up_mix_pf4_kernel<4, 64>` for `rows >= 1024` with single-buffered `pn[HC]` (`vgpr=203, lds=18432, spill=0`; `--perfhc 1024/2048: 218.2/400.9 -> 208.9/389.7 us`, `69.3 TFLOP/s`; `r6_bench` `pf16k/pf32k`: **`9,014.9 / 9,040.3 tok/s`**) |
+
+#### Round 11 Tested & Rejected (Reverted)
+- `r4d_moe_iqr.hip` cooperative LDS `X` staging (`kStageX`, `vgpr=184, spill=0`): regressed `--perfmoeiqr 4096` `1,844.6 -> 2,018.2 us` (`+9.4%`) because 160 `lds_barrier()`s broke asynchronous wave overlap on MALL-resident `X`.
+- `r4d_moe_iqr.hip` barrier-free `kHalfB` (`bq[2][4]` + `R4D_WAVES(8)`, `vgpr=192, spill=0`): regressed `gate_up B=4` (`2048: 1,045.4 -> 1,174.8 us`, `4096: 1,829.5 -> 2,010.5 us`) due to shorter half-tile load hiding and L1 contention at 4 WGs/CU.
+- `r4d_gemm_8a8_prefill.h` deferring `w8` prefetch past `tile()` (cut spill `24 -> 0 B`): regressed live `gemm_nt_q` by `+4.97 ms` (`350.19 -> 355.16 ms`) by exposing global `Sw` load latency; reverted while keeping `R4D_WAVES`.
+- `r4d_gemm_iqr.hip` B2b 2 row-tiles/claim in `IqrPre::begin`: regressed `--perfiqr 6144/8192` (`469.3 -> 483.6 us`, `633.8 -> 653.5 us`) by halving parallel decoder blocks from 8 to 4.
+- `hc_down_pf2_kernel<64>` (E1b, `vgpr=207, spill=0`): regressed `--perfhc 2048` by `+9.6 us` (`506.8 -> 516.4 us`) by halving CU occupancy (`128 -> 64` WGs); reverted while keeping `hc_up_mix_pf4_kernel<4, 64>` (E1a).
+- `gated_had_quant_i8g` `ushort4` + 8-wave multi-row batching (E2, `vgpr=40, spill=0`): failed to improve live `profile-ops` (`40.39 -> 40.90 ms` Rank 0, `36.13 -> 36.33 ms` Rank 1) because `M=20480, n=384` is already VRAM-bandwidth-bound and per-wave division added overhead; reverted.
+- `ar_hc_write` / `ar_gather_hc_write` `coded_staged` register caching (E3b) & `UNIFORM_ROW` scalarization (E3a): E3b exceeded the `96` VGPR ceiling required for 2 blocks/WGP (`64 >= 48` resident blocks on 32 WGPs at 1024 threads); E3a kept `vgpr <= 92, spill=0` but failed to improve live `ar_gather_hc_write` (`216.56 -> 217.69 ms` Rank 0); reverted.
 
 ### Back-to-Back Round 10 Progression (Strictly-Lossless TTFT & Prefill Optimizations, `--gpu-mode compute`)
 
