@@ -56,21 +56,69 @@ __device__ __forceinline__ int4 r4d_ar_gather_word(const R4dArGather& G,
       gate = s_g[r];
     }
   }
-  for (int j0 = 0; j0 < K; j0 += KU) {
-    int4 v[KU];
-    int ii[KU];
+  if constexpr (INV) {
+    if (K == 10) {
+      /* Two 5-wide batches instead of 4+4+2, hoisting ew loads alongside inv/ye loads. */
+      for (int j0 = 0; j0 < 10; j0 += 5) {
+        int4 v[5];
+        int ii[5];
+        float wj[5];
 #pragma unroll
-    for (int u = 0; u < KU; ++u) {
-      ii[u] = j0 + u < K ? (INV ? inv[(long)row * K + j0 + u] : s_i[r * K + j0 + u]) : -1;
-      v[u] = *reinterpret_cast<const int4*>(G.ye + (long)(ii[u] < 0 ? 0 : ii[u]) * G.ye_ld + i0);
+        for (int u = 0; u < 5; ++u) {
+          ii[u] = inv[(long)row * 10 + j0 + u];
+          wj[u] = bf2f(G.ew[(long)row * G.ew_ld + j0 + u]);
+        }
+#pragma unroll
+        for (int u = 0; u < 5; ++u)
+          v[u] = *reinterpret_cast<const int4*>(G.ye + (long)(ii[u] < 0 ? 0 : ii[u]) * G.ye_ld + i0);
+#pragma unroll
+        for (int u = 0; u < 5; ++u) {
+          if (ii[u] < 0) continue;
+          const unsigned short* ve = reinterpret_cast<const unsigned short*>(&v[u]);
+#pragma unroll
+          for (int e = 0; e < 8; ++e) acc[e] += wj[u] * bf2f(ve[e]);
+        }
+      }
+    } else {
+      for (int j0 = 0; j0 < K; j0 += KU) {
+        int4 v[KU];
+        int ii[KU];
+        float wj[KU];
+#pragma unroll
+        for (int u = 0; u < KU; ++u) {
+          const bool ok = j0 + u < K;
+          ii[u] = ok ? inv[(long)row * K + j0 + u] : -1;
+          wj[u] = ok ? bf2f(G.ew[(long)row * G.ew_ld + j0 + u]) : 0.0f;
+        }
+#pragma unroll
+        for (int u = 0; u < KU; ++u)
+          v[u] = *reinterpret_cast<const int4*>(G.ye + (long)(ii[u] < 0 ? 0 : ii[u]) * G.ye_ld + i0);
+#pragma unroll
+        for (int u = 0; u < KU; ++u) {
+          if (ii[u] < 0) continue;
+          const unsigned short* ve = reinterpret_cast<const unsigned short*>(&v[u]);
+#pragma unroll
+          for (int e = 0; e < 8; ++e) acc[e] += wj[u] * bf2f(ve[e]);
+        }
+      }
     }
+  } else {
+    for (int j0 = 0; j0 < K; j0 += KU) {
+      int4 v[KU];
+      int ii[KU];
 #pragma unroll
-    for (int u = 0; u < KU; ++u) {
-      if (ii[u] < 0) continue;
-      const float wj = INV ? bf2f(G.ew[(long)row * G.ew_ld + j0 + u]) : s_w[r * K + j0 + u];
-      const unsigned short* ve = reinterpret_cast<const unsigned short*>(&v[u]);
+      for (int u = 0; u < KU; ++u) {
+        ii[u] = j0 + u < K ? s_i[r * K + j0 + u] : -1;
+        v[u] = *reinterpret_cast<const int4*>(G.ye + (long)(ii[u] < 0 ? 0 : ii[u]) * G.ye_ld + i0);
+      }
 #pragma unroll
-      for (int e = 0; e < 8; ++e) acc[e] += wj * bf2f(ve[e]);
+      for (int u = 0; u < KU; ++u) {
+        if (ii[u] < 0) continue;
+        const float wj = s_w[r * K + j0 + u];
+        const unsigned short* ve = reinterpret_cast<const unsigned short*>(&v[u]);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] += wj * bf2f(ve[e]);
+      }
     }
   }
   int4 out;
@@ -100,14 +148,41 @@ __device__ __forceinline__ void r4d_ar_hc_write_word(const unsigned short* __res
   float v[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) v[j] = bf2f(yv[j]);
-  for (int c = 0; c < hc; ++c) {
-    const float g = bf2f(inj[(long)row * irow + c]);
-    int4* hp = reinterpret_cast<int4*>(h + (long)row * hrow + (long)c * n + i0);
-    int4 hv = *hp;
-    unsigned short* he = reinterpret_cast<unsigned short*>(&hv);
+  if (hc == 4) {
+    const unsigned short* const ip = inj + (long)row * irow;
+    const float g0 = bf2f(ip[0]), g1 = bf2f(ip[1]), g2 = bf2f(ip[2]), g3 = bf2f(ip[3]);
+    unsigned short* const hb = h + (long)row * hrow + i0;
+    int4* const hp0 = reinterpret_cast<int4*>(hb);
+    int4* const hp1 = reinterpret_cast<int4*>(hb + (long)n);
+    int4* const hp2 = reinterpret_cast<int4*>(hb + (long)n * 2);
+    int4* const hp3 = reinterpret_cast<int4*>(hb + (long)n * 3);
+    int4 hv0 = *hp0, hv1 = *hp1, hv2 = *hp2, hv3 = *hp3;
+    unsigned short* he0 = reinterpret_cast<unsigned short*>(&hv0);
+    unsigned short* he1 = reinterpret_cast<unsigned short*>(&hv1);
+    unsigned short* he2 = reinterpret_cast<unsigned short*>(&hv2);
+    unsigned short* he3 = reinterpret_cast<unsigned short*>(&hv3);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) he[j] = f2bf(bf2f(he[j]) + g * v[j]);
-    *hp = hv;
+    for (int j = 0; j < 8; ++j) he0[j] = f2bf(bf2f(he0[j]) + g0 * v[j]);
+    *hp0 = hv0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) he1[j] = f2bf(bf2f(he1[j]) + g1 * v[j]);
+    *hp1 = hv1;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) he2[j] = f2bf(bf2f(he2[j]) + g2 * v[j]);
+    *hp2 = hv2;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) he3[j] = f2bf(bf2f(he3[j]) + g3 * v[j]);
+    *hp3 = hv3;
+  } else {
+    for (int c = 0; c < hc; ++c) {
+      const float g = bf2f(inj[(long)row * irow + c]);
+      int4* hp = reinterpret_cast<int4*>(h + (long)row * hrow + (long)c * n + i0);
+      int4 hv = *hp;
+      unsigned short* he = reinterpret_cast<unsigned short*>(&hv);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) he[j] = f2bf(bf2f(he[j]) + g * v[j]);
+      *hp = hv;
+    }
   }
 }
 

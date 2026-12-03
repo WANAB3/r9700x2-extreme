@@ -297,6 +297,36 @@ __global__ void r4d_ar_gather_inv_kernel(int* __restrict__ inv, const int* __res
   }
 }
 
+__global__ void r4d_ar_gather_inv_clear_kernel(int* __restrict__ inv, int T) {
+  const int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+  const int i4 = i << 2;
+  if (i4 + 3 < T) {
+    *reinterpret_cast<int4*>(inv + i4) = make_int4(-1, -1, -1, -1);
+  } else {
+    for (int x = i4; x < T && x < i4 + 4; ++x) inv[x] = -1;
+  }
+}
+
+__global__ void r4d_ar_gather_inv_scatter_kernel(int* __restrict__ inv,
+                                                 const int* __restrict__ sorted, int T) {
+  const int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+  if (i < T) {
+    const int f = sorted[i];
+    if (f >= 0 && f < T) inv[f] = i;
+  }
+}
+
+static inline void launch_ar_gather_inv(int* inv, const int* sorted, int T, hipStream_t st) {
+  if (T <= 4096) {
+    r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>(inv, sorted, T);
+  } else {
+    const int nbc = ((T + 3) / 4 + 255) / 256;
+    r4d_ar_gather_inv_clear_kernel<<<nbc, 256, 0, st>>>(inv, T);
+    const int nbs = (T + 255) / 256;
+    r4d_ar_gather_inv_scatter_kernel<<<nbs, 256, 0, st>>>(inv, sorted, T);
+  }
+}
+
 // CH `r4dchain`: the chained form (r4d_chain.h); no block returns early.
 template <bool INV, class CH>
 __global__ void r4d_ar_gather_hc_write_kernel(
@@ -916,7 +946,9 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
       if (MODE == 0) {
         v = y4[k];
       } else {
-        const int row = k / wpr, i0 = (k - row * wpr) * 8;
+        const int row_raw = k / wpr;
+        const int row = (wpr & 31) == 0 ? __builtin_amdgcn_readfirstlane(row_raw) : row_raw;
+        const int i0 = (k - row * wpr) * 8;
         v = r4d_ar_gather_word<MODE == 2>(G, inv, s_i, s_w, s_g, row, row - row_lo, i0);
         y4[k] = v;
       }
@@ -962,7 +994,9 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
     for (int k = s0 + tid; k < e; k += nt) {
       const int4 r = vadd<__hip_bfloat16, 8>(y4[k], r4d_arc2_get(ms, k - lane));
       y4[k] = r;
-      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      const int row_raw = k / wpr;
+      const int row = (wpr & 31) == 0 ? __builtin_amdgcn_readfirstlane(row_raw) : row_raw;
+      const int i0 = (k - row * wpr) * 8;
       r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
                            reinterpret_cast<const unsigned short*>(&r));
     }
@@ -1260,7 +1294,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr, stg)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      launch_ar_gather_inv((int*)inv, (const int*)sorted, G.T, st);
       R4D_ARGHWS(2, R4dUnchained, (const int*)inv);
     } else if (chain) {
       R4D_ARGHWS(1, r4dchain, nullptr);
@@ -1277,7 +1311,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      launch_ar_gather_inv((int*)inv, (const int*)sorted, G.T, st);
       R4D_ARGHWC(2, R4dUnchained, (const int*)inv);
     } else if (chain) {
       R4D_ARGHWC(1, r4dchain, nullptr);
@@ -1297,7 +1331,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
     if (chain) R4D_ARGHWR(r4dchain); else R4D_ARGHWR(R4dUnchained);
 #undef R4D_ARGHWR
   } else if (by_inv) {
-    r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+    launch_ar_gather_inv((int*)inv, (const int*)sorted, G.T, st);
     R4D_ARGHW(true, R4dUnchained, (const int*)inv);
   } else if (chain) {
     R4D_ARGHW(false, r4dchain, nullptr);
@@ -1312,8 +1346,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
  * kernel and launch as above. */
 int r4d_ar_gather_inv(long inv, long sorted, long T, long stream_i) {
   if (!inv || !sorted || T < 1) return -1;
-  r4d_ar_gather_inv_kernel<<<1, 1024, 0, (hipStream_t)stream_i>>>((int*)inv, (const int*)sorted,
-                                                                  (int)T);
+  launch_ar_gather_inv((int*)inv, (const int*)sorted, (int)T, (hipStream_t)stream_i);
   return (int)hipGetLastError();
 }
 
