@@ -87,12 +87,12 @@ All Round 6 commits verified 5/5 bit-identical greedy SHA-256 (`code: b409136022
 
 | Commit / Stage | Greedy avg (`code / prose / jp`) | Prod20 `T=0.6` (`code / prose / jp`) | Edit Greedy (`py / json`) | 16K / 32K Prefill (cold+warm; *warm) | Key Change |
 |---|---:|---:|---:|---:|---|
-| Round 5 baseline (`b097e855`, `fabric`) | `345.65` (`489.9 / 293.6 / 253.5`) | `320.77` (`456.6 / 261.2 / 244.5`) | `601.17` | `8,085.6 / 8,057.4` | Round 6 baseline (`fabric`) |
-| Step 2 (`11d5bcaa`) | `346.69` (`491.1 / 294.5 / 254.5`) | `322.32` (`458.3 / 263.0 / 245.7`) | `604.42` (`604.0 / 604.9`) | `8,071.4 / 8,057.3` | Startup lent KV/arena prefill (`7,127` experts in `193 ms` ranked by `profile_share`), adaptive flex turnover slots (`n_turn == 0` fix), `2000 -> 250 ms` post-prefill arena re-loan |
-| Step 3 (`2afec048`) | `346.69` | `322.32` | `604.42` | `*8,196.5 / *8,164.8` | Replace 10 pure-LDS `__syncthreads()` with `hc_lds_barrier()` in prefill `hc_read` kernels (`+125 / +108 tok/s`) |
-| Step 4b (`e55f88d7`) | `348.33` (`493.9 / 295.5 / 255.6`) | `324.01` (`460.9 / 264.4 / 246.7`) | `606.97` (`606.4 / 607.5`) | `8,078.4 / 8,069.0` | Compact decode/MTP batch upload (`~240 KiB -> ~7.75 KiB` + live token slices) and chained `gfx12` `SCOPE_SYS` H2D/D2H blits (`r4dchain_copy_ranges_h2d_small`, `r4dchain_copy_link_{h2d,d2h}`, `r4dchain_copy2d_d2h8`) |
-| Step 4c (`efa9cd1e`) | `350.61` (`497.8 / 297.4 / 256.7`) | `325.75` (`463.7 / 265.7 / 247.8`) | `607.63` (`606.6 / 608.7`) | `8,076.2 / 8,061.8` | Skip unused device PLE draft hints (`ngram_hint` + `op_hint_gather` via `rad_ctx_op_domain`) and unused system-scope `host_touch_ev_` barriers when `host_op_count_ == 0` |
-| Step 4d (`8342bd78`) | `350.49` (`497.4 / 297.3 / 256.8`) | `325.86` (`463.7 / 265.8 / 248.0`) | `608.03` (`606.8 / 609.3`) | `8,107.4 / 8,083.6` | Write device `embed_lookup_q` directly to VRAM `b_embd` (eliminates `160 MiB`/`320 MiB` PCIe bounce per 16K/32K prefill, zero extra VRAM) + `RAD_EVENT_NO_EPOCH` for `tok_end_` |
+| Round 5 baseline (`2d9a4a75`, `fabric`) | `345.65` (`489.9 / 293.6 / 253.5`) | `320.77` (`456.6 / 261.2 / 244.5`) | `601.17` | `8,085.6 / 8,057.4` | Round 6 baseline (`fabric`) |
+| Step 2 (`3d9f5706`) | `346.69` (`491.1 / 294.5 / 254.5`) | `322.32` (`458.3 / 263.0 / 245.7`) | `604.42` (`604.0 / 604.9`) | `8,071.4 / 8,057.3` | Startup lent KV/arena prefill (`7,127` experts in `193 ms` ranked by `profile_share`), adaptive flex turnover slots (`n_turn == 0` fix), `2000 -> 250 ms` post-prefill arena re-loan |
+| Step 3 (`38d87f6d`) | `346.69` | `322.32` | `604.42` | `*8,196.5 / *8,164.8` | Replace 10 pure-LDS `__syncthreads()` with `hc_lds_barrier()` in prefill `hc_read` kernels (`+125 / +108 tok/s`) |
+| Step 4b (`5f510b0b`) | `348.33` (`493.9 / 295.5 / 255.6`) | `324.01` (`460.9 / 264.4 / 246.7`) | `606.97` (`606.4 / 607.5`) | `8,078.4 / 8,069.0` | Compact decode/MTP batch upload (`~240 KiB -> ~7.75 KiB` + live token slices) and chained `gfx12` `SCOPE_SYS` H2D/D2H blits (`r4dchain_copy_ranges_h2d_small`, `r4dchain_copy_link_{h2d,d2h}`, `r4dchain_copy2d_d2h8`) |
+| Step 4c (`085a2f8e`) | `350.61` (`497.8 / 297.4 / 256.7`) | `325.75` (`463.7 / 265.7 / 247.8`) | `607.63` (`606.6 / 608.7`) | `8,076.2 / 8,061.8` | Skip unused device PLE draft hints (`ngram_hint` + `op_hint_gather` via `rad_ctx_op_domain`) and unused system-scope `host_touch_ev_` barriers when `host_op_count_ == 0` |
+| Step 4d (`c2645a24`) | `350.49` (`497.4 / 297.3 / 256.8`) | `325.86` (`463.7 / 265.8 / 248.0`) | `608.03` (`606.8 / 609.3`) | `8,107.4 / 8,083.6` | Write device `embed_lookup_q` directly to VRAM `b_embd` (eliminates `160 MiB`/`320 MiB` PCIe bounce per 16K/32K prefill, zero extra VRAM) + `RAD_EVENT_NO_EPOCH` for `tok_end_` |
 | **Step 5 (final YAML)** | **`351.00`** (`498.3 / 297.5 / 257.2`) | **`338.03`** (`488.4 / 274.5 / 251.2`) | **`608.59`** (`607.5 / 609.7`) | **`8,123.0 / 8,097.7`** (`*8,297.6 / *8,249.8`) | `draft-depth-max: 9`, `draft-depth-stat: path`, `draft-depth-stop: 0.78`, `draft-depth-stop-greedy: 0.75`, `RADIANCE_MTP_TREE=1` (40-seed `T=0.6`: `338.15`, 15-seed `T=0.7`: `336.46`) |
 
 ### Back-to-Back Round 5 Progression (Hardware-Timestamp Guided, `--gpu-mode compute`)
@@ -101,11 +101,11 @@ All Round 5 commits were verified on the exact same hardware, model, tune cache 
 
 | Commit / Stage | Greedy avg (`code / prose / jp`) | Prod `T=0.6` (`10-seed`; `*20-seed`) | Edit Greedy (`py / json`) | 16K Prefill | `cyc[2]` / `cyc[9]` | Key Change |
 |---|---:|---:|---:|---:|---:|---|
-| Round 4 HEAD (`0c765114`) | `342.59` (`484.0 / 291.7 / 252.1`) | `317.14` (`318.85*`) | `578.83` (`572.1 / 585.6`) | `8,061.6` | `9,519 / 17,791 µs` | Round 5 baseline |
-| Step 3 (`a37e622f`) | `344.53` (`487.0 / 293.0 / 253.6`) | `319.54` | `582.05` (`575.2 / 588.9`) | `8,080.8` | `9,482 / 17,622 µs` | Warp-row `spechub_propose` (`240B -> 0B` spill, `12.9 -> 4.4 µs/rd`), zero-flush `SCOPE_SYS` Wave32 `r4dchain_depth_readback` with early `rad_chain_done()`, chained `embed_lookup_q`, AQL `!foreign` drop |
-| Step 4 (`2b70567a`) | `344.95` (`488.2 / 293.2 / 253.5`) | `319.90` | `589.22` (`583.7 / 594.8`) | `8,089.0` | `9,458 / 17,533 µs` | Chained `r4dchain_wtab_patch`, pre-pass hoist of ready `kTapeTable` refreshes with `wtab_gather_`, contiguous `kTapePlay` coalescing, completed `a_event_wait` barrier dedup |
-| Step 5a (`bb07e4b0`) | `347.04` (`491.7 / 294.7 / 254.8`) | `321.87` | `593.83` (`588.6 / 599.1`) | `8,093.4` | `9,439 / 17,481 µs` | GDN `kk[64]`/`qq[64]` live-range split (`vgpr 256+9spill/36B -> 235/0B` while keeping `szg` in LDS), `lds_barrier()` in `r4d_gemm_iqr` + `r4d_gemm_i8a8` |
-| **Step 5c (`4a4f8e51`)** | **`347.23`** (`347.11` final) | **`322.14` (`323.61*`)** | **`594.50`** (`json 601.0` final) | **`8,111.1`** | **`9,435 / 17,409 µs`** | Chained `r4dchain_trav_verify` (`0 B` scratch) + chained small H2D blit copies (`<= 64 KiB`, `r4dchain_copy_link` / `r4dchain_copy1`) across `Sampler::run()` |
+| Round 4 HEAD (`7ac7bf44`) | `342.59` (`484.0 / 291.7 / 252.1`) | `317.14` (`318.85*`) | `578.83` (`572.1 / 585.6`) | `8,061.6` | `9,519 / 17,791 µs` | Round 5 baseline |
+| Step 3 (`0ddbe6f7`) | `344.53` (`487.0 / 293.0 / 253.6`) | `319.54` | `582.05` (`575.2 / 588.9`) | `8,080.8` | `9,482 / 17,622 µs` | Warp-row `spechub_propose` (`240B -> 0B` spill, `12.9 -> 4.4 µs/rd`), zero-flush `SCOPE_SYS` Wave32 `r4dchain_depth_readback` with early `rad_chain_done()`, chained `embed_lookup_q`, AQL `!foreign` drop |
+| Step 4 (`4f1e11e4`) | `344.95` (`488.2 / 293.2 / 253.5`) | `319.90` | `589.22` (`583.7 / 594.8`) | `8,089.0` | `9,458 / 17,533 µs` | Chained `r4dchain_wtab_patch`, pre-pass hoist of ready `kTapeTable` refreshes with `wtab_gather_`, contiguous `kTapePlay` coalescing, completed `a_event_wait` barrier dedup |
+| Step 5a (`4c1b3ffd`) | `347.04` (`491.7 / 294.7 / 254.8`) | `321.87` | `593.83` (`588.6 / 599.1`) | `8,093.4` | `9,439 / 17,481 µs` | GDN `kk[64]`/`qq[64]` live-range split (`vgpr 256+9spill/36B -> 235/0B` while keeping `szg` in LDS), `lds_barrier()` in `r4d_gemm_iqr` + `r4d_gemm_i8a8` |
+| **Step 5c (`7da7314a`)** | **`347.23`** (`347.11` final) | **`322.14` (`323.61*`)** | **`594.50`** (`json 601.0` final) | **`8,111.1`** | **`9,435 / 17,409 µs`** | Chained `r4dchain_trav_verify` (`0 B` scratch) + chained small H2D blit copies (`<= 64 KiB`, `r4dchain_copy_link` / `r4dchain_copy1`) across `Sampler::run()` |
 
 ### Back-to-Back Round 4 A/B (20 Seeds / 60 General Prod Requests + Edit + Long-Ctx)
 
@@ -124,7 +124,7 @@ Measured back-to-back on the same host state (`max-num-seqs=2`, `gpu-headroom-mi
 
 | Stage | Greedy (`T=0.0`) | Prod (`T=0.6, s42`) | Depth-9 cycle (`cyc[9]`) | Long-ctx QSA decode |
 |---|---:|---:|---:|---:|
-| Round 2 base (`4d4a831b`) | `334.79 tok/s` (`463.3/286.6/254.5`) | `302.75 tok/s` | `18,654 µs` | `229.30 tok/s` |
+| Round 2 base (`fbfe3098`) | `334.79 tok/s` (`463.3/286.6/254.5`) | `302.75 tok/s` | `18,654 µs` | `229.30 tok/s` |
 | + `hc_read_s_down` (88 VGPR / 8.8 KiB LDS) | `337.56 tok/s` (`470.8/287.4/254.5`) | — | `17,752 µs` (`-902 µs`) | — |
 | + 2-rank AR 0-spill + reg `all_reduce` + LDS bar | `337.33 tok/s` (`469.9/287.3/254.8`) | `303.34 tok/s` | `17,716 µs` (`-36 µs`) | — |
 | + Paged attn `streamV` (48→0 VGPR spills) | `338.36 tok/s` (`471.6/287.7/255.8`) | `304.46 tok/s` | `17,703 µs` (`-13 µs`) | — |
@@ -187,11 +187,11 @@ Every change in this branch is modular, configurable, and passes `r4d_selftest` 
 
 ### Round 7 (M1–M3 + Final Lossless Polish, `max-num-seqs=1, max-num-batched-tokens=4096`)
 
-17. **Draft-head expert pinning, word-handshake AR, and `hc_up_w128_body` (M1, `6b6db781`)** (`core/place/{planner,mover}.cpp`, `libr4d/r4d_ar_seq.h`, `libr4d/r4d_hc_bf16.hip`, `libr4d/r4d_rowtopk_bf16.hip`)
+17. **Draft-head expert pinning, word-handshake AR, and `hc_up_w128_body` (M1, `7e3a0099`)** (`core/place/{planner,mover}.cpp`, `libr4d/r4d_ar_seq.h`, `libr4d/r4d_hc_bf16.hip`, `libr4d/r4d_rowtopk_bf16.hip`)
     - Pins all `512/512` `blk.48` draft-head routed experts in VRAM (`0` off-device), adds `r4d_ar_word_handshake_w` and `hc_up_w128_body` for `M <= 8` decode.
-18. **Zero-sync Dekker `RankBarrier`, tape burst coalescing, and RheoSampling tree tuning (M2, `da4872b1`)** (`core/runtime/{rank_barrier.*,ctx.cpp,issue.cpp}`, `core/device/aql.cpp`, `core/engine.cpp`, `core/engine_draft.cpp`)
+18. **Zero-sync Dekker `RankBarrier`, tape burst coalescing, and RheoSampling tree tuning (M2, `06760071`)** (`core/runtime/{rank_barrier.*,ctx.cpp,issue.cpp}`, `core/device/aql.cpp`, `core/engine.cpp`, `core/engine_draft.cpp`)
     - Dekker `seq_cst` spin `RankBarrier`, `Ctx::play_pass` `wtab_dirty_` + 1-play coalescing, `KVManager::follow()` `loan_tokens()` fast path, `PlayRun::end()`, and tuned `RADIANCE_MTP_TREE="rheo:w=2,b=8,d=2,bq=0.20,fq=0.55"`.
-19. **B=1 kernel/AR overlap & GQA-12 tree/i8 / GDN f16 wiring (M3, `33ed139f`)** (`libr4d/r4d_ar_hc.h`, `libr4d/r4d_ar_oneshot_2rank_exact.hip`, `libr4d/r4d_attn_paged_gqa8.hip`, `libr4d/r4d_moe_iqr.hip`, `libr4d/r4d_rows.cpp`, `arch/common/rad_block_mtp_hc.h`)
+19. **B=1 kernel/AR overlap & GQA-12 tree/i8 / GDN f16 wiring (M3, `32e02fb5`)** (`libr4d/r4d_ar_hc.h`, `libr4d/r4d_ar_oneshot_2rank_exact.hip`, `libr4d/r4d_attn_paged_gqa8.hip`, `libr4d/r4d_moe_iqr.hip`, `libr4d/r4d_rows.cpp`, `arch/common/rad_block_mtp_hc.h`)
     - `KU=10` gather+AR overlap, inline `r4d_ar_seq_take`, `moe_iqr` tail guard, and `M <= 16` GQA-12 tree decode + `i8` / `state=f16` plumbing.
 20. **Final lossless polish & VRAM/config audit (HEAD)** (`libr4d/r4d_gemm_iqr.hip`, `core/engine.cpp`, `core/engine_bringup.cpp`, `core/device/dispatch.cpp`, `configs/r9700-x2-flashnext-lossless.yaml`)
     - Skips redundant `D::stage` + `lds_barrier()` for `D::MAD` (`TrellisMad`) in `iqr_m16_kernel` (`~8.7%` of B=1 GPU time; verified bit-exact by `r4d_selftest --case gemm_iqr_nt_m64` and `gemm_iqr_gated`, `0` scalar-audit violations).
