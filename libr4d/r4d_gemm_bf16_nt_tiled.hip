@@ -105,12 +105,12 @@ __global__ __launch_bounds__(256) void r4d_gemm_bf16_nt_tiled_kernel(
   const int nk = K / BT_BK;
   int left = spk;                                 // k steps to the end of this split slice
   for (int kt = 0; kt < nk; ++kt) {
-    __syncthreads();                              // the previous tile's fragments are all read
+    lds_barrier();                            // the previous tile's fragments are all read
 #pragma unroll
     for (int i = 0; i < AL; ++i) *(r4d_u32x4*)adst[i] = ra[i];
 #pragma unroll
     for (int i = 0; i < WL; ++i) *(r4d_u32x4*)wdst[i] = rw[i];
-    __syncthreads();
+    lds_barrier();
     if (kt + 1 < nk) {
       const unsigned k1 = (unsigned)(kt + 1) * BT_BK;
 #pragma unroll

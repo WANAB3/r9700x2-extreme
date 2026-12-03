@@ -17,6 +17,7 @@
 // Fragment rows are clamped, not masked: rows past M or N re-read the last valid row and their
 // results are never stored.
 #include "r4d.h"
+#include "r4d_common.h"
 #include "r4d_gemm_args.h"
 #include "r4d_bf16_gemm_rows.h"
 #include "r4d_gdn_wmma.h"
@@ -113,10 +114,10 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
   const int nthreads = WV * SK * WAVE32;
 #pragma unroll
   for (int i = 0; i < MT; i++) {
-    __syncthreads();
+    lds_barrier();
 #pragma unroll
     for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[i][e];   // conflict-free
-    __syncthreads();
+    lds_barrier();
     for (int idx = tid; idx < WV * 256; idx += nthreads) {
       const int col = idx >> 8, off = idx & 255;
       float v = 0.f;
