@@ -283,7 +283,7 @@ void r4d_attn_sparse_prefill_ghq_body(const R4DArgs& a, const R4DGateQuant& gq) 
     constexpr float PGROW  = D::GROW;
 
     __shared__ union {
-        uint16_t sV[W][32 * VSTR];
+        uint16_t sV[W][2][32 * VSTR];
         uint16_t sEpi[W_EPI][GQA * HEAD_DIM];
     } smem;
 
@@ -393,22 +393,33 @@ void r4d_attn_sparse_prefill_ghq_body(const R4DArgs& a, const R4DGateQuant& gq) 
                     for (int j = 0; j < 2; ++j) s = D::wmma(kb[j], qf[g + j], s);
                 }
             } else {
+                uint4 kraw_cur[KPF];
+                #pragma unroll
+                for (int j = 0; j < KPF; ++j)
+                    kraw_cur[j] = *(const uint4*)(grow + 16 * j + 8 * h);
                 #pragma unroll
                 for (int g = 0; g < NKS; g += KPF) {
+                    uint4 kraw_nxt[KPF];
+                    const int gn = (g + KPF < NKS) ? (g + KPF) : g;
+                    #pragma unroll
+                    for (int j = 0; j < KPF; ++j)
+                        kraw_nxt[j] = *(const uint4*)(grow + 16 * (gn + j) + 8 * h);
                     frag16 kb[KPF];
                     #pragma unroll
                     for (int j = 0; j < KPF; ++j) {
-                        const uint4 u = *(const uint4*)(grow + 16 * (g + j) + 8 * h);
+                        const uint4 u = kraw_cur[j];
                         kb[j] = D::mk(make_uint2(D::from_bf16w(u.x), D::from_bf16w(u.y)),
                                       make_uint2(D::from_bf16w(u.z), D::from_bf16w(u.w)));
                     }
                     sched_barrier();
                     #pragma unroll
                     for (int j = 0; j < KPF; ++j) s = D::wmma(kb[j], qf[g + j], s);
+                    #pragma unroll
+                    for (int j = 0; j < KPF; ++j) kraw_cur[j] = kraw_nxt[j];
                 }
             }
 
-            // Issue first 32-dim V chunk loads concurrently with softmax + rescale.
+            // Issue first 32-dim V chunk load concurrently with softmax + rescale.
             uint4 vv[2];
             loadV_chunk(0, k0, blk, vv);
 
@@ -453,20 +464,20 @@ void r4d_attn_sparse_prefill_ghq_body(const R4DArgs& a, const R4DGateQuant& gq) 
             }
             const frag16 p16 = D::mk(make_uint2(pw[0], pw[1]), make_uint2(pw[2], pw[3]));
 
-            uint16_t* const svw = smem.sV[w];
             #pragma unroll
             for (int ch = 0; ch < 8; ++ch) {
+                uint16_t* const sv_cur = smem.sV[w][ch & 1];
                 #pragma unroll
                 for (int kg = 0; kg < 2; ++kg) {
                     const uint4 v = vv[kg];
-                    uint16_t* dst = &svw[(vg * 8 + vj) * VSTR + kg * 8];
+                    uint16_t* dst = &sv_cur[(vg * 8 + vj) * VSTR + kg * 8];
                     *(uint2*)(dst)     = make_uint2(D::from_bf16w(v.x), D::from_bf16w(v.y));
                     *(uint2*)(dst + 4) = make_uint2(D::from_bf16w(v.z), D::from_bf16w(v.w));
                 }
-                asm volatile("s_wait_dscnt 0x0" ::: "memory");
                 if (ch + 1 < 8) loadV_chunk(ch + 1, k0, blk, vv);
+                asm volatile("s_wait_dscnt 0x0" ::: "memory");
 
-                const uint16_t* vbase = &svw[c * VSTR + 8 * h];
+                const uint16_t* vbase = &sv_cur[c * VSTR + 8 * h];
                 frag16 vb[2];
                 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
@@ -557,12 +568,12 @@ void r4d_attn_sparse_prefill_ghq_body(const R4DArgs& a, const R4DGateQuant& gq) 
     if constexpr (W == 1) {
         emit_epi();
     } else if constexpr (W <= W_EPI) {
-        __syncthreads();
+        lds_barrier();
         emit_epi();
     } else {
-        __syncthreads();
+        lds_barrier();
         if (w < W_EPI) emit_epi();
-        __syncthreads();
+        lds_barrier();
         if (w >= W_EPI) emit_epi();
     }
 }
@@ -627,7 +638,7 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
             !a->cu_q && !a->spec_parent && !a->v_descale && !a->window &&
             gq && gq->i8 && gq->rot) {
 #define G8_QSA_E(K_)                                                                           \
-            emit_rc = R4D_EMIT(stream, (K_<1, G8_GQA, G8_BLOCK_SIZE, 2>),                      \
+            emit_rc = R4D_EMIT(stream, (K_<1, G8_GQA, G8_BLOCK_SIZE, 1>),                      \
                                dim3(a->num_seqs, a->kv_heads, 1),                              \
                                dim3(32), 0, *a, *gq)
             if (a->chain) G8_QSA_E(r4dchain_attn_sparse_prefill_ghq);

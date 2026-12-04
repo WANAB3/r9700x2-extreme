@@ -81,10 +81,10 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
         /* The sequence of query `m`. Exactly one i matches, so the store is deterministic. A query
          * past the batch matches nothing and ends the tile. */
         if (threadIdx.x == 0) sh_seq = -1;
-        __syncthreads();
+        lds_barrier();
         for (int i = (int)threadIdx.x; i < nseq; i += kThreads)
             if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-        __syncthreads();
+        lds_barrier();
         const int seq = sh_seq;
         if (seq < 0) return;
         const int mend = cu[seq + 1] < m0 + kQT ? cu[seq + 1] : m0 + kQT;
@@ -101,7 +101,7 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
         const int b0 = (int)blockIdx.x * (kWaves * kBPW);
         if (nbs <= 0 || b0 >= nbs) {
             m = mend;
-            if (m < m0 + kQT) __syncthreads();
+            if (m < m0 + kQT) lds_barrier();
             continue;
         }
         const int b1 = (b0 + kWaves * kBPW) < nbs ? (b0 + kWaves * kBPW) : nbs;
@@ -208,7 +208,7 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
         }
         m = mend;
         /* The next part resets sh_seq, so all reads of it must be done. */
-        __syncthreads();
+        lds_barrier();
     }
 }
 

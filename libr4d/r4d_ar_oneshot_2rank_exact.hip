@@ -250,12 +250,48 @@ __global__ void r4d_ar_hc_write_kernel(
     for (int i = 0; i < 8; ++i) {
       const int k = start + tid + i * nt;
       if (k < end) {
-        const int4 r = vadd<__hip_bfloat16, 8>(loc[i], ms[k]);
-        y4[k] = r;
         const int row = k / wpr, i0 = (k - row * wpr) * 8;
-        r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
-                             reinterpret_cast<const unsigned short*>(&r));
+        if (hc == 4 && ((uintptr_t)(inj + (long)row * irow) & 7u) == 0u) {
+          const int4 mv = ms[k];
+          R4dArHcPre4 pre4;
+          r4d_ar_hc_write_load4(inj, h, row, i0, n, irow, hrow, pre4);
+          const int4 r = vadd<__hip_bfloat16, 8>(loc[i], mv);
+          y4[k] = r;
+          r4d_ar_hc_write_apply4(h, row, i0, n, hrow, reinterpret_cast<const unsigned short*>(&r), pre4);
+        } else {
+          const int4 r = vadd<__hip_bfloat16, 8>(loc[i], ms[k]);
+          y4[k] = r;
+          r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                               reinterpret_cast<const unsigned short*>(&r));
+        }
       }
+    }
+  } else if (hc == 4 && (((uintptr_t)inj & 7u) == 0u) && ((irow & 3) == 0)) {
+    int k = start + tid;
+    for (; k + nt < end; k += 2 * nt) {
+      const int k0 = k, k1 = k + nt;
+      const int row0 = k0 / wpr, i0_0 = (k0 - row0 * wpr) * 8;
+      const int row1 = k1 / wpr, i0_1 = (k1 - row1 * wpr) * 8;
+      const int4 y0 = y4[k0], m0 = ms[k0];
+      const int4 y1 = y4[k1], m1 = ms[k1];
+      R4dArHcPre4 p0, p1;
+      r4d_ar_hc_write_load4(inj, h, row0, i0_0, n, irow, hrow, p0);
+      r4d_ar_hc_write_load4(inj, h, row1, i0_1, n, irow, hrow, p1);
+      const int4 r0 = vadd<__hip_bfloat16, 8>(y0, m0);
+      const int4 r1 = vadd<__hip_bfloat16, 8>(y1, m1);
+      y4[k0] = r0;
+      y4[k1] = r1;
+      r4d_ar_hc_write_apply4(h, row0, i0_0, n, hrow, reinterpret_cast<const unsigned short*>(&r0), p0);
+      r4d_ar_hc_write_apply4(h, row1, i0_1, n, hrow, reinterpret_cast<const unsigned short*>(&r1), p1);
+    }
+    for (; k < end; k += nt) {
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      const int4 yv = y4[k], mv = ms[k];
+      R4dArHcPre4 p0;
+      r4d_ar_hc_write_load4(inj, h, row, i0, n, irow, hrow, p0);
+      const int4 r = vadd<__hip_bfloat16, 8>(yv, mv);
+      y4[k] = r;
+      r4d_ar_hc_write_apply4(h, row, i0, n, hrow, reinterpret_cast<const unsigned short*>(&r), p0);
     }
   } else {
     for (int k = start + tid; k < end; k += nt) {
@@ -431,12 +467,48 @@ __global__ void r4d_ar_gather_hc_write_kernel(
     for (int i = 0; i < 8; ++i) {
       const int k = start + tid + i * nt;
       if (k < end) {
-        const int4 r = vadd<__hip_bfloat16, 8>(loc[i], ms[k]);
-        y4[k] = r;
         const int row = k / wpr, i0 = (k - row * wpr) * 8;
-        r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
-                             reinterpret_cast<const unsigned short*>(&r));
+        if (hc == 4 && ((uintptr_t)(inj + (long)row * irow) & 7u) == 0u) {
+          const int4 mv = ms[k];
+          R4dArHcPre4 pre4;
+          r4d_ar_hc_write_load4(inj, h, row, i0, n, irow, hrow, pre4);
+          const int4 r = vadd<__hip_bfloat16, 8>(loc[i], mv);
+          y4[k] = r;
+          r4d_ar_hc_write_apply4(h, row, i0, n, hrow, reinterpret_cast<const unsigned short*>(&r), pre4);
+        } else {
+          const int4 r = vadd<__hip_bfloat16, 8>(loc[i], ms[k]);
+          y4[k] = r;
+          r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                               reinterpret_cast<const unsigned short*>(&r));
+        }
       }
+    }
+  } else if (hc == 4 && (((uintptr_t)inj & 7u) == 0u) && ((irow & 3) == 0)) {
+    int k = start + tid;
+    for (; k + nt < end; k += 2 * nt) {
+      const int k0 = k, k1 = k + nt;
+      const int row0 = k0 / wpr, i0_0 = (k0 - row0 * wpr) * 8;
+      const int row1 = k1 / wpr, i0_1 = (k1 - row1 * wpr) * 8;
+      const int4 y0 = y4[k0], m0 = ms[k0];
+      const int4 y1 = y4[k1], m1 = ms[k1];
+      R4dArHcPre4 p0, p1;
+      r4d_ar_hc_write_load4(inj, h, row0, i0_0, n, irow, hrow, p0);
+      r4d_ar_hc_write_load4(inj, h, row1, i0_1, n, irow, hrow, p1);
+      const int4 r0 = vadd<__hip_bfloat16, 8>(y0, m0);
+      const int4 r1 = vadd<__hip_bfloat16, 8>(y1, m1);
+      y4[k0] = r0;
+      y4[k1] = r1;
+      r4d_ar_hc_write_apply4(h, row0, i0_0, n, hrow, reinterpret_cast<const unsigned short*>(&r0), p0);
+      r4d_ar_hc_write_apply4(h, row1, i0_1, n, hrow, reinterpret_cast<const unsigned short*>(&r1), p1);
+    }
+    for (; k < end; k += nt) {
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      const int4 yv = y4[k], mv = ms[k];
+      R4dArHcPre4 p0;
+      r4d_ar_hc_write_load4(inj, h, row, i0, n, irow, hrow, p0);
+      const int4 r = vadd<__hip_bfloat16, 8>(yv, mv);
+      y4[k] = r;
+      r4d_ar_hc_write_apply4(h, row, i0, n, hrow, reinterpret_cast<const unsigned short*>(&r), p0);
     }
   } else {
     for (int k = start + tid; k < end; k += nt) {
@@ -466,7 +538,7 @@ __global__ void r4d_ar_gather_hc_write_kernel(
 // -2.7% a step against the plain kernels, the wake about half of it. P2P instances only: a host
 // mailbox keeps the plain kernels and their mirror. `acq` has no meaning here (nothing is read
 // behind the check).
-template <class CH>
+template <class CH, bool HC4 = false>
 __global__ void r4d_ar_hc_write_reg_kernel(
     int4* __restrict__ y4, int4* peer_base, const int4* my_base, unsigned int* peer_flags,
     unsigned int* my_flags, unsigned int* seq_ctrs, const unsigned short* __restrict__ inj,
@@ -495,14 +567,17 @@ __global__ void r4d_ar_hc_write_reg_kernel(
   int4* ps = peer_base + (size_t)slot * slot_stride16;
   const int4* ms = my_base + (size_t)slot * slot_stride16;
 
-  R4dArHcPre pre;
+  typename std::conditional<HC4, R4dArHcPre4, R4dArHcPre>::type pre;
   int4 m = make_int4(0, 0, 0, 0);
   r4d_ar_word_handshake_w(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
       [&](unsigned int& hh) {
         if (live) { ps[k] = v; hh = r4d_archk_u4(v, 4u * (unsigned)k); }
       },
       [&]() {
-        if (live) r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
+        if (live) {
+          if constexpr (HC4) r4d_ar_hc_write_load4(inj, h, row, i0, n, irow, hrow, pre);
+          else               r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
+        }
       },
       [&](unsigned int& hh) {
         if (live) { m = ms[k]; hh += r4d_archk_u4(m, 4u * (unsigned)k); }
@@ -512,15 +587,17 @@ __global__ void r4d_ar_hc_write_reg_kernel(
   if (live) {
     const int4 r = vadd<__hip_bfloat16, 8>(v, m);
     y4[k] = r;
-    r4d_ar_hc_write_apply(h, row, i0, n, hc, hrow, reinterpret_cast<const unsigned short*>(&r),
-                          pre);
+    if constexpr (HC4)
+      r4d_ar_hc_write_apply4(h, row, i0, n, hrow, reinterpret_cast<const unsigned short*>(&r), pre);
+    else
+      r4d_ar_hc_write_apply(h, row, i0, n, hc, hrow, reinterpret_cast<const unsigned short*>(&r), pre);
   }
   if (CH::on) r4d_chain_done();
 }
 
 // The gather's write in the register form: the LDS slot table as r4d_ar_gather_hc_write_kernel
 // builds it, then one word a thread, gathered, pushed and kept. Decode table only (no inverse).
-template <class CH>
+template <class CH, bool HC4 = false>
 __global__ void r4d_ar_gather_hc_write_reg_kernel(
     int4* __restrict__ y4, int4* peer_base, const int4* my_base, unsigned int* peer_flags,
     unsigned int* my_flags, unsigned int* seq_ctrs, const unsigned short* __restrict__ inj,
@@ -584,14 +661,17 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
 
   int4 v = make_int4(0, 0, 0, 0);
   if (live) v = r4d_ar_gather_word<false, 10>(G, nullptr, s_i, s_w, s_g, row, row - row_lo, i0);
-  R4dArHcPre pre;
+  typename std::conditional<HC4, R4dArHcPre4, R4dArHcPre>::type pre;
   int4 m = make_int4(0, 0, 0, 0);
   r4d_ar_word_handshake_w(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
       [&](unsigned int& hh) {
         if (live) { ps[k] = v; hh = r4d_archk_u4(v, 4u * (unsigned)k); }
       },
       [&]() {
-        if (live) r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
+        if (live) {
+          if constexpr (HC4) r4d_ar_hc_write_load4(inj, h, row, i0, n, irow, hrow, pre);
+          else               r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
+        }
       },
       [&](unsigned int& hh) {
         if (live) { m = ms[k]; hh += r4d_archk_u4(m, 4u * (unsigned)k); }
@@ -601,8 +681,10 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
   if (live) {
     const int4 r = vadd<__hip_bfloat16, 8>(v, m);
     y4[k] = r;
-    r4d_ar_hc_write_apply(h, row, i0, n, hc, hrow, reinterpret_cast<const unsigned short*>(&r),
-                          pre);
+    if constexpr (HC4)
+      r4d_ar_hc_write_apply4(h, row, i0, n, hrow, reinterpret_cast<const unsigned short*>(&r), pre);
+    else
+      r4d_ar_hc_write_apply(h, row, i0, n, hc, hrow, reinterpret_cast<const unsigned short*>(&r), pre);
   }
   if (CH::on) r4d_chain_done();
 }
@@ -1204,13 +1286,15 @@ void r4d_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long m
   if (ar_reg_form(n16, nb, nt, hc, stage)) {
     /* Tests only: every push lands after its flag (drain 4). */
     const int dr = g_ar_late_push ? 4 : (int)drain;
-#define R4D_ARHWR(CH_)                                                                          \
-  r4d_ar_hc_write_reg_kernel<CH_><<<nb, nt, 0, st>>>(                                           \
+    const bool hc4 = (hc == 4 && (((uintptr_t)inj & 7u) == 0u) && ((irow & 3) == 0));
+#define R4D_ARHWR(CH_, H4_)                                                                     \
+  r4d_ar_hc_write_reg_kernel<CH_, H4_><<<nb, nt, 0, st>>>(                                      \
       (int4*)y, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned*)peer_flags,           \
       (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, \
       n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, dr, nbw, (long long*)gate,         \
       (unsigned int*)gate_ctr)
-    if (chain) R4D_ARHWR(r4dchain); else R4D_ARHWR(R4dUnchained);
+    if (hc4) { if (chain) R4D_ARHWR(r4dchain, true);  else R4D_ARHWR(R4dUnchained, true); }
+    else     { if (chain) R4D_ARHWR(r4dchain, false); else R4D_ARHWR(R4dUnchained, false); }
 #undef R4D_ARHWR
     return;
   }
@@ -1322,13 +1406,15 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
   } else if (!by_inv && ar_reg_form(n16, nb, nt, hc, stage)) {
     /* Tests only: every push lands after its flag (drain 4). */
     const int dr = g_ar_late_push ? 4 : (int)drain;
-#define R4D_ARGHWR(CH_)                                                                         \
-    r4d_ar_gather_hc_write_reg_kernel<CH_><<<nb, nt, 0, st>>>(                                  \
+    const bool hc4 = (hc == 4 && (((uintptr_t)inj & 7u) == 0u) && ((irow & 3) == 0));
+#define R4D_ARGHWR(CH_, H4_)                                                                    \
+    r4d_ar_gather_hc_write_reg_kernel<CH_, H4_><<<nb, nt, 0, st>>>(                             \
         (int4*)y, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned*)peer_flags,         \
         (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, \
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, dr, nbw, G, (long long*)gate,    \
         (unsigned int*)gate_ctr)
-    if (chain) R4D_ARGHWR(r4dchain); else R4D_ARGHWR(R4dUnchained);
+    if (hc4) { if (chain) R4D_ARGHWR(r4dchain, true);  else R4D_ARGHWR(R4dUnchained, true); }
+    else     { if (chain) R4D_ARGHWR(r4dchain, false); else R4D_ARGHWR(R4dUnchained, false); }
 #undef R4D_ARGHWR
   } else if (by_inv) {
     launch_ar_gather_inv((int*)inv, (const int*)sorted, G.T, st);

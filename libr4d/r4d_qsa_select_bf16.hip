@@ -547,12 +547,32 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
         lds_barrier();
     }
     if (n > topk && !sampled) {
+        /* Register-stage keys for n <= kSampMinN (6144 blocks) so the second pass
+         * never re-reads score/bt from global memory. Uniform b0 breaks preserve
+         * lockstep barriers while keeping u compile-time constant (0 spill). */
+        constexpr int kRegMax = kSampMinN / kThreads;
+        static_assert(kRegMax * kThreads == kSampMinN, "kSampMinN tiles kThreads");
+        uint32_t rk[kRegMax];
+        const bool reg_cached = (n <= kRegMax * kThreads);
+
         /* ---- the first digit, over global memory. */
         for (int i = t; i < kWideBins; i += kThreads) wide[i] = 0;
         lds_barrier();
-        for (int b = t; b < n; b += kThreads) {
-            const uint32_t k = keyof<Signed>(sc[b], tb[b]);
-            if (k != 0u) atomicAdd(&wide[k >> kWideShift], 1u);
+        if (reg_cached) {
+#pragma unroll
+            for (int u = 0; u < kRegMax; ++u) {
+                const int b0 = u * kThreads;
+                if (b0 >= n) break;
+                const int b = b0 + t;
+                const uint32_t k = b < n ? keyof<Signed>(sc[b], tb[b]) : 0u;
+                rk[u] = k;
+                if (k != 0u) atomicAdd(&wide[k >> kWideShift], 1u);
+            }
+        } else {
+            for (int b = t; b < n; b += kThreads) {
+                const uint32_t k = keyof<Signed>(sc[b], tb[b]);
+                if (k != 0u) atomicAdd(&wide[k >> kWideShift], 1u);
+            }
         }
         lds_barrier();
 
@@ -600,9 +620,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
             uint32_t n_abv = 0;
             if (merged) {
                 uint32_t n_in = 0;
-                for (int b0 = 0; b0 < n; b0 += kThreads) {
-                    const int b = b0 + t;
-                    const uint32_t k = b < n ? keyof<Signed>(sc[b], tb[b]) : 0u;
+                auto step_merged = [&](int b, uint32_t k) __attribute__((always_inline)) {
                     const bool abv = k != 0u && (k >> kWideShift) > B;
                     const bool inb = k != 0u && (k >> kWideShift) == B;
                     const unsigned long long ma = __ballot(abv), mi = __ballot(inb);
@@ -626,13 +644,36 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                     n_abv += tot_a;
                     n_in  += tot_i;
                     lds_barrier();
+                };
+                if (reg_cached) {
+#pragma unroll
+                    for (int u = 0; u < kRegMax; ++u) {
+                        const int b0 = u * kThreads;
+                        if (b0 >= n) break;
+                        step_merged(b0 + t, rk[u]);
+                    }
+                } else {
+                    for (int b0 = 0; b0 < n; b0 += kThreads) {
+                        const int b = b0 + t;
+                        step_merged(b, b < n ? keyof<Signed>(sc[b], tb[b]) : 0u);
+                    }
                 }
                 if (t == 0) sh_cnt = n_in;
                 lds_barrier();
             } else if (inlds) {
-                for (int b = t; b < n; b += kThreads) {
-                    const uint32_t k = keyof<Signed>(sc[b], tb[b]);
-                    if (k != 0u && (k >> kWideShift) == B) cand[atomicAdd(&sh_cnt, 1u)] = k;
+                if (reg_cached) {
+#pragma unroll
+                    for (int u = 0; u < kRegMax; ++u) {
+                        const int b0 = u * kThreads;
+                        if (b0 >= n) break;
+                        const uint32_t k = rk[u];
+                        if (k != 0u && (k >> kWideShift) == B) cand[atomicAdd(&sh_cnt, 1u)] = k;
+                    }
+                } else {
+                    for (int b = t; b < n; b += kThreads) {
+                        const uint32_t k = keyof<Signed>(sc[b], tb[b]);
+                        if (k != 0u && (k >> kWideShift) == B) cand[atomicAdd(&sh_cnt, 1u)] = k;
+                    }
                 }
                 lds_barrier();
             }

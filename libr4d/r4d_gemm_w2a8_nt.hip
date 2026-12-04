@@ -207,14 +207,14 @@ __device__ __forceinline__ void r4d_gemm_w2a8_nt_body(R4D_GEMM_W2A8_NT_PARAMS) {
   const int nthreads = WV * SK * WAVE32;
 #pragma unroll
   for (int i = 0; i < MT; i++) {
-    __syncthreads();
+    if (i > 0) lds_barrier();
 #pragma unroll
     for (int j = 0; j < NPW; j++) {
       const int slot = ((col_local * NPW + j) * SK + ksplit) * 256;
 #pragma unroll
       for (int e = 0; e < 8; e++) redw2[slot + e * WAVE32 + lane] = acc[j][i][e];
     }
-    __syncthreads();
+    lds_barrier();
     for (int idx = tid; idx < ncols * 256; idx += nthreads) {
       const int col = idx >> 8, off = idx & 255;
       float v = 0.f;
@@ -279,11 +279,12 @@ void r4d_gemm_w2a8_nt_m1_kernel(
     }
 
     for (int g = 0; g < groups; g++) {
+      const int gn = (g + 1 < groups) ? (g + 1) : g;
       uint4v wv_nxt[NPW];
       unsigned sz_nxt[NPW];
-      if (g + 1 < groups) {
-        const size_t ow = (size_t)(g + 1) * WAVE32;
-        const size_t os = (size_t)(g + 1) * 16;
+      {
+        const size_t ow = (size_t)gn * WAVE32;
+        const size_t os = (size_t)gn * 16;
 #pragma unroll
         for (int j = 0; j < NPW; j++) {
           wv_nxt[j] = NT ? __builtin_nontemporal_load(&pw[j][ow]) : pw[j][ow];
@@ -323,12 +324,10 @@ void r4d_gemm_w2a8_nt_m1_kernel(
         acc[j] = fmaf(asum0, scz[j], a);
       }
       pa += R4D_GEMM_W2A8_GROUP / 8;
-      if (g + 1 < groups) {
 #pragma unroll
-        for (int j = 0; j < NPW; j++) {
-          wv_cur[j] = wv_nxt[j];
-          sz_cur[j] = sz_nxt[j];
-        }
+      for (int j = 0; j < NPW; j++) {
+        wv_cur[j] = wv_nxt[j];
+        sz_cur[j] = sz_nxt[j];
       }
     }
 

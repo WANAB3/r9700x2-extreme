@@ -580,6 +580,11 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
         bload(0u, wave * kUG, bc);
     }
     for (uint32_t g = wave; g < ngrp; g += KW) {
+        /* Hoist scale loads above the WMMA loop so Sa and Sb latency rides under all 8 mma_i8 ops. */
+        const uint4 q4 = *(const uint4*)(Sa + ((size_t)rt * ngrp + g) * 16u + acc_row(lane, 0));
+        float as_v[NT];
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) as_v[j] = xsr[j][g];
         f8v raw[NT];   /* int32 sums */
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) raw[j] = acc_zero();
@@ -587,10 +592,9 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
         for (uint32_t h = 0; h < kUG; ++h) {
             const uint32_t u = g * kUG + h;
             const uint32_t un = h + 1u < kUG ? u + 1u : (g + KW) * kUG;
-            if (un < nunit) {
-                aload(un, an);
-                bload(0u, un, bn);
-            }
+            const uint32_t uc = (un < nunit) ? un : u;
+            aload(uc, an);
+            bload(0u, uc, bn);
 #pragma unroll
             for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bc[ks];
 #pragma unroll
@@ -605,13 +609,10 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
 #pragma unroll
             for (uint32_t ks = 0; ks < 8; ++ks) bc[ks] = bn[ks];
         }
-        /* The lane's eight rows' bf16 scales of this group are consecutive in the tile-major
-         * plane: one 16-byte load. */
-        const uint4 q4 = *(const uint4*)(Sa + ((size_t)rt * ngrp + g) * 16u + acc_row(lane, 0));
         const uint32_t qd[4] = { q4.x, q4.y, q4.z, q4.w };
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) {
-            const float as = xsr[j][g];
+            const float as = as_v[j];
 #pragma unroll
             for (uint32_t t = 0; t < 4; ++t) {
                 out[j][2 * t] = __builtin_fmaf(acc_i32(raw[j][2 * t]),
@@ -709,7 +710,7 @@ __global__ void splitk_reduce_kernel(const float* __restrict__ ws, uint16_t* __r
 }
 
 template <int RB = 0, uint32_t SB = kBlock>
-__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(SB == 256u ? 6 : 4)
+__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES((SB == 256u || RB == 0) ? 6 : 4)
 void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                              const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                              uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,

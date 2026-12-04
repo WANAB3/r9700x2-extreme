@@ -90,8 +90,11 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
 #pragma unroll
       for (int u = 0; u < KU; u++) {
         const v8bf b = fragU(pw, u);
+        v8bf af[MT];
 #pragma unroll
-        for (int i = 0; i < MT; i++) acc[i] = mma(fragU(pa[i], u), b, acc[i]);
+        for (int i = 0; i < MT; i++) af[i] = fragU(pa[i], u);
+#pragma unroll
+        for (int i = 0; i < MT; i++) acc[i] = mma(af[i], b, acc[i]);
       }
       pw += KU * 4;
 #pragma unroll
@@ -114,13 +117,14 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
   const int nthreads = WV * SK * WAVE32;
 #pragma unroll
   for (int i = 0; i < MT; i++) {
-    lds_barrier();
+    if (i > 0) lds_barrier();
 #pragma unroll
     for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[i][e];   // conflict-free
     lds_barrier();
     for (int idx = tid; idx < WV * 256; idx += nthreads) {
       const int col = idx >> 8, off = idx & 255;
       float v = 0.f;
+#pragma unroll 4
       for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
       const int l = off & 31;
       const int n = (blockIdx.x * WV + col) * 16 + (l & 15);

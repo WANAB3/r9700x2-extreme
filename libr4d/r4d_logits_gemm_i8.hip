@@ -391,7 +391,7 @@ __device__ __forceinline__ lm_s8v codes8_to_bf16(uint32_t lo, uint32_t hi) {
 // block per round, MT = 3 targets seven and MT = 4 six. Without the target the scheduler trades
 // the activation loads' overlap for occupancy, which cost 40% at MT = 4.
 constexpr uint32_t lm_waves(uint32_t mt, uint32_t fkb) {
-    return fkb == 2u ? 6u : mt >= 4u ? 6u : mt == 3u ? 7u : mt == 2u ? 9u : 12u;
+    return fkb == 2u ? 6u : mt >= 4u ? 6u : mt == 3u ? 7u : mt == 2u ? 9u : 10u;
 }
 
 // The body; lm_wmma_kernel and its chained form (RadKernelChainFn) wrap it.

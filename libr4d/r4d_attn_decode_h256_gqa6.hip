@@ -1125,15 +1125,15 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
                 #pragma unroll
                 for (int hs = 32; hs < kGqGroup; hs <<= 1) {
                     red[d] = v;
-                    __syncthreads();
+                    lds_barrier();
                     const float o = red[d ^ hs];
                     v = __int_as_float(__float_as_int(v) ^ ((d & hs) ? 0x80000000u : 0u)) + o;
-                    __syncthreads();
+                    lds_barrier();
                 }
             }
             const float m = r4d_wave_max(fabsf(v));
             if ((d & 31) == 0) red[d / 32] = m;
-            __syncthreads();
+            lds_barrier();
             const int g0 = (d / kGqGroup) * WPG;
             float gm = red[g0];
             #pragma unroll
@@ -1171,12 +1171,12 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
 
     float gmax = -INFINITY;
     for (int s = d; s < u; s += HEAD_DIM) gmax = fmaxf(gmax, sm[base + s]);
-    red[d] = gmax; __syncthreads();
+    red[d] = gmax; lds_barrier();
     for (int off = HEAD_DIM / 2; off; off >>= 1) {
         if (d < off) red[d] = fmaxf(red[d], red[d + off]);
-        __syncthreads();
+        lds_barrier();
     }
-    gmax = red[0]; __syncthreads();
+    gmax = red[0]; lds_barrier();
 
     float tot = 0.0f;
     for (int s = d; s < u; s += HEAD_DIM) {
@@ -1185,12 +1185,12 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
         if (PF16) { w *= sl[base + s]; sw[s] = w; tot += w; }
         else      { sw[s] = w;         tot += w * sl[base + s]; }
     }
-    red[d] = tot; __syncthreads();
+    red[d] = tot; lds_barrier();
     for (int off = HEAD_DIM / 2; off; off >>= 1) {
         if (d < off) red[d] += red[d + off];
-        __syncthreads();
+        lds_barrier();
     }
-    tot = red[0]; __syncthreads();
+    tot = red[0]; lds_barrier();
 
     float ch[CHAINS];
     #pragma unroll
@@ -1231,7 +1231,7 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
          * to it behind every read. */
         constexpr int VPL = HEAD_DIM / 32;
         red[d] = x;
-        __syncthreads();
+        lds_barrier();
         if (d < 32) {
             float v[VPL];
             #pragma unroll
@@ -1240,9 +1240,9 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
             #pragma unroll
             for (int j = 0; j < VPL; ++j) red[d * VPL + j] = v[j];
         }
-        __syncthreads();
+        lds_barrier();
         x = red[d];
-        __syncthreads();
+        lds_barrier();
     }
     finish(f32_to_bf16(x));
 }
