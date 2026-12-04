@@ -2,7 +2,7 @@
 
 [English](README.md) | 日本語
 
-**2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** 上で **Qwen3.8-Flash-Next IQR-V4（113.32 GiB）** のシングルストリーム投機的デコードを**完全無劣化**のまま極限まで高速化する最適化フォークです。
+**2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** 上で **Qwen3.8-Flash-Next IQR-V4（113.32 GiB）** のシングルストリーム投機的デコードを**完全無劣化**のまま極限まで高速化する最適化フォークです。デフォルト（`Lv 0`）は 100% 完全無劣化を維持しつつ、軽微な品質緩和を許容できる用途向けに任意のスピードプリセット（`Lv 1` / `Lv 2`）も備えています。
 
 **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)**（`v2.4.0` + `v2.4.1` kvstream 修正）をベースとしており、**Apache License 2.0**（[`LICENSE`](LICENSE), [`NOTICE`](NOTICE)）の下で配布されています。Radiance の一般的なドキュメントや他モデル・他 GPU 向け情報については、上流リポジトリまたは [`docs/`](docs/) を参照してください。
 
@@ -10,7 +10,7 @@
 
 2× Radeon AI PRO R9700（`COMPUTE` DPM、無低電圧） · Ryzen 9 9950X3D · 128 GiB DDR5-5600 · `tp=2`、`tp-wire=exact`、`kv-cache-dtype=bf16`、`state-cache-dtype=f32`。
 
-| ワークロード | Stock Radiance 2.4.0 | `r9700x2-extreme` | 向上幅 |
+| ワークロード | Stock Radiance 2.4.0 | `r9700x2-extreme`（`Lv 0`, 無劣化） | 向上幅 |
 |---|---:|---:|---:|
 | Greedy 平均（`T=0.0`, code / prose / jp） | `286.4 tok/s` | **`355.9 tok/s`**（`505.8 / 302.4 / 259.5`） | **`+69.5 tok/s` (+24.3%)** |
 | 実用サンプリング平均（`T=0.6, p=0.95, k=20`, 20-seed） | `~293.0 tok/s` | **`345.1 tok/s`**（`495.7 / 277.8 / 261.9`） | **`+52.1 tok/s` (+17.8%)** |
@@ -21,11 +21,50 @@
 
 ラウンド別の検証ログ・Roofline 物理限界解析・却下した実験の一覧は [`docs/R9700_BENCHMARKS.md`](docs/R9700_BENCHMARKS.md) を参照してください。
 
+### 任意スピードプリセット（軽微な劣化許容: Lv 1 / Lv 2）
+
+軽微な品質緩和を許容できる場合、オプトインの `Lv 1`（バランス）および `Lv 2`（最大速度）プリセットにより、4 つのデコード／Prefill 高速化レバーを組み合わせてさらに引き上げられます。デフォルトの `Lv 0` は 100% ビット完全一致（`5/5` Greedy SHA-256）のまま影響を受けません。
+
+| 指標 | `Lv 0`（完全無劣化・デフォルト） | `Lv 1`（バランス） | `Lv 2`（最大速度） |
+|---|---:|---:|---:|
+| 16K Prefill（`ttft_bench` cold） | `1795.2 ms`（`9,322.5 tok/s`） | **`1694.4 ms`**（`9,877.2 tok/s`） | **`1665.9 ms`**（`10,047.9 tok/s`） |
+| 32K Prefill（`ttft_bench` cold） | `3590.6 ms`（`9,289.5 tok/s`） | **`3375.4 ms`**（`9,882.2 tok/s`） | **`3337.4 ms`**（`9,995.6 tok/s`） |
+| Greedy 平均（`T=0.0`, code / prose / jp） | `358.2 tok/s`（`509.2 / 304.4 / 261.1`） | **`382.5 tok/s`**（`558.5 / 318.3 / 270.6`, **+6.8%**） | **`393.7 tok/s`**（`586.1 / 305.9 / 289.1`, **+9.9%**） |
+| 実用サンプリング平均（`T=0.6, p=0.95, k=20`, 20-seed, code / prose / jp） | `347.1 tok/s`（`498.9 / 279.4 / 263.0`） | **`377.9 tok/s`**（`543.2 / 311.9 / 278.6`, **+8.9%**） | **`383.7 tok/s`**（`557.5 / 297.9 / 295.8`, **+10.6%**） |
+| 反復コード編集 / JSON 編集（`T=0.0`, `py_refactor / json_copy`） | `620.0 tok/s`（`618.9 / 621.0`） | **`672.3 tok/s`**（`661.9 / 682.7`, **+8.4%**） | **`693.2 tok/s`**（`681.8 / 704.7`, **+11.8%**） |
+| 32K Prefill 直後のコードデコード（`T=0.0`） | `399.9 tok/s` | **`421.4 tok/s`**（**+5.4%**） | **`433.0 tok/s`**（**+8.3%**） |
+| デコードステップ周期（`d=9`） | `16.17 ms` | **`14.46 ms`**（**-10.6%**） | **`13.56 ms`**（**-16.1%**） |
+| Greedy SHA-256（5 プロンプト） | **`5/5`**（ビット完全一致） | `2/5` | `2/5` |
+| Python `LRUCache`（`OrderedDict` 禁止・実行テスト） | `EXEC_PASS` | **`EXEC_PASS`**（`522.8 tok/s`） | **`EXEC_PASS`**（`528.4 tok/s`） |
+| 算数計算（定価 `4,500` / 税込 `4,950`） | `PASS` | **`PASS`**（`378.3 tok/s`） | **`PASS`**（`408.0 tok/s`） |
+| 日本語解説品質（`T=0.0` / `T=0.6`） | 自然・正確 | 自然・正確 | 自然・正確 |
+
+> 初期版（Round 15: 旧 Lv 1 `greedy 356.3 / prod20 361.6 / edit_g 617.9`、旧 Lv 2 `greedy 365.1 / prod20 364.2 / edit_g 614.1`）と比較すると、**新 Lv 1** は品質を保ったまま旧 Lv 2 をすべてのデコード指標で上回り、**新 Lv 2** はコード **`586.1 tok/s`**・JSON コピー **`704.7 tok/s`**・16K Prefill **`10,047.9 tok/s`** に到達しています。
+
+#### プリセット設定一覧
+
+| パラメータ | `Lv 0`（デフォルト・無劣化） | `Lv 1`（バランス） | `Lv 2`（最大速度） |
+|---|---|---|---|
+| `tp-wire` | `exact` | `wht6` | `wht6` |
+| `kv-cache-dtype` | `bf16` | `bf16` *（R9700 では `i8` KV の方が低速）* | `bf16` |
+| `draft-depth-stop` / `draft-depth-stop-greedy` | `0.78 / 0.75` | `0.58 / 0.58` | `0.42 / 0.42` |
+| `RADIANCE_VERIFY_TOL` / `RADIANCE_VERIFY_ENTROPY` | 未設定（`0`） | `0.45` / `1` | `0.65` / `1` |
+| `RADIANCE_QSA_TOPK` | `512`（デフォルト） | `256` | `128` |
+| `RADIANCE_MOE_PRUNE` | 未設定 | `7,9,0.02,0.095` | `6,8,0.025,0.12` |
+| `RADIANCE_MTP_MOE_TOPK` | `10`（デフォルト） | `6` | `5` |
+| `RADIANCE_DRAFT_HEAD_VOCAB` | 未設定 | `bal:49152`（98,304 語・30 MiB/rank） | `bal:32768`（65,536 語・20 MiB/rank） |
+| `RADIANCE_MTP_TREE` | `rheo:w=2,b=8,d=2,bq=0.20,fq=0.55` | `rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=1027` | `rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=515` |
+
 ## 主な変更点
 
 - **RDNA4（`gfx1201`）Prefill & TTFT カーネル**: 8×32-dim V チャンク分割・回転 int8 融合エピローグを備えたゼロスピル `W=1, KPF=2` QSA スパース Prefill Attention（`r4dchain_attn_sparse_prefill_ghq`, `2.33×` 高速化）、事前スウィズル `udec`＋WHT int8 量子化融合の PF4 `hc_read`（`rows >= 1024` 向け `RT=64` タイリング `hc_up_mix_pf4_kernel`）・`RT=32` down GEMM・`float4` split-K reduce・未使用プレーン `pq`/`ps` 除去、ループ内スピル 0 化の `gdn_chunk_scan`（`1.25×` 高速化）、融合 op `gdn_gated_rmsnorm_had_quant_i8g`（`1.47×` 高速化）、`gemm_i8a8` Prefill `R4D_WAVES` 最適化・`IqrPre::begin` ストリーミング化、4 ストリーム並列 `ar_hc_write`・`K=10` gather バッチ化・マルチブロック `gather_inv`（`3.31×` 高速化）、`mtp_prefill_gemm_kernel`（`1.22×` 高速化）・`gemm_bf16_nt`・`qsa_select_bf16`（`-5.0%`）の LDS 専用バリア化と `sched_group_barrier` 調整、さらに `tok_end_` 完了直後に adaptive MTP ドラフト待機より先んじて Prefill 先頭トークンを SSE へ即時送出する `early_push_prefill`（短文 TTFT コールド `-8.0 ms` / ウォーム 30 ms 未満）。
 - **RDNA4（`gfx1201`）デコードカーネル & `r4dchain`**: `TrellisMad` 復号の直接 LDS ストリーミング（`iqr_m16` / `moe_iqr`、Prefill spill `0 B`）、`hc_read_g_down`（`RG>=7`）での `s_red`/`sN` LDS エイリアシング、`VS=2` ベクトル化 GDN 畳み込み再帰デコード（64 CU 上で 48 WG、トークンループ内バリア 0 回）、ゼロスピル Router scatter（`sort_place` 展開で `48 B -> 0 B`）、ゼロ LDS `M==1` 行列ベクトル積（`w2a8`, `mtp_enter`）、`hc_read` / `moe_iqr` / `gemm_iqr` / `gemm_i8a8` / `gdn` 全体での LDS 専用バリア化、ゼロスピル Paged Attention、レジスタキャッシュ付き 2-rank exact All-Reduce、MALL フラッシュを起こさない `SCOPE_SYS` 転送・リードバック。
 - **投機的デコード**: 厳密な RheoSampling 検証を伴うゼロ同期・末尾接ぎ木シリアル MTP ツリー、経路ベースの動的深さ調整（`max=9`）、連続一致ゲート付き 2 倍先読みサフィックスドラフト。
+- **オプトイン高速化プリセット & デコードレバー（`Lv 0` では完全無影響）**:
+  - バッチ認識・動的 MoE エキスパート枝刈り（`RADIANCE_MOE_PRUNE`, `libr4d/r4d_moe.hip`）: 複数トークンが共有するエキスパート（`freq >= 2`）は追加 DRAM コスト 0 で保持し、低重みの単独テールエキスパートのみ削減・決定的に再正規化（TP=2 ランク間完全一致、追加 LDS 0）。
+  - ターゲットモデル無劣化のドラフター専用最適化: ドラフター（`M == 1`）限定の MoE `top_k` 上限（`RADIANCE_MTP_MOE_TOPK`）＋ Infinity Cache 常駐のクロスランク均衡ドラフト語彙ショートリスト（`RADIANCE_DRAFT_HEAD_VOCAB=bal:<N>`）。
+  - エントロピー連動の検証許容幅（`RADIANCE_VERIFY_TOL` + `RADIANCE_VERIFY_ENTROPY=1`, `abi/rad_mtp_traversal.h`, `plugin/spechub/spechub.{h,hip}`, `core/sample/sampler.cpp`）: 高確信度トークン（`p1 >= 0.85`：コード構文・数値・固有名詞）では許容幅を `0.50×` に厳格化し、迷いやすい箇所（`p1 <= 0.60`）でのみ緩和。あわせて `libr4d/r4d_sample_stages_f32.hip` に 1 パス `k=2..4` レジスタ高速パスを追加。
+  - 実行時 QSA top-k 上書き（`RADIANCE_QSA_TOPK`, `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`）および Greedy + Sampled 投機ツリー（`gtree=1`、`core/engine_draft.cpp` の `serial_graft_st_u_` 初期化漏れ修正を含む）。
 - **VRAM & ランタイム**: ホスト RAM 上の `token_embd.weight` 複製（追加 VRAM 0 で `op_embed_ar` を完全削除）、使用頻度プロファイル順の起動時貸出スロット先読み、Prefill 後の高速なアリーナ再貸出、デコード / MTP バッチ転送の圧縮、PLE gather の直接 VRAM 書き出し。
 - **設定 & OS チューニング補助**: 無劣化設定ファイル [`configs/r9700-x2-flashnext-lossless.yaml`](configs/r9700-x2-flashnext-lossless.yaml) と可逆な Linux OS チューニングスクリプト [`scripts/tune-os-r9700.sh`](scripts/tune-os-r9700.sh) を同梱。
 
@@ -42,12 +81,37 @@ ninja -C build -j "$(nproc)"
 # 任意：無劣化 Linux OS チューニング（GPU 低電圧なし、--revert で復元可能）
 sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
 
-# configs/r9700-x2-flashnext-lossless.yaml 内のモデルパスを編集して起動
+# configs/r9700-x2-flashnext-lossless.yaml 内のモデルパスを編集して起動（Lv 0・完全無劣化）
 export RADIANCE_API_KEY="change-me"
 export HIP_VISIBLE_DEVICES=0,1
 export RADIANCE_HOME="$PWD/build/radiance_home"
 export RADIANCE_MTP_TREE="rheo:w=2,b=8,d=2,bq=0.20,fq=0.55"
 ./build/bin/radiance --config configs/r9700-x2-flashnext-lossless.yaml
+```
+
+### スピードプリセットの切り替え（`Lv 0` / `Lv 1` / `Lv 2`）
+
+ローカル起動スクリプトを使う場合:
+
+```bash
+./start-flashnext-rad.sh --lv 0   # 完全無劣化（デフォルト）
+./start-flashnext-rad.sh --lv 1   # バランス高速化
+./start-flashnext-rad.sh --lv 2   # 最大高速化
+# または環境変数でも指定可能: RADIANCE_LV=1 ./start-flashnext-rad.sh
+```
+
+`radiance` を直接起動する場合（`configs/r9700-x2-flashnext-lossless.yaml` を複製して `tp-wire: wht6`、および `draft-depth-stop` / `draft-depth-stop-greedy` を `Lv 1` は `0.58`、`Lv 2` は `0.42` に変更して環境変数を指定）:
+
+```bash
+# 例：Lv 1（バランス）— 以下の環境変数を解除し tp-wire: exact に戻すと完全無劣化の Lv 0 に戻ります
+export RADIANCE_VERIFY_TOL=0.45
+export RADIANCE_VERIFY_ENTROPY=1
+export RADIANCE_QSA_TOPK=256
+export RADIANCE_MOE_PRUNE="7,9,0.02,0.095"
+export RADIANCE_MTP_MOE_TOPK=6
+export RADIANCE_DRAFT_HEAD_VOCAB="bal:49152"
+export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=1027"
+./build/bin/radiance --config /path/to/your-lv1.yaml
 ```
 
 ## ライセンスと謝辞

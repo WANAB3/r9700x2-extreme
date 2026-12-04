@@ -2,7 +2,7 @@
 
 English | [日本語](README.ja.md)
 
-Strictly-lossless single-stream speculative decode optimizations for **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)**.
+Strictly-lossless single-stream speculative decode optimizations for **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** — plus optional opt-in speed presets (`Lv 1` / `Lv 2`) when mild quality relaxation is acceptable (default `Lv 0` remains 100% strictly lossless).
 
 Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (`v2.4.0` + `v2.4.1` kvstream fix), licensed under **Apache License 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). For general Radiance documentation and other models/GPUs, see upstream or [`docs/`](docs/).
 
@@ -10,7 +10,7 @@ Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)
 
 2× Radeon AI PRO R9700 (`COMPUTE` DPM, no undervolt) · Ryzen 9 9950X3D · 128 GiB DDR5-5600 · `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `state-cache-dtype=f32`.
 
-| Workload | Stock Radiance 2.4.0 | `r9700x2-extreme` | Gain |
+| Workload | Stock Radiance 2.4.0 | `r9700x2-extreme` (`Lv 0`, Lossless) | Gain |
 |---|---:|---:|---:|
 | Greedy avg (`T=0.0`, code / prose / jp) | `286.4 tok/s` | **`355.9 tok/s`** (`505.8 / 302.4 / 259.5`) | **`+69.5 tok/s` (+24.3%)** |
 | Prod avg (`T=0.6, p=0.95, k=20`, 20-seed) | `~293.0 tok/s` | **`345.1 tok/s`** (`495.7 / 277.8 / 261.9`) | **`+52.1 tok/s` (+17.8%)** |
@@ -21,11 +21,50 @@ Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)
 
 Full round-by-round logs and tested rejections: [`docs/R9700_BENCHMARKS.md`](docs/R9700_BENCHMARKS.md).
 
+### Optional Speed Presets (Mild Quality Trade-off: Lv 1 / Lv 2)
+
+When mild quality relaxation is acceptable, opt-in presets `Lv 1` (balanced) and `Lv 2` (max speed) combine four decode/prefill levers on top of the lossless baseline while keeping `Lv 0` 100% bit-identical (`5/5` greedy SHA-256).
+
+| Metric | `Lv 0` (Lossless, default) | `Lv 1` (Balanced) | `Lv 2` (Max Speed) |
+|---|---:|---:|---:|
+| 16K prefill (`ttft_bench` cold) | `1795.2 ms` (`9,322.5 tok/s`) | **`1694.4 ms`** (`9,877.2 tok/s`) | **`1665.9 ms`** (`10,047.9 tok/s`) |
+| 32K prefill (`ttft_bench` cold) | `3590.6 ms` (`9,289.5 tok/s`) | **`3375.4 ms`** (`9,882.2 tok/s`) | **`3337.4 ms`** (`9,995.6 tok/s`) |
+| Greedy avg (`T=0.0`, code / prose / jp) | `358.2 tok/s` (`509.2 / 304.4 / 261.1`) | **`382.5 tok/s`** (`558.5 / 318.3 / 270.6`, **+6.8%**) | **`393.7 tok/s`** (`586.1 / 305.9 / 289.1`, **+9.9%**) |
+| Prod avg (`T=0.6, p=0.95, k=20`, 20-seed, code / prose / jp) | `347.1 tok/s` (`498.9 / 279.4 / 263.0`) | **`377.9 tok/s`** (`543.2 / 311.9 / 278.6`, **+8.9%**) | **`383.7 tok/s`** (`557.5 / 297.9 / 295.8`, **+10.6%**) |
+| Verbatim edit (`T=0.0`, `py_refactor / json_copy`) | `620.0 tok/s` (`618.9 / 621.0`) | **`672.3 tok/s`** (`661.9 / 682.7`, **+8.4%**) | **`693.2 tok/s`** (`681.8 / 704.7`, **+11.8%**) |
+| Post-32K code decode (`T=0.0`) | `399.9 tok/s` | **`421.4 tok/s`** (**+5.4%**) | **`433.0 tok/s`** (**+8.3%**) |
+| Decode step cycle (`d=9`) | `16.17 ms` | **`14.46 ms`** (**-10.6%**) | **`13.56 ms`** (**-16.1%**) |
+| Greedy SHA-256 (`5` prompts) | **`5/5`** (bit-identical) | `2/5` | `2/5` |
+| Python `LRUCache` (no `OrderedDict`, executable test) | `EXEC_PASS` | **`EXEC_PASS`** (`522.8 tok/s`) | **`EXEC_PASS`** (`528.4 tok/s`) |
+| Step-by-step arithmetic (`4,500 / 4,950`) | `PASS` | **`PASS`** (`378.3 tok/s`) | **`PASS`** (`408.0 tok/s`) |
+| Japanese explanations (`T=0.0` & `T=0.6`) | Natural & accurate | Natural & accurate | Natural & accurate |
+
+> Compared against the initial Round 15 presets (Old Lv 1 `greedy 356.3 / prod20 361.6 / edit_g 617.9`; Old Lv 2 `greedy 365.1 / prod20 364.2 / edit_g 614.1`), **New Lv 1** already outperforms Old Lv 2 across every decode workload while preserving quality, and **New Lv 2** reaches **`586.1 tok/s`** code decode, **`704.7 tok/s`** JSON copy, and **`10,047.9 tok/s`** 16K prefill.
+
+#### Preset Parameters
+
+| Parameter | `Lv 0` (Default / Lossless) | `Lv 1` (Balanced) | `Lv 2` (Max Speed) |
+|---|---|---|---|
+| `tp-wire` | `exact` | `wht6` | `wht6` |
+| `kv-cache-dtype` | `bf16` | `bf16` *(note: `i8` KV is slower on R9700)* | `bf16` |
+| `draft-depth-stop` / `draft-depth-stop-greedy` | `0.78 / 0.75` | `0.58 / 0.58` | `0.42 / 0.42` |
+| `RADIANCE_VERIFY_TOL` / `RADIANCE_VERIFY_ENTROPY` | unset (`0`) | `0.45` / `1` | `0.65` / `1` |
+| `RADIANCE_QSA_TOPK` | `512` (default) | `256` | `128` |
+| `RADIANCE_MOE_PRUNE` | unset | `7,9,0.02,0.095` | `6,8,0.025,0.12` |
+| `RADIANCE_MTP_MOE_TOPK` | `10` (default) | `6` | `5` |
+| `RADIANCE_DRAFT_HEAD_VOCAB` | unset | `bal:49152` (98,304 hot tokens, 30 MiB/rank) | `bal:32768` (65,536 hot tokens, 20 MiB/rank) |
+| `RADIANCE_MTP_TREE` | `rheo:w=2,b=8,d=2,bq=0.20,fq=0.55` | `rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=1027` | `rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=515` |
+
 ## Key Changes
 
 - **RDNA4 (`gfx1201`) prefill & TTFT kernels**: zero-spill `W=1, KPF=2` QSA sparse prefill attention (`r4dchain_attn_sparse_prefill_ghq`) with 8×32-dim V-chunking and fused rotated-int8 epilogue (`2.33×` faster), fused PF4 `hc_read` up-mix + WHT int8 quant (`hc_up_mix_pf4_kernel` with `RT=64` tiling for `rows >= 1024`, pre-swizzled `udec`, `RT=32` down GEMM, `float4` split-K reduce, dead plain `pq`/`ps` elimination), zero-in-loop-spill `gdn_chunk_scan` (`1.25×` faster), fused `gdn_gated_rmsnorm_had_quant_i8g` (`1.47×` faster), tighter `gemm_i8a8` prefill `R4D_WAVES` + streaming `IqrPre::begin`, parallel 4-stream `ar_hc_write` / `K=10` gather / multi-block `gather_inv` (`3.31×` faster), LDS-only barrier + `sched_group_barrier` tuning in `mtp_prefill_gemm_kernel` (`1.22×` faster), `gemm_bf16_nt`, and `qsa_select_bf16` (`-5.0%`), plus early prefill Token #1 sink push upon `tok_end_` before adaptive MTP draft waits (`-8.0 ms` cold / sub-30 ms warm short TTFT).
 - **RDNA4 (`gfx1201`) decode kernels & `r4dchain`**: direct-to-LDS streaming `TrellisMad` decode (`iqr_m16` / `moe_iqr`, `0 B` prefill spill), `s_red`/`sN` LDS aliasing in `hc_read_g_down` (`RG>=7`), `VS=2` vectorized GDN conv-recurrent decode (48 WGs on 64 CUs, 0 token-loop barriers), zero-spill router scatter (`sort_place` unroll, `48 B -> 0 B`), zero-LDS `M==1` matvecs (`w2a8`, `mtp_enter`), LDS-only barriers across `hc_read` / `moe_iqr` / `gemm_iqr` / `gemm_i8a8` / `gdn`, zero-spill paged attention, register-cached 2-rank exact AR, and zero-MALL-flush `SCOPE_SYS` blits/readbacks.
 - **Speculative decoding**: zero-sync tail-grafted serial MTP tree with exact RheoSampling traversal verification, path-depth tuning (`max=9`), and streak-gated 2×-lookahead suffix drafting.
+- **Opt-in speed presets & decode levers (100% no-op at `Lv 0`)**:
+  - Batch-aware dynamic singleton MoE expert pruning (`RADIANCE_MOE_PRUNE` in `libr4d/r4d_moe.hip`): keeps shared `freq >= 2` experts at zero extra DRAM cost, drops low-weight tail singletons, and deterministically renormalizes remaining weights identically across TP=2 (zero extra LDS).
+  - Zero-target-loss drafter optimizations: drafter-only MoE `top_k` cap (`RADIANCE_MTP_MOE_TOPK` for `M == 1`) + Infinity-Cache-resident cross-rank balanced draft-head vocabulary shortlist (`RADIANCE_DRAFT_HEAD_VOCAB=bal:<N>`).
+  - Entropy-aware relaxed speculative verification (`RADIANCE_VERIFY_TOL` + `RADIANCE_VERIFY_ENTROPY=1` in `abi/rad_mtp_traversal.h`, `plugin/spechub/spechub.{h,hip}`, `core/sample/sampler.cpp`): tightens tolerance to `0.50×` on high-confidence tokens (`p1 >= 0.85`, preserving syntax/math/facts) and relaxes only on uncertain positions (`p1 <= 0.60`), paired with a 1-pass `k=2..4` register fastpath in `libr4d/r4d_sample_stages_f32.hip`.
+  - Runtime QSA top-k override (`RADIANCE_QSA_TOPK` in `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`) and greedy+sampled tail-grafted MTP tree (`gtree=1`, including the `serial_graft_st_u_` state-reset fix in `core/engine_draft.cpp`).
 - **VRAM & runtime**: replicated RAM `token_embd.weight` (eliminates `op_embed_ar` at `0` extra VRAM), startup lent-slot expert prefill by profile share, fast post-prefill arena re-loan, compact decode/MTP batch upload, and direct-to-VRAM PLE gather.
 - **Config & OS helper**: ready-to-use lossless config [`configs/r9700-x2-flashnext-lossless.yaml`](configs/r9700-x2-flashnext-lossless.yaml) and reversible Linux tuner [`scripts/tune-os-r9700.sh`](scripts/tune-os-r9700.sh).
 
@@ -42,12 +81,37 @@ ninja -C build -j "$(nproc)"
 # Optional lossless OS tuning (no GPU undervolt; reversible via --revert)
 sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
 
-# Edit model path in configs/r9700-x2-flashnext-lossless.yaml, then run:
+# Edit model path in configs/r9700-x2-flashnext-lossless.yaml, then run (Lv 0, strictly lossless):
 export RADIANCE_API_KEY="change-me"
 export HIP_VISIBLE_DEVICES=0,1
 export RADIANCE_HOME="$PWD/build/radiance_home"
 export RADIANCE_MTP_TREE="rheo:w=2,b=8,d=2,bq=0.20,fq=0.55"
 ./build/bin/radiance --config configs/r9700-x2-flashnext-lossless.yaml
+```
+
+### Switching Speed Presets (`Lv 0` / `Lv 1` / `Lv 2`)
+
+With the local launcher script (when present):
+
+```bash
+./start-flashnext-rad.sh --lv 0   # Strictly lossless (default)
+./start-flashnext-rad.sh --lv 1   # Balanced speed preset
+./start-flashnext-rad.sh --lv 2   # Max speed preset
+# Or via environment variable: RADIANCE_LV=1 ./start-flashnext-rad.sh
+```
+
+Or standalone with `radiance` directly (copy `configs/r9700-x2-flashnext-lossless.yaml`, set `tp-wire: wht6` and `draft-depth-stop` / `draft-depth-stop-greedy` to `0.58` for `Lv 1` or `0.42` for `Lv 2`, and export the preset env vars):
+
+```bash
+# Example: Lv 1 (Balanced) — unset these vars and use tp-wire: exact to return to strictly-lossless Lv 0
+export RADIANCE_VERIFY_TOL=0.45
+export RADIANCE_VERIFY_ENTROPY=1
+export RADIANCE_QSA_TOPK=256
+export RADIANCE_MOE_PRUNE="7,9,0.02,0.095"
+export RADIANCE_MTP_MOE_TOPK=6
+export RADIANCE_DRAFT_HEAD_VOCAB="bal:49152"
+export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=1027"
+./build/bin/radiance --config /path/to/your-lv1.yaml
 ```
 
 ## License & Attribution
