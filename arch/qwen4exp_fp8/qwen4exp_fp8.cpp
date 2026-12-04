@@ -686,9 +686,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     {
-        const int64_t budget = meta_int2(meta, "qwen4exp.indexer_budget", "indexer_budget", 0);
+        int64_t budget       = meta_int2(meta, "qwen4exp.indexer_budget", "indexer_budget", 0);
         const int64_t ratio  = meta_int2(meta, "qwen4exp.indexer_compress_ratio",
                                          "indexer_compress_ratio", 0);
+        if (const char* env_tk = std::getenv("RADIANCE_QSA_TOPK"); env_tk && *env_tk && ratio > 0 && budget > 0) {
+            const int64_t req_tk = std::strtoll(env_tk, nullptr, 10);
+            const int64_t max_tk = budget / ratio;
+            if (req_tk >= 16 && req_tk < max_tk) {
+                budget = req_tk * ratio;
+                rad_note(b, "QSA: RADIANCE_QSA_TOPK=%lld overrides indexer top-k from %lld to %lld "
+                            "(budget %lld, exact_to %lld)",
+                         (long long)req_tk, (long long)max_tk, (long long)req_tk,
+                         (long long)budget, (long long)(budget + ratio - 1));
+            }
+        }
         m.qsacfg.budget   = budget;
         m.qsacfg.ratio    = ratio;
         m.qsacfg.heads    = meta_int2(meta, "qwen4exp.indexer_n_heads", "indexer_n_heads", 0);

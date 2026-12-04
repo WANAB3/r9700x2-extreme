@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 #if defined(__HIPCC__)
 #define RAD_SPECHUB_HD __host__ __device__
@@ -273,13 +274,126 @@ struct RadMtpTravRows {
 /* One request's tree, if `row` is its root: walk it and write the path's tokens. The host
  * reference; the device kernel (spechub.hip, trav_verify) prepares the same tree with a workgroup
  * and runs the same walk. */
+static inline float rad_spechub_verify_tol() {
+    static const float kTol = []() {
+        const char* e = std::getenv("RADIANCE_VERIFY_TOL");
+        if (!e || !*e) return 0.0f;
+        const double v = std::strtod(e, nullptr);
+        if (!(v > 0.0)) return 0.0f;
+        return (float)(v > 0.90 ? 0.90 : v);
+    }();
+    return kTol;
+}
+
+static inline int rad_spechub_verify_entropy() {
+    static const int kEnt = []() {
+        const char* e = std::getenv("RADIANCE_VERIFY_ENTROPY");
+        if (!e || !*e) return 0;
+        return (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T' ||
+                (e[0] == 'o' && e[1] == 'n')) ? 1 : 0;
+    }();
+    return kEnt;
+}
+
 static inline void rad_mtp_trav_verify_root(const RadMtpTravCall& c, int64_t row) {
     if (c.topo[row * c.ld_topo] >= 0) return;
     const int64_t n = rad_mtp_trav_rows(c, row);
-    const RadMtpTravRows T{ c, row, n };
     const auto& p = *reinterpret_cast<const RadSampleParams*>(c.v.params + row * c.v.ld[2]);
+    const float tol = rad_spechub_verify_tol();
+    const int   ent = rad_spechub_verify_entropy();
+    if (tol > 0.0f && p.temp <= 0.0f && !(p.flags & RAD_SP_GREEDY)) {
+        int32_t best_id[RAD_MTP_TRAV_MAX_ROWS];
+        float   best_val[RAD_MTP_TRAV_MAX_ROWS];
+        float   best_p1[RAD_MTP_TRAV_MAX_ROWS];
+        for (int64_t v = 0; v < n; ++v) {
+            const int32_t* ids = c.v.idx + (row + v) * c.v.ld[0];
+            const float*   val = c.v.val + (row + v) * c.v.ld[1];
+            int32_t bid = -1;
+            float   bval = -INFINITY;
+            for (int64_t j = 0; j < c.v.n_cand; ++j) {
+                const int32_t id = ids[j];
+                if (id < 0 || id >= c.v.vocab) continue;
+                const float lv = val[j];
+                if (lv != lv || lv == INFINITY || lv == -INFINITY) continue;
+                if (bid < 0 || lv > bval || (lv == bval && id < bid)) {
+                    bval = lv;
+                    bid = id;
+                }
+            }
+            best_id[v] = bid;
+            best_val[v] = bval;
+            float p1 = 1.0f;
+            if (ent && bid >= 0) {
+                float esum = 0.0f;
+                for (int64_t j = 0; j < c.v.n_cand; ++j) {
+                    const int32_t id = ids[j];
+                    if (id < 0 || id >= c.v.vocab) continue;
+                    const float lv = val[j];
+                    if (lv != lv || lv == INFINITY || lv == -INFINITY) continue;
+                    esum += std::exp(lv - bval);
+                }
+                if (esum > 0.0f) p1 = 1.0f / esum;
+            }
+            best_p1[v] = p1;
+            if (bid >= 0) c.v.token[(row + v) * c.v.ld[4]] = bid;
+        }
+        int cur = 0;
+        for (int step = 0; step < RAD_MTP_TRAV_MAX_DEPTH; ++step) {
+            const int32_t bid = best_id[cur];
+            const float bval = best_val[cur];
+            float eff_tol = tol;
+            if (ent) {
+                const float p1 = best_p1[cur];
+                if (p1 >= 0.85f)      eff_tol = tol * 0.50f;
+                else if (p1 <= 0.60f) eff_tol = std::fmin(0.88f, tol + (0.60f - p1) * 0.45f);
+                else {
+                    const float a = (p1 - 0.60f) / 0.25f;
+                    eff_tol = tol * (1.0f - 0.50f * a);
+                }
+            }
+            const float max_delta = -std::log(1.0f - eff_tol);
+            const int32_t* ids = c.v.idx + (row + cur) * c.v.ld[0];
+            const float*   val = c.v.val + (row + cur) * c.v.ld[1];
+            int pick_u = -1;
+            int32_t pick_tok = -1;
+            for (int64_t u = cur + 1; u < n; ++u) {
+                const int32_t* tp = c.topo + (row + u) * c.ld_topo;
+                if (tp[0] == (int32_t)(row + cur) && tp[1] == bid) {
+                    pick_u = (int)u;
+                    pick_tok = tp[1];
+                    break;
+                }
+            }
+            if (pick_u < 0 && bid >= 0) {
+                float best_cv = -INFINITY;
+                for (int64_t u = cur + 1; u < n; ++u) {
+                    const int32_t* tp = c.topo + (row + u) * c.ld_topo;
+                    if (tp[0] != (int32_t)(row + cur)) continue;
+                    const int32_t dtok = tp[1];
+                    float cv = -INFINITY;
+                    for (int64_t j = 0; j < c.v.n_cand; ++j) {
+                        if (ids[j] == dtok && val[j] == val[j] && val[j] != INFINITY && val[j] > cv)
+                            cv = val[j];
+                    }
+                    if (cv != -INFINITY && (bval - cv) <= max_delta && cv > best_cv) {
+                        best_cv = cv;
+                        pick_u = (int)u;
+                        pick_tok = dtok;
+                    }
+                }
+            }
+            if (pick_u < 0) break;
+            c.v.token[(row + cur) * c.v.ld[4]] = pick_tok;
+            cur = pick_u;
+        }
+        return;
+    }
+    const RadMtpTravRows T{ c, row, n };
     RadMtpTravOut o;
-    const bool walked = rad_mtp_trav_walk(T, 0, p.seed, p.pos, &o);
+    RadMtpTravOpt opt{};
+    opt.verify_tol = (double)tol;
+    opt.verify_entropy = (ent != 0);
+    const bool walked = rad_mtp_trav_walk(T, 0, p.seed, p.pos, &o, opt);
     if (!walked) return;
     for (int i = 0; i + 1 < o.n; ++i)
         c.v.token[(row + o.node[i]) * c.v.ld[4]] = c.topo[(row + o.node[i + 1]) * c.ld_topo + 1];

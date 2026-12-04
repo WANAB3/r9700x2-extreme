@@ -758,6 +758,24 @@ __device__ __forceinline__ float tv_wave_max(float v) {
     v = tv_fmax_lane(v, tv_xor_lane<1>(__float_as_uint(v)));
     return v;
 }
+__device__ __forceinline__ float tv_wave_sum_f(float v) {
+    v += __uint_as_float(tv_xor_lane<16>(__float_as_uint(v)));
+    v += __uint_as_float(tv_xor_lane<8>(__float_as_uint(v)));
+    v += __uint_as_float(tv_xor_lane<4>(__float_as_uint(v)));
+    v += __uint_as_float(tv_xor_lane<2>(__float_as_uint(v)));
+    v += __uint_as_float(tv_xor_lane<1>(__float_as_uint(v)));
+    return v;
+}
+__device__ __forceinline__ void tv_wave_argmax(float& v, int32_t& id) {
+    auto step = [&](float ov, int32_t oid) {
+        if (oid >= 0 && (id < 0 || ov > v || (ov == v && oid < id))) { v = ov; id = oid; }
+    };
+    step(__uint_as_float(tv_xor_lane<16>(__float_as_uint(v))), (int32_t)tv_xor_lane<16>((uint32_t)id));
+    step(__uint_as_float(tv_xor_lane<8>(__float_as_uint(v))),  (int32_t)tv_xor_lane<8>((uint32_t)id));
+    step(__uint_as_float(tv_xor_lane<4>(__float_as_uint(v))),  (int32_t)tv_xor_lane<4>((uint32_t)id));
+    step(__uint_as_float(tv_xor_lane<2>(__float_as_uint(v))),  (int32_t)tv_xor_lane<2>((uint32_t)id));
+    step(__uint_as_float(tv_xor_lane<1>(__float_as_uint(v))),  (int32_t)tv_xor_lane<1>((uint32_t)id));
+}
 /* Lane 0's value in every lane of the wave (v_readlane): how one lane hands the wave a scalar
  * without LDS. Every lane must be active. */
 __device__ __forceinline__ int32_t tv_lane0(int32_t v) { return __builtin_amdgcn_readlane(v, 0); }
@@ -833,10 +851,12 @@ __device__ __forceinline__ bool tv_load(const int32_t* ids, const float* val, in
 }
 
 /* One request, by its root row's workgroup. Called by every thread. */
-__device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
+__device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row, float verify_tol, int verify_entropy) {
     __shared__ RadTravTree T;
     __shared__ int32_t  s_tok[kTravRows];
+    __shared__ int32_t  s_best_id[kTravRows];
     __shared__ int      s_path[RAD_MTP_TRAV_MAX_DEPTH + 1];   /* lane 0's alone */
+    __shared__ int      s_greedy_rel;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const uint32_t avail = c.M - row < (uint32_t)kTravRows ? c.M - row : (uint32_t)kTravRows;
     const uint32_t nc = c.n_cand;
@@ -852,6 +872,139 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
         has |= (uint64_t)(uint32_t)__ballot(in) << u0;
     }
     const int n = ~has ? (int)__builtin_ctzll(~has) : 64;
+
+    if (tid == 0) {
+        const auto& p0 = *reinterpret_cast<const RadSampleParams*>(c.params + (uint64_t)row * c.ld2);
+        s_greedy_rel = (verify_tol > 0.0f && p0.temp <= 0.0f && !(p0.flags & RAD_SP_GREEDY)) ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (s_greedy_rel) {
+        for (int v = wave; v < n; v += kTravWaves) {
+            const uint64_t rr = (uint64_t)row + (uint32_t)v;
+            int nch = 0;
+            if (lane == 0) {
+                for (int k = 0; k < 8; ++k) { T.ids[v][k] = -1; T.child[v][k] = -1; }
+                for (int u = v + 1; u < n && nch < 8; ++u) {
+                    const int32_t* tp = c.topo + ((uint64_t)row + (uint32_t)u) * c.ld_topo;
+                    if (tp[0] == (int32_t)(row + (uint32_t)v)) {
+                        T.ids[v][nch] = tp[1];
+                        T.child[v][nch] = u;
+                        ++nch;
+                    }
+                }
+                T.nk[v] = nch;
+            }
+            __syncwarp();
+            nch = tv_lane0(nch);
+            int32_t cid[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) cid[k] = T.ids[v][k];
+
+            const int32_t* ids = c.idx + rr * c.ld0;
+            const float*   val = c.val + rr * c.ld1;
+            float bval = -INFINITY;
+            int32_t bid = -1;
+            float cval[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) cval[k] = -INFINITY;
+
+            for (uint32_t p0 = 0; p0 < npass; p0 += kTravPer) {
+                TvBatch x;
+                if (!tv_load(ids, val, lane, p0, nc, 32u * (p0 + kTravPer) <= nc, &x)) continue;
+#pragma unroll
+                for (int i = 0; i < kTravPer; ++i) {
+                    const int32_t id = x.id[i];
+                    const float lv = x.v[i];
+                    const bool valid = id >= 0 && (uint32_t)id < c.vocab &&
+                                       lv == lv && lv != INFINITY && lv != -INFINITY;
+                    if (valid) {
+                        if (bid < 0 || lv > bval || (lv == bval && id < bid)) {
+                            bval = lv;
+                            bid = id;
+                        }
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            if (id == cid[k] && lv > cval[k]) cval[k] = lv;
+                        }
+                    }
+                }
+            }
+            tv_wave_argmax(bval, bid);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) cval[k] = tv_wave_max(cval[k]);
+            float p1 = 1.0f;
+            if (verify_entropy && bid >= 0) {
+                float esum = 0.0f;
+                for (uint32_t p0 = 0; p0 < npass; p0 += kTravPer) {
+                    TvBatch x;
+                    if (!tv_load(ids, val, lane, p0, nc, 32u * (p0 + kTravPer) <= nc, &x)) continue;
+#pragma unroll
+                    for (int i = 0; i < kTravPer; ++i) {
+                        const int32_t id = x.id[i];
+                        const float lv = x.v[i];
+                        if (id >= 0 && (uint32_t)id < c.vocab &&
+                            lv == lv && lv != INFINITY && lv != -INFINITY) {
+                            esum += expf(lv - bval);
+                        }
+                    }
+                }
+                esum = tv_wave_sum_f(esum);
+                if (esum > 0.0f) p1 = 1.0f / esum;
+            }
+            if (lane == 0) {
+                s_best_id[v] = bid;
+                T.top[v] = bval;
+                T.moff[v] = (double)p1;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) T.m[v][k] = (double)cval[k];
+            }
+        }
+        __syncthreads();
+        if (wave != 0) return;
+        if (lane == 0) {
+            for (int v = 0; v < n; ++v) {
+                if (s_best_id[v] >= 0)
+                    c.token[((uint64_t)row + (uint32_t)v) * c.ld4] = s_best_id[v];
+            }
+            int cur = 0;
+            for (int step = 0; step < RAD_MTP_TRAV_MAX_DEPTH; ++step) {
+                const int nch = T.nk[cur];
+                if (nch <= 0) break;
+                const int32_t bid = s_best_id[cur];
+                const float bval = T.top[cur];
+                float eff_tol = verify_tol;
+                if (verify_entropy) {
+                    const float cp1 = (float)T.moff[cur];
+                    if (cp1 >= 0.85f)      eff_tol = verify_tol * 0.50f;
+                    else if (cp1 <= 0.60f) eff_tol = fminf(0.88f, verify_tol + (0.60f - cp1) * 0.45f);
+                    else {
+                        const float a = (cp1 - 0.60f) / 0.25f;
+                        eff_tol = verify_tol * (1.0f - 0.50f * a);
+                    }
+                }
+                const float max_delta = -logf(1.0f - eff_tol);
+                int pick_k = -1;
+                for (int k = 0; k < nch; ++k) {
+                    if (T.ids[cur][k] == bid) { pick_k = k; break; }
+                }
+                if (pick_k < 0 && bid >= 0) {
+                    float best_cv = -INFINITY;
+                    for (int k = 0; k < nch; ++k) {
+                        const float cv = (float)T.m[cur][k];
+                        if (cv != -INFINITY && (bval - cv) <= max_delta && cv > best_cv) {
+                            best_cv = cv;
+                            pick_k = k;
+                        }
+                    }
+                }
+                if (pick_k < 0) break;
+                c.token[((uint64_t)row + (uint32_t)cur) * c.ld4] = T.ids[cur][pick_k];
+                cur = T.child[cur][pick_k];
+            }
+        }
+        return;
+    }
 
     /* This wave's rows: the node, the row's law. */
     for (int v = wave; v < n; v += kTravWaves) {
@@ -987,7 +1140,10 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
         const auto& p0 = *reinterpret_cast<const RadSampleParams*>(c.params + (uint64_t)row * c.ld2);
         const uint64_t seed = p0.seed, pos0 = p0.pos;
         int np = 0;
-        if (rad_mtp_trav_walk_tree(T, seed, pos0, s_path, &np)) {
+        RadMtpTravOpt opt{};
+        opt.verify_tol = (double)verify_tol;
+        opt.verify_entropy = (verify_entropy != 0);
+        if (rad_mtp_trav_walk_tree(T, seed, pos0, s_path, &np, opt)) {
             const int f = s_path[np - 1];
             for (int i = 0; i + 1 < np; ++i)
                 c.token[((uint64_t)row + (uint32_t)s_path[i]) * c.ld4] = s_tok[s_path[i + 1]];
@@ -1054,32 +1210,35 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
 __device__ __forceinline__ void trav_verify_body(
     const int32_t* idx, const float* values, const uint32_t* params, const uint32_t* state,
     int32_t* token, const int32_t* topo, uint32_t M, uint32_t n_cand, uint32_t vocab, uint32_t ld0,
-    uint32_t ld1, uint32_t ld2, uint32_t ld3, uint32_t ld4, uint32_t ld_topo) {
+    uint32_t ld1, uint32_t ld2, uint32_t ld3, uint32_t ld4, uint32_t ld_topo, float verify_tol,
+    int verify_entropy) {
     const uint32_t row = blockIdx.x;
     if (row >= M) return;
     if (topo[(uint64_t)row * ld_topo] >= 0) return;   /* not a request root */
     const TravArgs c{ idx, values, params, state, token, topo, M, n_cand, vocab, ld0, ld1, ld2, ld3, ld4, ld_topo };
 #ifdef RAD_TRAV_REPEAT
     /* microbenchmark build: the request is decided RAD_TRAV_REPEAT times back to back (idempotent) */
-    for (int rep = 0; rep < RAD_TRAV_REPEAT; ++rep) { trav_request(c, row); __syncthreads(); }
+    for (int rep = 0; rep < RAD_TRAV_REPEAT; ++rep) { trav_request(c, row, verify_tol, verify_entropy); __syncthreads(); }
 #else
-    trav_request(c, row);
+    trav_request(c, row, verify_tol, verify_entropy);
 #endif
 }
 
 __global__ __launch_bounds__(kThreads) void trav_verify(
     const int32_t* idx, const float* values, const uint32_t* params, const uint32_t* state,
     int32_t* token, const int32_t* topo, uint32_t M, uint32_t n_cand, uint32_t vocab, uint32_t ld0,
-    uint32_t ld1, uint32_t ld2, uint32_t ld3, uint32_t ld4, uint32_t ld_topo) {
-    trav_verify_body(idx, values, params, state, token, topo, M, n_cand, vocab, ld0, ld1, ld2, ld3, ld4, ld_topo);
+    uint32_t ld1, uint32_t ld2, uint32_t ld3, uint32_t ld4, uint32_t ld_topo, float verify_tol,
+    int verify_entropy) {
+    trav_verify_body(idx, values, params, state, token, topo, M, n_cand, vocab, ld0, ld1, ld2, ld3, ld4, ld_topo, verify_tol, verify_entropy);
 }
 
 __global__ __launch_bounds__(kThreads) void r4dchain_trav_verify(
     const int32_t* idx, const float* values, const uint32_t* params, const uint32_t* state,
     int32_t* token, const int32_t* topo, uint32_t M, uint32_t n_cand, uint32_t vocab, uint32_t ld0,
-    uint32_t ld1, uint32_t ld2, uint32_t ld3, uint32_t ld4, uint32_t ld_topo) {
+    uint32_t ld1, uint32_t ld2, uint32_t ld3, uint32_t ld4, uint32_t ld_topo, float verify_tol,
+    int verify_entropy) {
     r4d_chain_wait();
-    trav_verify_body(idx, values, params, state, token, topo, M, n_cand, vocab, ld0, ld1, ld2, ld3, ld4, ld_topo);
+    trav_verify_body(idx, values, params, state, token, topo, M, n_cand, vocab, ld0, ld1, ld2, ld3, ld4, ld_topo, verify_tol, verify_entropy);
     r4d_chain_done();
 }
 
@@ -1092,9 +1251,12 @@ int rad_mine_mtp_trav_verify_launch(const RadArgs* a, RadStream stream) {
         if (c.v.ld[i] < 0 || c.v.ld[i] > INT32_MAX) return RAD_E_UNSUPPORTED;
     if (c.ld_topo < 0 || c.ld_topo > INT32_MAX) return RAD_E_UNSUPPORTED;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && c.v.M <= 64;
+    const float verify_tol = rad_spechub_verify_tol();
+    const int verify_entropy = rad_spechub_verify_entropy();
     return R4D_EMIT(stream, (chain ? r4dchain_trav_verify : trav_verify), dim3((unsigned)c.v.M), dim3(kThreads), 0,
                     c.v.idx, c.v.val, c.v.params, c.v.state, c.v.token, c.topo, c.v.M, c.v.n_cand,
-                    c.v.vocab, c.v.ld[0], c.v.ld[1], c.v.ld[2], c.v.ld[3], c.v.ld[4], c.ld_topo);
+                    c.v.vocab, c.v.ld[0], c.v.ld[1], c.v.ld[2], c.v.ld[3], c.v.ld[4], c.ld_topo,
+                    verify_tol, verify_entropy);
 }
 
 int rad_mine_mtp_couple_verify_launch(const RadArgs* a, RadStream stream) {

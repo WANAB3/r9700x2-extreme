@@ -783,6 +783,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     serial_tree_graft_ = false;
     serial_graft_base_d_ = 0;
     serial_graft_u_ = -1;
+    serial_graft_st_u_ = {};
     const bool history_only = drafter_.kind == RAD_DRAFT_HISTORY;
     /* A step issued ahead continues from the card's acceptance, so run it even without drafts. */
     if (!serial_drafting() && !history_only) {
@@ -1388,6 +1389,7 @@ int Engine::try_serial_tree_graft(int rounds, int n, int base_d) {
         }
         serial_graft_st_u_ = st_u;
     } else {
+        serial_graft_st_u_ = {};
         int32_t ids[8] = {};
         double  qs[8] = {};
         int     cnt = 0;
@@ -1452,8 +1454,13 @@ int Engine::bind_couple_tree(uint64_t seq, int32_t card, bool drafted) {
         const RadMtpCoupleDraw& want = couple_draw_stage_[0];
         for (int j = 0; j < bd && j < RAD_MTP_COUPLE_MAX_ROUNDS; ++j) {
             if (j == serial_graft_u_) {
-                bound[j] = serial_graft_st_u_;
-                bound[j].pos = bp.n_out + (uint64_t)j;
+                if (serial_graft_st_u_.status == 1 &&
+                    serial_graft_st_u_.draw.seq == seq &&
+                    std::memcmp(&serial_graft_st_u_.draw, &want, sizeof want) == 0 &&
+                    rad_mtp_couple_state_valid(serial_graft_st_u_, meta_.n_vocab)) {
+                    bound[j] = serial_graft_st_u_;
+                    bound[j].pos = bp.n_out + (uint64_t)j;
+                }
             } else if (couple_readback_ && j < (int)couple_planes_) {
                 const RadMtpCoupleState& cs = couple_readback_[(int64_t)j * couple_rows_];
                 if (cs.status == 1 &&

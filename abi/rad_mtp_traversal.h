@@ -106,6 +106,8 @@ struct RadMtpTravOpt {
     int*    n_tests = nullptr;
     int     max_tests = 0;
     double  u_final = -1.0;   /* >= 0: the final token's uniform (rad_mtp_trav_walk) */
+    double  verify_tol = 0.0;      /* > 0: relaxed verify tolerance (0 = exact) */
+    bool    verify_entropy = false; /* entropy-aware scaling of verify_tol */
 };
 
 struct RadMtpTravOut {
@@ -370,6 +372,23 @@ static inline RAD_RRS_HD double rad_mtp_trav_try_ratio(const RadTravTree& t, int
  * output position, the coordinate of the acceptance uniforms. Updates the tree in place: the last
  * node's m / moff are its residual law (up to the node's factor sc), which
  * rad_mtp_trav_final_pick reads. */
+static inline RAD_RRS_HD double rad_mtp_trav_eff_tol(const RadTravTree& t, int v,
+                                                     const RadMtpTravOpt& opt) {
+    if (!(opt.verify_tol > 0.0)) return 0.0;
+    if (!opt.verify_entropy) return opt.verify_tol;
+    const double total = rad_mtp_trav_sum8(t.m[v]) + t.moff[v];
+    double pmax = 0.0;
+    for (int k = 0; k < 8; ++k) if (t.m[v][k] > pmax) pmax = t.m[v][k];
+    const double p1 = (total > 0.0) ? (pmax / total) : 1.0;
+    if (p1 >= 0.85) return opt.verify_tol * 0.50;
+    if (p1 <= 0.60) {
+        const double e = opt.verify_tol + (0.60 - p1) * 0.45;
+        return e < 0.88 ? e : 0.88;
+    }
+    const double a = (p1 - 0.60) / 0.25;
+    return opt.verify_tol * (1.0 - 0.50 * a);
+}
+
 static inline RAD_RRS_HD bool rad_mtp_trav_walk_tree(RadTravTree& t, uint64_t seed, uint64_t pos0,
                                                      int* path, int* n_path,
                                                      const RadMtpTravOpt& opt = RadMtpTravOpt{}) {
@@ -386,7 +405,11 @@ static inline RAD_RRS_HD bool rad_mtp_trav_walk_tree(RadTravTree& t, uint64_t se
             const int i = rad_mtp_trav_try_slot(t, v, j);
             /* p_c = min(1, p_v r(c) / qn(c)); control 1 drops p_v (token-level ratios) */
             const double f = opt.ctl == 1 ? (t.p[v] > 0 ? t.sc[v] / t.p[v] : 0.0) : t.sc[v];
-            const double ratio = rad_mtp_trav_try_ratio(t, v, j, i, f * t.m[v][i]);
+            double ratio = rad_mtp_trav_try_ratio(t, v, j, i, f * t.m[v][i]);
+            if (opt.verify_tol > 0.0 && ratio > 0.0) {
+                const double etol = rad_mtp_trav_eff_tol(t, v, opt);
+                if (etol > 0.0) ratio /= (1.0 - etol);
+            }
             const int c = top < RAD_MTP_TRAV_MAX_DEPTH && ratio >= 0 ? t.child[v][i] : -1;
             if (c < 0) {   /* a child the verify no longer carries: cut here */
                 t.nk[v] = j;
@@ -422,8 +445,9 @@ static inline RAD_RRS_HD bool rad_mtp_trav_walk_tree(RadTravTree& t, uint64_t se
         const double isq = 1.0 / rad_mtp_trav_try_norm(t, g);
         const double pold = t.p[g], sc = t.sc[g];
         double d[8];
+        const double qscale = opt.verify_tol > 0.0 ? (1.0 - rad_mtp_trav_eff_tol(t, g, opt)) : 1.0;
         for (int k = 0; k < 8; ++k) {
-            const double x = sc * t.m[g][k] - rad_mtp_trav_try_q(t, g, j, isq, k);
+            const double x = sc * t.m[g][k] - qscale * rad_mtp_trav_try_q(t, g, j, isq, k);
             d[k] = x > 0 ? x : 0;
         }
         const double moff = sc * t.moff[g];

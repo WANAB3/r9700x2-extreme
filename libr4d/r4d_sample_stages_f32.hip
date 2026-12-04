@@ -557,6 +557,57 @@ __device__ __forceinline__ void topk_body(
         }
         __syncthreads();
         got = 1;
+    } else if (k >= 2 && k <= 4 && pad >= kTopkWaves * 4 && n_vocab >= 4) {
+        static_assert(kTopkWaves == kWave, "wave-0 block merge assumes kTopkWaves == kWave");
+        unsigned long long t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+        auto ins = [&](unsigned long long e) {
+            if (e > t3) {
+                t3 = e;
+                if (t3 > t2) { unsigned long long z = t2; t2 = t3; t3 = z; }
+                if (t2 > t1) { unsigned long long z = t1; t1 = t2; t2 = z; }
+                if (t1 > t0) { unsigned long long z = t0; t0 = t1; t1 = z; }
+            }
+        };
+        const bool v4 = ((uintptr_t)row & 15u) == 0 && (n_vocab & 3u) == 0;
+        if (v4) {
+            const float4* __restrict__ r4 = (const float4*)row;
+            const uint32_t n4 = n_vocab >> 2;
+            for (uint32_t j = threadIdx.x; j < n4; j += kTopkThreads) {
+                const float4 f = r4[j];
+                const uint32_t i0 = j << 2;
+                ins(((unsigned long long)fkey(f.x) << 32) | (unsigned long long)(~(i0 + 0)));
+                ins(((unsigned long long)fkey(f.y) << 32) | (unsigned long long)(~(i0 + 1)));
+                ins(((unsigned long long)fkey(f.z) << 32) | (unsigned long long)(~(i0 + 2)));
+                ins(((unsigned long long)fkey(f.w) << 32) | (unsigned long long)(~(i0 + 3)));
+            }
+        } else {
+            for (uint32_t i = threadIdx.x; i < n_vocab; i += kTopkThreads) {
+                ins(((unsigned long long)fkey(row[i]) << 32) | (unsigned long long)(~i));
+            }
+        }
+        const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+#pragma unroll
+        for (uint32_t r = 0; r < 4; ++r) {
+            const unsigned long long mx = wave_max_u64(t0);
+            if (lane == 0) shared_cand[wave * 4 + r] = mx;
+            if (t0 == mx) { t0 = t1; t1 = t2; t2 = t3; t3 = 0ull; }
+        }
+        __syncthreads();
+        if (wave == 0) {
+            t0 = shared_cand[lane * 4 + 0];
+            t1 = shared_cand[lane * 4 + 1];
+            t2 = shared_cand[lane * 4 + 2];
+            t3 = shared_cand[lane * 4 + 3];
+#pragma unroll
+            for (uint32_t r = 0; r < 4; ++r) {
+                const unsigned long long mx = wave_max_u64(t0);
+                if (lane == 0) lds[r] = mx;
+                if (t0 == mx) { t0 = t1; t1 = t2; t2 = t3; t3 = 0ull; }
+            }
+            if (lane < 4) shared_cand[lane] = lds[lane];
+        }
+        __syncthreads();
+        got = k;
     } else {
         // `n_eq` is how many of the k are still owed once every strictly larger logit is counted:
         // the number to take from the threshold's tie group, always at least one. `n_tie` is that

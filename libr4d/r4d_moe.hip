@@ -178,7 +178,7 @@ template <uint32_t MAXOWN>
 __device__ __forceinline__ void router_topk_row(
     const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
     uint32_t m, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld, int norm, uint32_t lane,
-    SlotSink snk) {
+    SlotSink snk, uint32_t keep_k = 0) {
 
     const uint16_t* row = lg + (size_t)m * lg_ld;
     /* Up to MAXOWN experts per lane; n_expert <= MAXOWN * kWave is checked on the host, which also
@@ -242,7 +242,8 @@ __device__ __forceinline__ void router_topk_row(
     uint32_t P     = 0xFFFFFFFFu;     /* round 0 may take any key */
     uint32_t mykey = 0u;
     uint32_t nsel  = 0;
-    for (uint32_t r = 0; r < top_k; ++r) {
+    const uint32_t lim = (keep_k > 0u && keep_k < top_k) ? keep_k : top_k;
+    for (uint32_t r = 0; r < lim; ++r) {
         uint32_t d = 0xFFFFFFFFu;
 #pragma unroll
         for (uint32_t i = 0; i < MAXOWN; ++i) {
@@ -265,6 +266,9 @@ __device__ __forceinline__ void router_topk_row(
         ids[(size_t)m * top_k + lane] = (int32_t)(~mykey & 0xFFFFu);
         w[(size_t)m * top_k + lane]   = (norm && wsum > 0.0f)
                                       ? f32_to_bf16(bf16_to_f32(pb) * (1.0f / wsum)) : pb;
+    } else if (keep_k > 0u && keep_k < top_k && lane < top_k) {
+        ids[(size_t)m * top_k + lane] = -1;
+        w[(size_t)m * top_k + lane]   = 0;
     }
     if (snk.e && lane < top_k) {
         const int32_t e  = (int32_t)(~mykey & 0xFFFFu) - snk.base;
@@ -336,13 +340,13 @@ __global__ __launch_bounds__(kScatterTile) void scatter_hist_kernel(
     extern __shared__ int32_t s_h[];
     const uint32_t tid = threadIdx.x, b = blockIdx.x;
     for (uint32_t e = tid; e < n_expert; e += blockDim.x) s_h[e] = 0;
-    __syncthreads();
+    lds_barrier();
     const uint32_t i = b * kScatterTile + tid;
     if (i < T) {
         const int32_t e = ids[i] - base;
         if (e >= 0 && e < (int32_t)n_expert) atomicAdd(&s_h[sort_place(e, n_expert, prot)], 1);
     }
-    __syncthreads();
+    lds_barrier();
     for (uint32_t e = tid; e < n_expert; e += blockDim.x)
         bcnt[(size_t)b * n_expert + e] = s_h[e];
 }
@@ -415,7 +419,7 @@ __global__ __launch_bounds__(kScatterTile) void scatter_place_kernel(
     s_id[tid] = e;
     const uint32_t live = (uint32_t)off[n_expert];
     if (i >= live && i < T) sorted[i] = -1;
-    __syncthreads();
+    lds_barrier();
     if constexpr (INV) if (i < T && e < 0) inv[i] = -1;
     if (i >= T || e < 0) return;
     /* Rank within the tile: earlier slots of this tile with the same expert. A serial scan of at
@@ -918,7 +922,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
         }
         s_tok[r] = t;
     }
-    __syncthreads();
+    lds_barrier();
 
     live = (uint32_t)off[n_expert];
     }
@@ -995,7 +999,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
             }
             const unsigned long long mk = __ballot(p);
             if (lane == 0) s_wc[wave] = (uint32_t)__popcll(mk);
-            __syncthreads();
+            lds_barrier();
             uint32_t before = nrun, tot = 0;
             for (uint32_t w = 0; w < NTHR / kWave; ++w) {
                 if (w < wave) before += s_wc[w];
@@ -1003,7 +1007,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
             }
             const uint32_t pos = before + (uint32_t)__popcll(mk & ((1ull << lane) - 1ull));
             if (p && pos < FM) s_run[pos] = (int32_t)x;
-            __syncthreads();
+            lds_barrier();
             nrun += tot;
         }
         if (jrun >= nrun) return;       /* the tile has fewer runs than this block's index */
@@ -2026,7 +2030,7 @@ __device__ __forceinline__ void moe_gemm_bf16_body(R4D_MOE16_PARAMS) {
         }
         s_tok[r] = t;
     }
-    __syncthreads();
+    lds_barrier();
 
     /* Dropped slots past the live count, zeroed by exactly one of a tile's blocks. */
     const uint32_t live = (uint32_t)off[n_expert];
@@ -2056,7 +2060,7 @@ __device__ __forceinline__ void moe_gemm_bf16_body(R4D_MOE16_PARAMS) {
             }
             const unsigned long long mk = __ballot(p);
             if (lane == 0) s_wc[wave] = (uint32_t)__popcll(mk);
-            __syncthreads();
+            lds_barrier();
             uint32_t before = nrun, tot = 0;
             for (uint32_t w = 0; w < NTHR / kWave; ++w) {
                 if (w < wave) before += s_wc[w];
@@ -2064,7 +2068,7 @@ __device__ __forceinline__ void moe_gemm_bf16_body(R4D_MOE16_PARAMS) {
             }
             const uint32_t pos = before + (uint32_t)__popcll(mk & ((1ull << lane) - 1ull));
             if (p && pos < FM) s_run[pos] = (int32_t)x;
-            __syncthreads();
+            lds_barrier();
             nrun += tot;
         }
         if (jrun >= nrun) return;
@@ -2750,7 +2754,7 @@ __global__ __launch_bounds__(256) void moe_blockmap_kernel(
     }
     /* The tail of dropped slots, carried as one more "expert" so the scan places it too. */
     if (tid == 0) s_cnt[n_expert] = T > live ? (T - live + FM - 1) / FM : 0u;
-    __syncthreads();
+    lds_barrier();
 
     /* Exclusive scan over the n_expert + 1 counts, NT at a time. Each tile has its own exchange
      * slots, so a tile's writes never meet the previous tile's reads. */
@@ -2772,7 +2776,7 @@ __global__ __launch_bounds__(256) void moe_blockmap_kernel(
         carry += (uint32_t)tot;
     }
     if (tid == 0) map[0] = carry < cap ? carry : cap;    /* the count, clamped to the grid */
-    __syncthreads();
+    lds_barrier();
 
 #pragma unroll
     for (uint32_t i = 0; i < kTiles; ++i) {
@@ -3664,6 +3668,11 @@ struct RgGeom {
     uint32_t M, K, n_expert, n_local, top_k, lg_ld;
     int32_t  norm, base;
     uint32_t sk, tpb, nrb, skg;
+    uint32_t eff_k;
+    uint32_t prune_min_k;
+    uint32_t prune_sing_k;
+    float    prune_tail_thr;
+    float    prune_sing_thr;
 };
 
 /* `lg` is neither const nor __restrict__: every block writes it and the last one reads it back. */
@@ -3729,12 +3738,69 @@ __global__ __launch_bounds__(NW * kWave) void router_gemm_topk_scatter_kernel(
 
         /* router_topk_scatter_kernel, from here to the end. */
         ScatterLds<NW>& sl = *reinterpret_cast<ScatterLds<NW>*>(rg_smem);
-        for (uint32_t e = tid; e < g.n_local; e += blockDim.x) sl.cnt[e] = 0;
-        const SlotSink snk{sl.e, g.base, g.n_local, prot};
-        for (uint32_t m = wave; m < g.M; m += NW)
-            router_topk_row<MAXOWN>(lg, ids, w, m, g.n_expert, g.top_k, g.lg_ld, g.norm, lane, snk);
-        lds_barrier();
-        scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
+        if (g.prune_min_k == 0u) {
+            for (uint32_t e = tid; e < g.n_local; e += blockDim.x) sl.cnt[e] = 0;
+            const SlotSink snk{sl.e, g.base, g.n_local, prot};
+            const uint32_t keep_k = (g.eff_k > 0u && g.eff_k < g.top_k) ? g.eff_k : 0u;
+            for (uint32_t m = wave; m < g.M; m += NW)
+                router_topk_row<MAXOWN>(lg, ids, w, m, g.n_expert, g.top_k, g.lg_ld, g.norm, lane, snk, keep_k);
+            lds_barrier();
+            scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
+        } else {
+            /* Batch-aware dynamic tail + singleton expert pruning over global expert IDs (rank-identical). */
+            for (uint32_t e = tid; e < g.n_expert; e += blockDim.x) sl.cnt[e] = 0;
+            lds_barrier();
+            const SlotSink nosnk{nullptr, 0, 0, Protect{}};
+            for (uint32_t m = wave; m < g.M; m += NW) {
+                router_topk_row<MAXOWN>(lg, ids, w, m, g.n_expert, g.top_k, g.lg_ld, g.norm, lane, nosnk, 0u);
+                if (lane < g.top_k) {
+                    const int32_t e = ids[(size_t)m * g.top_k + lane];
+                    const float   pw = bf16_to_f32(w[(size_t)m * g.top_k + lane]);
+                    sl.tk[m * g.top_k + lane]  = e;
+                    sl.run[m * g.top_k + lane] = __float_as_int(pw);
+                    if (e >= 0 && e < (int32_t)g.n_expert) atomicAdd(&sl.cnt[e], 1);
+                }
+            }
+            lds_barrier();
+            for (uint32_t m = wave; m < g.M; m += NW) {
+                int32_t e = -1;
+                float pw = 0.0f;
+                int32_t freq = 0;
+                if (lane < g.top_k) {
+                    e = sl.tk[m * g.top_k + lane];
+                    pw = __int_as_float(sl.run[m * g.top_k + lane]);
+                    if (e >= 0 && e < (int32_t)g.n_expert) freq = sl.cnt[e];
+                }
+                const bool valid = lane < g.top_k && e >= 0 && e < (int32_t)g.n_expert;
+                const bool keep = valid && (
+                    lane < g.prune_min_k ||
+                    (freq >= 2 && pw >= g.prune_tail_thr) ||
+                    (freq == 1 && lane < g.prune_sing_k && pw >= g.prune_sing_thr)
+                );
+                const float kp = keep ? pw : 0.0f;
+                float nsum = 0.0f;
+                for (uint32_t r = 0; r < g.top_k; ++r)
+                    nsum += __builtin_bit_cast(float,
+                                __builtin_amdgcn_readlane(__builtin_bit_cast(int, kp), (int)r));
+                if (lane < g.top_k) {
+                    if (keep) {
+                        w[(size_t)m * g.top_k + lane] = (g.norm && nsum > 0.0f)
+                            ? f32_to_bf16(pw * (1.0f / nsum)) : f32_to_bf16(pw);
+                        const int32_t el = e - g.base;
+                        const bool ok = el >= 0 && el < (int32_t)g.n_local;
+                        sl.e[m * g.top_k + lane] = ok ? sort_place(el, g.n_local, prot) : -1;
+                    } else {
+                        ids[(size_t)m * g.top_k + lane] = -1;
+                        w[(size_t)m * g.top_k + lane]   = 0;
+                        sl.e[m * g.top_k + lane]        = -1;
+                    }
+                }
+            }
+            lds_barrier();
+            for (uint32_t e = tid; e < g.n_local; e += blockDim.x) sl.cnt[e] = 0;
+            lds_barrier();
+            scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
+        }
     }
     if (CH::on) r4d_chain_done();
 }
@@ -3908,6 +3974,39 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
                           : nw == 16 ? sizeof(ScatterLds<16>) : sizeof(ScatterLds<32>);
     lds = std::max(lds, sort_lds);
 
+    struct MoePruneCfg {
+        uint32_t mtp_k = 0;
+        uint32_t min_k = 0, sing_k = 0;
+        float    tail_thr = 0.0f, sing_thr = 0.0f;
+    };
+    static const MoePruneCfg kPrune = []() {
+        MoePruneCfg c{};
+        if (const char* e = std::getenv("RADIANCE_MTP_MOE_TOPK"); e && *e) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v > 0 && v <= 32) c.mtp_k = (uint32_t)v;
+        }
+        if (const char* e = std::getenv("RADIANCE_MOE_PRUNE"); e && *e) {
+            char* p = nullptr;
+            const long mk = std::strtol(e, &p, 10);
+            if (p && *p == ',') {
+                const long sk = std::strtol(p + 1, &p, 10);
+                if (p && *p == ',') {
+                    const float tt = std::strtof(p + 1, &p);
+                    if (p && *p == ',') {
+                        const float st = std::strtof(p + 1, nullptr);
+                        if (mk > 0 && mk <= 32 && sk >= mk && sk <= 32 && tt >= 0.0f && st >= 0.0f) {
+                            c.min_k = (uint32_t)mk;
+                            c.sing_k = (uint32_t)sk;
+                            c.tail_thr = tt;
+                            c.sing_thr = st;
+                        }
+                    }
+                }
+            }
+        }
+        return c;
+    }();
+
     RgGeom g{};
     g.M = (uint32_t)M;               g.K = (uint32_t)K;
     g.n_expert = (uint32_t)n_expert; g.n_local = (uint32_t)n_local;
@@ -3915,6 +4014,15 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
     g.norm = (int32_t)norm;          g.base = (int32_t)base;
     g.sk = (uint32_t)cr.sk;          g.tpb = (uint32_t)tpb;
     g.nrb = (uint32_t)nrb;           g.skg = wg ? (uint32_t)cg.sk : 0u;
+    g.eff_k = (M == 1 && kPrune.mtp_k > 0u && kPrune.mtp_k < (uint32_t)top_k)
+                  ? kPrune.mtp_k : (uint32_t)top_k;
+    if (M >= 2 && M <= 32 && kPrune.min_k > 0u && kPrune.min_k < (uint32_t)top_k &&
+        (uint32_t)(M * top_k) <= kScatterSmall) {
+        g.prune_min_k    = kPrune.min_k;
+        g.prune_sing_k   = kPrune.sing_k;
+        g.prune_tail_thr = kPrune.tail_thr;
+        g.prune_sing_thr = kPrune.sing_thr;
+    }
     const dim3 grid((unsigned)(nrb + (wg ? 1 : 0)), (unsigned)((M + 15) / 16));
 
 #define R4D_RG_E(OWN, NWV, CH_)                                                                 \

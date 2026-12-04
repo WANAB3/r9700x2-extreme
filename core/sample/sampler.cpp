@@ -9,9 +9,21 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
+
+static float verify_tol_env() {
+    static const float kTol = []() {
+        const char* e = std::getenv("RADIANCE_VERIFY_TOL");
+        if (!e || !*e) return 0.0f;
+        const double v = std::strtod(e, nullptr);
+        if (!(v > 0.0)) return 0.0f;
+        return (float)(v > 0.90 ? 0.90 : v);
+    }();
+    return kTol;
+}
 
 /* ================================================================== grammar triggers
  *
@@ -546,7 +558,7 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
      * rather than the argmax. run() issues the temperature stage only when some chain row has a
      * temperature other than 0 or 1, the two the stage leaves as they are. */
     const bool lp = sp.n_probs >= 0;
-    const bool greedy_chain = sp.greedy() && (vocab_parallel() || lp);
+    const bool greedy_chain = sp.greedy() && (vocab_parallel() || lp || (trav_ && verify_tol_env() > 0.0f));
     const char* missing = nullptr;
     if (!missing) missing = need(lp, op_logprobs_, "sample_logprobs");
     if (!missing) missing = need(sp.greedy() && !greedy_chain, op_argmax_, "sample_argmax");
@@ -973,12 +985,23 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * Such a row does not carry RAD_SP_GREEDY: candidate stages skip flagged rows, so the
              * pick does not overwrite the argmax's token. */
             const bool want_lp = sp.n_probs >= 0;
+            const bool relaxed_greedy = sp.greedy() && trav_ && n_pos > 1 && r->draft && !want_lp &&
+                                        verify_tol_env() > 0.0f;
             if (sp.greedy()) {
-                if (vocab_parallel() || want_lp) p.top_k = 1;
-                else                             p.flags |= RAD_SP_GREEDY;
+                if (relaxed_greedy) {
+                    p.top_k     = 4;
+                    p.top_p     = 1.0f;
+                    p.min_p     = 0.0f;
+                    p.typical_p = 1.0f;
+                    any_couple_ = true;
+                } else if (vocab_parallel() || want_lp) {
+                    p.top_k = 1;
+                } else {
+                    p.flags |= RAD_SP_GREEDY;
+                }
             }
             if (want_lp) p.flags |= RAD_SP_LOGPROBS;
-            if (sp.xtc_probability > 0.0f) p.flags |= RAD_SP_XTC;
+            if (sp.xtc_probability > 0.0f && !relaxed_greedy) p.flags |= RAD_SP_XTC;
             /* Temperature last: the row's temperature goes in the late row and 1 (skipped) in the
              * early one; otherwise the reverse. Every row gets a late row, because the late stage
              * is issued over the whole batch. */
