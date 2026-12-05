@@ -646,6 +646,12 @@ extern "C" int r4d_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, i
                            grid, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
                            (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
                            (uint32_t)a_ld, (uint32_t)c_ld);
+    } else if (K == 2048) {
+        hipLaunchKernelGGL((logits_gemm_cols_k_kernel<2048, kLgCols, kLgCols, kLgRows, kLgCols,
+                                                       kLgRows>),
+                           grid, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
+                           (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
+                           (uint32_t)a_ld, (uint32_t)c_ld);
     } else {
         return -3;
     }
@@ -875,7 +881,7 @@ extern "C" int r4d_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     if (!r4d_contig(w)) return R4D_NO(RAD_E_STRIDE);
     const long long n_vocab = r4d_geti_or(a, "n_vocab", r4d_dim(w, 0));
     const long long n_embd  = r4d_geti_or(a, "n_embd", r4d_dim(w, 1));
-    if (n_vocab <= 0 || (n_embd != 4096 && n_embd != 5120)) return R4D_NO(RAD_E_SHAPE);
+    if (n_vocab <= 0 || (n_embd != 2048 && n_embd != 4096 && n_embd != 5120)) return R4D_NO(RAD_E_SHAPE);
     if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd)
         return R4D_NO(RAD_E_SHAPE);
     long long M = 0, My = 0;

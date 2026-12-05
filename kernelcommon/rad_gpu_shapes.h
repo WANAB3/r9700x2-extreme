@@ -1837,7 +1837,7 @@ extern "C" int RAD_SHAPES_FN(shape_moe_scatter_inv)(const RadParam* p, int n_p, 
 
 /* `i8`: moe_gemm_i8a8's operands, int8 codes on both sides and the weight's scale per (row, group
  * of K). */
-static int moe_gemm_q_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out, bool i8) {
+static int moe_gemm_q_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out, bool i8, uint32_t sd = RAD_BF16) {
     const int64_t M  = pi(p, n_p, "M");
     const int64_t N0 = pi(p, n_p, "N"), K0 = pi(p, n_p, "K");
     const int64_t N1 = pi(p, n_p, "N_odd", N0), K1 = pi(p, n_p, "K_odd", K0);
@@ -1864,11 +1864,11 @@ static int moe_gemm_q_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
          * fixture cannot hold a pointer array, and the kernel reads both forms (r4d_moe.hip,
          * wtab_at). */
         opd(C, ne0, N0, K0),           /* w -- the even experts */
-        opd((uint32_t)RAD_BF16, ne0, srows(N0), (K0 + g - 1) / g),   /* w_scale */
+        opd(sd, ne0, srows(N0), (K0 + g - 1) / g),                   /* w_scale */
         opd_idx(M * k, 0, M * k, -1),                     /* sorted_tok */
         opd_idx(ne + 1, 0, M * k + 1, -1),                /* expert_offset -- see the note above */
         opd(C, ne1, N1, K1),           /* w_odd -- the odd experts */
-        opd((uint32_t)RAD_BF16, ne1, srows(N1), (K1 + g - 1) / g),   /* w_odd_scale */
+        opd(sd, ne1, srows(N1), (K1 + g - 1) / g),                   /* w_odd_scale */
         opd(D, M * k, N),                                 /* y, in sorted order */
 #if RAD_SHAPES_IS_R4D
         opd_none(),                                       /* split -- optional */
@@ -1886,6 +1886,9 @@ extern "C" int RAD_SHAPES_FN(shape_moe_gemm_q)(const RadParam* p, int n_p, int o
     return moe_gemm_q_shape(p, n_p, operand, out, false);
 }
 #endif
+extern "C" int RAD_SHAPES_FN(shape_moe_fp8_f32)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return moe_gemm_q_shape(p, n_p, operand, out, false, RAD_F32);
+}
 extern "C" int RAD_SHAPES_FN(shape_moe_gemm_i8)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return moe_gemm_q_shape(p, n_p, operand, out, true);
 }
@@ -1893,7 +1896,7 @@ extern "C" int RAD_SHAPES_FN(shape_moe_gemm_i8)(const RadParam* p, int n_p, int 
 /* The four-class form: class q holds the experts e with e % 4 == q at [N_q, K_q], defaulting to
  * class 0's, ceil((n - q) / 4) of them; `y` follows the last class. */
 static int moe_gemm_q_mod4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out,
-                                 bool i8) {
+                                 bool i8, uint32_t sd = RAD_BF16) {
     const int64_t M  = pi(p, n_p, "M");
     int64_t Nc[4], Kc[4];
     Nc[0] = pi(p, n_p, "N");
@@ -1921,7 +1924,7 @@ static int moe_gemm_q_mod4_shape(const RadParam* p, int n_p, int operand, RadOpd
     auto wq = [&](int q) { return opd(C, nq[q], Nc[q], Kc[q]); };
     const int64_t ag = pi(p, n_p, "a_group", g) > 0 ? pi(p, n_p, "a_group", g) : g;
     auto sq = [&](int q) {
-        return opd((uint32_t)RAD_BF16, nq[q], i8 ? Nc[q] : (Nc[q] + g - 1) / g,
+        return opd(sd, nq[q], i8 ? Nc[q] : (Nc[q] + g - 1) / g,
                    (Kc[q] + g - 1) / g);
     };
     const RadOpdDesc l[] = {
@@ -1945,6 +1948,9 @@ extern "C" int RAD_SHAPES_FN(shape_moe_gemm_q_mod4)(const RadParam* p, int n_p, 
                                          RadOpdDesc* out) {
     return moe_gemm_q_mod4_shape(p, n_p, operand, out, false);
 #endif
+}
+extern "C" int RAD_SHAPES_FN(shape_moe_fp8_f32_mod4)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return moe_gemm_q_mod4_shape(p, n_p, operand, out, false, RAD_F32);
 }
 extern "C" int RAD_SHAPES_FN(shape_moe_gemm_i8_mod4)(const RadParam* p, int n_p, int operand,
                                           RadOpdDesc* out) {

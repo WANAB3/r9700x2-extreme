@@ -803,6 +803,7 @@ Engine::~Engine() {
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
     if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    if (kld_taps_host_) rad_dev_free(kld_taps_host_, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
     /* The tiering summary, here for the same reason, and only for a dynamic plan. Its per-layer
@@ -2583,7 +2584,14 @@ int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_
  * step's size. */
 void Engine::arena_tick(uint64_t now_ns) {
     if (arena_rows_.size() <= 1) return;
-    const uint64_t hold_ns = sched_.prefill_continues() ? 2000000000ull : 250000000ull;
+    static const uint64_t idle_hold_ns = [] {
+        if (const char* e = std::getenv("RADIANCE_ARENA_HOLD_MS"); e && *e) {
+            long long ms = std::strtoll(e, nullptr, 10);
+            if (ms > 0) return (uint64_t)ms * 1000000ull;
+        }
+        return 250000000ull;
+    }();
+    const uint64_t hold_ns = sched_.prefill_continues() ? 2000000000ull : idle_hold_ns;
     if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > hold_ns) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;

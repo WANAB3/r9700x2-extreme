@@ -1,4 +1,5 @@
 #include "text/tokenizer.h"
+#include "text/qwen4.h"
 #include "text/tokenizer_bpe.h"
 #include "text/tokenizer_util.h"
 #include "util/simd.h"
@@ -1765,6 +1766,7 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids, bool render_speci
 Detokenizer::Detokenizer(std::shared_ptr<const Vocab> v, std::vector<std::string> stops,
                          bool render_special, const std::vector<std::string>& preserved)
     : v_(std::move(v)), stops_(std::move(stops)), render_special_(render_special) {
+    track_controls_ = v_ && v_->chat_template() == kQwen4Chat;
     /* `preserved` holds the markers the chat parser scans for (`<function name="`, `</param>`,
      * `<think>`), which are not necessarily tokens: MiniCPM5 spells the first as the control
      * token `<function` plus text. So each marker is tokenised with parse_special on, and the
@@ -1833,6 +1835,8 @@ size_t Detokenizer::safe_prefix() const {
     /* (3) a space a BPEDecoder suffix may have produced on what turns out to be the last token. */
     if (hold_space_ && !pending_.empty() && pending_.back() == ' ')
         cut = std::min(cut, pending_.size() - 1);
+    for (const auto& c : pending_controls_)
+        if (c.at < cut && c.at + c.size > cut) { cut = c.at; break; }
     return cut;
 }
 
@@ -1903,7 +1907,26 @@ size_t utf8_valid_prefix(std::string_view s) {
     return i;
 }
 
+std::string Detokenizer::take_prefix(size_t bytes) {
+    const std::string_view raw(pending_.data(), bytes);
+    std::string out = utf8_sanitize(raw);
+    size_t keep = 0;
+    for (auto c : pending_controls_) {
+        if (c.at + c.size <= bytes) {
+            c.at = utf8_sanitize(raw.substr(0, c.at)).size();
+            controls_.push_back(c);
+        } else if (c.at >= bytes) {
+            c.at -= bytes;
+            pending_controls_[keep++] = c;
+        }
+    }
+    pending_controls_.resize(keep);
+    pending_.erase(0, bytes);
+    return out;
+}
+
 std::string Detokenizer::push(int32_t token) {
+    controls_.clear();
     if (!v_ || !v_->ready() || stopped_) return {};
 
     /* One Tokenizer per stream, set up on the first push, to avoid a shared_ptr refcount round
@@ -1921,6 +1944,8 @@ std::string Detokenizer::push(int32_t token) {
     if (counts) first_ = false;
     if (strip_left_ > 0 && !p.empty()) strip_leading(p, strip_, &strip_left_);
 
+    if (track_controls_ && v_->type(token) == RAD_TT_CONTROL && !p.empty())
+        pending_controls_.push_back({pending_.size(), p.size(), token});
     all_ += p;
     pending_ += p;
 
@@ -1931,7 +1956,9 @@ std::string Detokenizer::push(int32_t token) {
     if (!armed_) {
         const size_t n = arm_after_.size();
         const size_t start = arm_scanned_ >= n ? arm_scanned_ - n + 1 : 0;
-        const size_t m = all_.find(arm_after_, start);
+        const size_t m = track_controls_
+            ? (v_->type(token) == RAD_TT_CONTROL && p == arm_after_ ? all_.size() - p.size() : std::string::npos)
+            : all_.find(arm_after_, start);
         arm_scanned_ = all_.size();
         if (m == std::string::npos) {
             from = std::string::npos;
@@ -1951,31 +1978,24 @@ std::string Detokenizer::push(int32_t token) {
             if (m != std::string::npos && m < best) { best = m; which = &s; }
         }
         if (which) {
-            std::string out = pending_.substr(0, best);
+            std::string out = take_prefix(best);
             pending_.clear();
+            pending_controls_.clear();
             stopped_ = true;
             stop_hit_ = *which;
-            return utf8_sanitize(out);
+            return out;
         }
     }
 
     const size_t cut = safe_prefix();
     if (cut == 0) return {};
-    /* Sanitised straight out of pending_, which keeps its storage for the next token. */
-    std::string out = utf8_sanitize(std::string_view(pending_).substr(0, cut));
-    pending_.erase(0, cut);
-    return out;
+    return take_prefix(cut);
 }
 
 std::string Detokenizer::flush() {
-    /* End of stream: release everything held back. An incomplete UTF-8 tail (a length limit can
-     * stop mid-codepoint) leaves as U+FFFD, since raw invalid bytes cannot go into a JSON
-     * string. */
-    std::string out;
-    out.swap(pending_);
-    /* The held space was a suffix on the last token, which HuggingFace's BPEDecoder drops. */
-    if (hold_space_ && !out.empty() && out.back() == ' ') out.pop_back();
-    return utf8_sanitize(out);
+    controls_.clear();
+    if (hold_space_ && !pending_.empty() && pending_.back() == ' ') pending_.pop_back();
+    return take_prefix(pending_.size());
 }
 
 /* ================================================================== UTF-8 unicode helpers

@@ -128,7 +128,8 @@ struct RadBuilder {
     bool           drafter_shared = false;
     int            drafter_pos = -1;
     int64_t        drafter_short = 0;     /* rad_drafter_short_block */
-    /* A tree drafter's parents buffer (rad_drafter_tree), 0 for a chain. */
+    /* A serial tree gets its parents from the driver, not a plugin buffer. */
+    bool           drafter_tree = false;
     rad_buf        drafter_parents = 0;
     /* The routing counts' table (rad_route_table), 0 when the plugin declared none. */
     rad_buf        route_table = 0;
@@ -534,7 +535,12 @@ extern "C" int rad_drafter_shared_kv(RadBuilder* b, int pos_offset) {
     return RAD_OK;
 }
 extern "C" int rad_drafter_tree(RadBuilder* b, rad_buf parents) {
+    if (b && b->drafter.kind == RAD_DRAFT_SERIAL && parents == RAD_NULL_HANDLE) {
+        b->drafter_tree = true;
+        return RAD_OK;
+    }
     if (!b || b->drafter.kind != RAD_DRAFT_BLOCK || parents == 0) return RAD_E_STATE;
+    b->drafter_tree = true;
     b->drafter_parents = parents;
     return RAD_OK;
 }

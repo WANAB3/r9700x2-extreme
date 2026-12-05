@@ -53,10 +53,11 @@ class Vocab;
 /* One scoring entry's rows of a step: request `id`'s prompt positions [pos0, pos0 + n) are rows
  * [row0, row0 + n) of the block the engine copied back. */
 struct KldSpan {
-    uint64_t id   = 0;
-    int64_t  pos0 = 0;
-    int64_t  n    = 0;
-    int64_t  row0 = 0;
+    uint64_t id       = 0;
+    int64_t  pos0     = 0;
+    int64_t  n        = 0;
+    int64_t  row0     = 0;
+    int64_t  tok_row0 = 0;
 };
 
 /* One rank's part of that block: its rows of `width` f32 logits, the vocabulary from `vocab0`. */
@@ -103,6 +104,8 @@ public:
      * (re-prefill after preemption) is recomputed. Blocks until every row is written or scored,
      * since the engine reuses the block next step. */
     int score(const std::vector<KldSpan>& spans, const std::vector<KldShard>& shards);
+    int enable_taps(int64_t cols);
+    int record_taps(const std::vector<KldSpan>& spans, const uint16_t* bf16_rows, int64_t cols);
 
     /* Record: checks every row was written and writes the manifest. Ref: the report, printed and,
      * with --kld-out, written. */
@@ -145,6 +148,8 @@ private:
     std::vector<Doc> docs_;
     int64_t n_rows_ = 0;
     int fd_logp_ = -1, fd_top_ = -1, fd_rows_ = -1;
+    int64_t taps_cols_ = 0;
+    int fd_taps_ = -1, fd_taps_sc_ = -1;
 
     /* Per reference row. `seen_` marks a row written or scored; the rest is the ref mode's. */
     std::vector<uint8_t> seen_;

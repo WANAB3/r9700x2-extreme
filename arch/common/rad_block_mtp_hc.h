@@ -345,41 +345,37 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     /* The trunk's lm_head over the head's hidden state, banded at the logits buffer's extent (one
      * row per drafting sequence). */
+    q2 = w.dq && w.ds && w.dsum && w.dlog && w.didx && w.dval;
+    const bool has_shortlist = w.dlog && w.didx && w.dval;
     op_logits = rw(b, RAD_OP(b, "logits_gemm",
                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                  RAD_INT("n_vocab", g.n_vocab),
                                  RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
                       RAD_WEIGHTS(w_lm)),
-                  {w.hout}, {w.logits});
+                  {w.hout}, {(!q2 && has_shortlist) ? w.dlog : w.logits});
     if (!op_carry || !op_logits) return RAD_E_INVAL;
 
-    /* ---- The 2-bit draft head (rationale in rad_block_mtp_q.h): fewer bytes per draft round,
-     * at the cost of acceptance only. */
+    /* ---- The 2-bit draft head (rationale in rad_block_mtp_q.h), or a shortlist over the target
+     * head's f32 logits when !q2 and w.dlog/didx/dval are provided. */
     enum { MTP_W2_GROUP = 128 };
-    /* R is kDraftTopR. It must also be at least 2: `ar_gather_2rank` needs rows of whole 16-byte
-     * words and a pair is 8 bytes. The engine reads column 0 through `proposal_pitch`. */
-    q2 = w.dq && w.ds && w.dsum && w.dlog && w.didx && w.dval;
-    if (q2) {
-        /* Vocab-parallel when possible (159 MB a round instead of 318). Bypassing the sampler, it
-         * uses the same three ops as rad_block_dspark.h: a top-R reporting global ids, an
-         * all_gather of (id, value) pairs, and a merge giving exactly the unsharded top-R. */
-        const bool dh_shard = head_sharded(g) && w.dpair && w.dgath;
+    if (has_shortlist) {
+        const bool dh_shard = (q2 ? head_sharded(g) : g.world > 1) && w.dpair && w.dgath;
         const int  dh_split = dh_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE;
         const int64_t hrows = dh_shard ? g.n_vocab : g.n_vocab_all;
-        /* Its own stored weight made from the trunk's lm_head by the recipe (`u2*f16+u8[1x128]`),
-         * name map declared by mtp_draft_head_q2. The GEMM takes codes as one operand and the
-         * scale/zero planes as the other. */
-        const char* dhn = head_name(nm);
-        RAD_ARCH_TRY(dhead.declare_weights(b, dhn, nm.f("mtp.draft_head.scale"),
-                                           hrows, g.n_embd, dh_split, grp_layer(l)));
-        RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_logit_rows, hrows,
-                                        w.hout, w.dq, w.ds, w.dsum, w.dlog));
+        if (q2) {
+            const char* dhn = head_name(nm);
+            RAD_ARCH_TRY(dhead.declare_weights(b, dhn, nm.f("mtp.draft_head.scale"),
+                                               hrows, g.n_embd, dh_split, grp_layer(l)));
+            RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_logit_rows, hrows,
+                                            w.hout, w.dq, w.ds, w.dsum, w.dlog));
+        }
+        const char* log_dtype = q2 ? g.dtype : "f32";
         RAD_ARCH_TRY(dhead.topk.declare_topk(b, g, g.max_logit_rows, hrows, kDraftTopR,
-                                             g.dtype, dh_shard, w.dlog, w.didx, w.dval, w.dpair));
+                                             log_dtype, dh_shard, w.dlog, w.didx, w.dval, w.dpair));
         const char* dhv_env = std::getenv("RADIANCE_DRAFT_HEAD_VOCAB");
-        const bool cross_bal_decl = dh_shard && dhv_env && std::strncmp(dhv_env, "bal:", 4) == 0 &&
+        const bool cross_bal_decl = q2 && dh_shard && dhv_env && std::strncmp(dhv_env, "bal:", 4) == 0 &&
                                     g.world == 2 && w.cidx && w.cval && w.cpair && w.cgath;
-        const bool rerank = dh_shard || g.world <= 1;
+        const bool rerank = q2 && (dh_shard || g.world <= 1);
         if (rerank)
             RAD_ARCH_TRY(dhead.declare_rerank(b, g, g.max_logit_rows, kDraftTopR, g.n_vocab,
                                               dh_shard, w_lm, w.hout, w.didx, w.dval, w.dpair));
@@ -436,7 +432,7 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
          * mismatched declaration from writing tokens into a tree plane. */
         if (w.couple_draws || w.couple_state) {
             if (!w.couple_draws || !w.couple_state || depth < 1 ||
-                depth > RAD_MTP_COUPLE_MAX_ROUNDS || !dhead.op_drerank ||
+                depth > RAD_MTP_COUPLE_MAX_ROUNDS || (q2 && !dhead.op_drerank) ||
                 (g.world > 1 && !dhead.topk.op_merge))
                 return RAD_E_UNSUPPORTED;
             for (int round = 1; round <= depth; ++round) {
@@ -456,8 +452,8 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * acceptance). */
     {
         rad_op last = op_logits;
-        if (q2) last = dhead.topk.op_merge ? dhead.topk.op_merge
-                     : dhead.op_drerank ? dhead.op_drerank : dhead.topk.op_topk;
+        if (dhead.topk.op_topk) last = dhead.topk.op_merge ? dhead.topk.op_merge
+                                     : dhead.op_drerank ? dhead.op_drerank : dhead.topk.op_topk;
         if (op_couple[0]) last = op_couple[depth - 1];
         if (rad_op_reads(b, last, &w.hin, 1) < 0) return RAD_E_INVAL;
         if (q2 && dhead.topk.op_merge && dhead.op_drerank && w.hout) {
@@ -595,6 +591,11 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     mixer.read(c, L, 0, L);
     if (q2) {
         dhead.step_logits(c, L, w.hout, w.dq, w.ds, w.dsum, w.dlog);
+    } else {
+        RAD_ISSUE_N(c, op_logits, L, brows(w.hout, L), RAD_W(w_lm),
+                    brows(dhead.topk.op_topk ? w.dlog : w.logits, L));
+    }
+    if (dhead.topk.op_topk) {
         if (dhead.topk.op_merge) {
             static const bool cross_bal = [] {
                 const char* e = std::getenv("RADIANCE_DRAFT_HEAD_VOCAB");
@@ -635,8 +636,6 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
                         praw(batch->seq_ids, RAD_I32, batch->n_seq),
                         brows(w.couple_draws, L), RAD_B(w.couple_state));
         }
-    } else {
-        RAD_ISSUE_N(c, op_logits, L, brows(w.hout, L), RAD_W(w_lm), brows(w.logits, L));
     }
 }
 

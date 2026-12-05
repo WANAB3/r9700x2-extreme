@@ -1755,9 +1755,10 @@ TEST(the_media_flags_reach_their_fields_and_refuse_an_empty_band) {
 
 /* --draft-model (familiar from vLLM) is refused by name; accepting it and serving the container's
  * own drafter, or none, would silently differ from what was asked. */
-TEST(draft_model_is_refused_by_name_rather_than_ignored) {
+TEST(draft_model_sets_sidecar_path_and_requires_arg) {
     Config c;
-    CHECK_EQ(parse({ "--draft-model", "/d.rad" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-model", "/d.rad" }, &c), RAD_OK);
+    CHECK_EQ(c.draft_model, std::string("/d.rad"));
     CHECK_EQ(parse({ "--draft-model" }, &c), RAD_E_INVAL);
 }
 

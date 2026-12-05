@@ -114,6 +114,19 @@ export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=1027"
 ./build/bin/radiance --config /path/to/your-lv1.yaml
 ```
 
+### 2× R9700 での Qwen4-35B-A3B-FP8
+
+公式スナップショット [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)（トークナイザ一式を含む）を使用します。個別の FP8 エキスパートと FP32 ブロックスケール、共有スケール付き FP8 n-gram テーブル、ネイティブ MTP 重みはチェックポイントにそのまま含まれるため、Flash-Next 用のレシピやドラフター、エキスパートプロファイル、スピードプリセットは流用せずに変換してください。
+
+```bash
+export RADIANCE_HOME="$PWD/build/radiance_home"
+./build/bin/rad-convert "$HOME/models/Qwen4-35B-A3B-FP8" \
+  -o "$HOME/models/rad/qwen4-35b-a3b-fp8.rad" --home "$RADIANCE_HOME" \
+  --cpu --kv-cache-dtype bf16 --max-tok 64 --max-ctx 4096 --max-spec 9
+```
+
+末尾の 3 つのサイズ指定は変換グラフの検証用であり、実行時の上限ではありません。[`configs/r9700-x2-qwen4-35b-fp8.yaml`](configs/r9700-x2-qwen4-35b-fp8.yaml) の `model:` に生成した `.rad` を設定し、`RADIANCE_API_KEY` を設定した上で、Flash-Next の `Lv 1` / `Lv 2` 環境変数が入っていないシェルから `build/bin/radiance --config` で起動してください。元の FP8 チェックポイント・厳密な TP 通信・BF16 KV キャッシュ・FP32 再帰状態を基準に動作し、GQA8 は 4 トークンページ、20B パラメータの n-gram テーブルはホスト RAM に配置されます。
+
 ## ライセンスと謝辞
 
 **Apache License 2.0** の下でライセンスされています — 詳細は [`LICENSE`](LICENSE) および [`NOTICE`](NOTICE)（Copyright 2026 Deadcode and the radiance contributors、上流リポジトリ：[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)）を参照してください。

@@ -23,6 +23,7 @@
 #include "format/recipe.h"
 #include "plugin/registry.h"
 #include "text/tokenizer.h"
+#include "text/qwen4.h"
 #include "rad_plugin.h"
 #include "rad_quant.h"
 
@@ -1260,6 +1261,10 @@ int main(int argc, char** argv) {
             for (int k = 0; k < nm.n_src; ++k)
                 if (nm.src[k]) { read.insert(nm.src[k]); stems.insert(stem(nm.src[k])); }
         }
+        /* A shared FP8 scale can live above the mapped shards, not beside any of them. */
+        for (const Logical* L : plan)
+            for (const SrcTensor* scale : L->src.scales)
+                if (scale) read.insert(ckpt_tensor_of(*scale));
         std::vector<std::string> unread;
         for (const SrcTensor& t : ck.tensors())
             if (!read.count(t.name) && !stems.count(stem(t.name))) unread.push_back(t.name);
@@ -1725,6 +1730,16 @@ int main(int argc, char** argv) {
 
     VocabBuild vb;
     const bool use_post_processor_ids = uses_qwen3_embedding_tokenizer(meta.m);
+    bool qwen4_tokenizer = false;
+    {
+        std::string config;
+        if (read_text_file(ck.tok_dir() + "/tokenizer_config.json", config, kMaxContainerFile) == RAD_OK) {
+            bool over = false, deep = false;
+            const Json j = Json::parse_container(config, &over, &deep);
+            qwen4_tokenizer = !over && !deep && j.is_object() &&
+                              j.value("tokenizer_class", "") == "Qwen4Tokenizer";
+        }
+    }
     if (!tokjson.empty()) {
         if (parse_tokenizer_json(tokjson.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
     } else if (ck.is_gguf()) {
@@ -1744,9 +1759,19 @@ int main(int argc, char** argv) {
         const std::string tj = ck.tok_dir() + "/tokenizer.json";
         RAD_INFO("vocab    %s", tj.c_str());
         if (parse_tokenizer_json(tj.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
+    } else if (qwen4_tokenizer) {
+        const std::string tj = ck.tok_dir() + "/tokenizer-compat/tokenizer.json";
+        RAD_INFO("vocab    %s (native Qwen4 protocol)", tj.c_str());
+        if (parse_tokenizer_json(tj.c_str(), vb) < 0) { w.abort(); return 1; }
     } else {
         RAD_ERR("a safetensors checkpoint carries no vocab and there is no tokenizer.json beside "
                 "it. Pass --tokenizer tokenizer.json.");
+        w.abort();
+        return 1;
+    }
+    if (qwen4_tokenizer && qwen4_vocab(vb) < 0) { w.abort(); return 1; }
+    if (qwen4_tokenizer && !chat_tmpl.empty()) {
+        RAD_ERR("Qwen4 uses its native segmented chat protocol; --chat-template would change its token IDs");
         w.abort();
         return 1;
     }

@@ -933,7 +933,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     // One wave per group, capped at r4d_act_threads' width. The width does not affect the numerics:
     // there is no cross-row reduction and the rotation is wave-local (r4d_fwht.h).
     const int thr = std::min(nkb, r4d_act_threads(M, n) / (int)kWave) * (int)kWave;
-    const bool ch = chain && rot && M <= (wide ? 64 : 64 * 16);
+    const bool ch = chain && M <= (wide ? 64 : 64 * 16);
 #define R4D_GQ_K(K_)                                                                            \
     emit_rc = R4D_EMIT(stream, K_, dim3((uint32_t)M), dim3(thr),                                 \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
@@ -949,6 +949,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
          else if (rot && i8) R4D_GQ_C(a, true, 1u);                                             \
          else if (rot) R4D_GQ_C(a, false, 1u);                                                  \
          else if (i8) R4D_GQ_R(a, false, true, 1u);                                             \
+         else if (ch) R4D_GQ_K((r4dchain_gated_quant<a, false, false, 1u>));                    \
          else R4D_GQ_R(a, false, false, 1u); } while (0)
     if (mode == 0) R4D_GQ(0);
     else           R4D_GQ(1);

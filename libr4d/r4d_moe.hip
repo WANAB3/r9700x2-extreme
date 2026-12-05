@@ -45,6 +45,9 @@
 #include "r4d_emit.h"
 #include "r4d_gemm_args.h"
 #include "r4d_moe_sort.h"
+#include "r4d_moe_cpu_hybrid.h"
+
+R4dHybridMailbox* r4d_hybrid_get_mailbox();
 #include "r4d_moe_gather.h"
 
 #include <hip/hip_bf16.h>
@@ -752,7 +755,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
     /* 128-wide blocks per staged pass (one, or two at FK 256), and scale groups per pass. */
     constexpr uint32_t kBpS  = FK / kBlock;
     constexpr uint32_t kSubT = kSub * kBpS;
-    static_assert(FK == kFK || (FK == 2 * kFK && kSub > 1),
+    static_assert(FK == kFK || (FK == 2 * kFK && (kSub > 1 || (W4 == 0 && !I8))),
                   "FK is one scale block, or two where the fold already sums groups (W4 2 to 4)");
     static_assert(FK % (kSubT * r4d_fp8::kK) == 0, "a scale group is whole WMMA K steps");
     static_assert(FM + FN <= NTHR, "a thread stages each row's and each column's scale: see "
@@ -1147,7 +1150,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
          * of the pass. At W4 3 it is 32 bits (four packed E4M3 groups). Otherwise 16-bit, held
          * zero-extended in a whole register under AL (see u16_load_w); the other forms measured 1%
          * slower that way. */
-        using PwsT = std::conditional_t<AL || W4 == 3, uint32_t, uint16_t>;
+        using PwsT = std::conditional_t<!kRowS || AL || W4 == 3, uint32_t, uint16_t>;
         PwsT pws[kBpS] = {};
         /* UW: the thread's scale as loaded and whether it is live; the zero is selected where it is
          * staged. One register per role, deliberately uninitialised: an initialised role is
@@ -1183,7 +1186,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                         else if constexpr (kRowS)
                             pwu[h] = u16_load_w<UW>(Wsp + wr + h);
                         else
-                            pwu[h] = u16_load_w<UW>(Wsp + (size_t)kb_n * ws_ld + kbk + h);
+                            pwu[h] = u32_load_w<UW>((const uint32_t*)Wsp + (size_t)kb_n * ws_ld + kbk + h);
                     }
                 }
             } else if (tid < FM) {
@@ -1206,7 +1209,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                                      ? u16_load_w<UW>(Wsp + (size_t)(wn0 + nn) * ws_ld + kbk + h)
                                      : 0u;
                     else if (nn == 0)
-                        pws[h] = u16_load_w<UW>(Wsp + (size_t)kb_n * ws_ld + kbk + h);
+                        pws[h] = u32_load_w<UW>((const uint32_t*)Wsp + (size_t)kb_n * ws_ld + kbk + h);
                 }
             }
 #pragma unroll
@@ -1345,8 +1348,11 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                             s_ws[(h * kSub + q) * FN + tid - FM] =
                                 r4d_fp8::e4m3((uint32_t)((pws_v(h) >> (8 * q)) & 0xFFu)) *
                                 kSubScale;
-                } else {
-                    s_ws[tid - FM] = (kRowS || tid == FM) ? bscale(pws_v(0)) : 0.0f;
+                } else if constexpr (kRowS) {
+                    s_ws[tid - FM] = bscale(pws_v(0));
+                } else if (tid == FM) {
+#pragma unroll
+                    for (uint32_t h = 0; h < kBpS; ++h) s_ws[h] = __uint_as_float(pws_v(h));
                 }
             }
             if (c0 + FK < K) issue(c0 + FK, std::false_type{});
@@ -1393,7 +1399,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
             {
                 /* The forms differ only in what the weight scale varies over:
                  *
-                 * fp8:  one bf16 per 128x128 tile, uniform over the block, folded into the
+                 * fp8:  one f32 per 128x128 tile, uniform over the block, folded into the
                  *       activation scale before the accumulate.
                  * w4:   one bf16 per (row, 128 of K); a 128x128 block scale would spend all sixteen
                  *       levels on its largest row. A fragment's lanes hold sixteen consecutive
@@ -1454,11 +1460,11 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                                 raw[i][j][t] = 0.0f;
                             }
                 } else {
-                    const float ws = s_ws[0];
+                    const float ws0 = s_ws[0];
 #pragma unroll
                     for (uint32_t i = 0; i < WM; ++i)
 #pragma unroll
-                        for (uint32_t t = 0; t < 8; ++t) as[0][i][t] *= ws;
+                        for (uint32_t t = 0; t < 8; ++t) as[0][i][t] *= ws0;
 #pragma unroll
                     for (uint32_t i = 0; i < WM; ++i)
 #pragma unroll
@@ -1466,8 +1472,22 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
 #pragma unroll
                             for (uint32_t t = 0; t < 8; ++t) {
                                 out[i][j][t] += raw[i][j][t] * as[0][i][t];
-                                raw[i][j][t] = 0.0f;
+                                if constexpr (kSubT == 1) raw[i][j][t] = 0.0f;
                             }
+                    if constexpr (kBpS > 1) {
+                        const float ws1 = s_ws[1];
+#pragma unroll
+                        for (uint32_t i = 0; i < WM; ++i)
+#pragma unroll
+                            for (uint32_t t = 0; t < 8; ++t) as[1][i][t] *= ws1;
+#pragma unroll
+                        for (uint32_t i = 0; i < WM; ++i)
+#pragma unroll
+                            for (uint32_t j = 0; j < WN; ++j)
+#pragma unroll
+                                for (uint32_t t = 0; t < 8; ++t)
+                                    out[i][j][t] += rx[0][i][j][t] * as[1][i][t];
+                    }
                 }
             }
         }
@@ -1546,7 +1566,8 @@ void moe_gemm_q_kernel(R4D_MOEGQ_PARAMS) {
     const uint8_t* __restrict__ Aq, const float* __restrict__ As, const MoeCls c_even,          \
     const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3, const int32_t* __restrict__ off,    \
     uint16_t* __restrict__ Y, uint32_t T, uint32_t N, uint32_t n_expert, uint32_t G,            \
-    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab
+    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab,              \
+    const uint32_t* __restrict__ cpu_mask
 template <int W4, bool I8 = false>
 __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
     constexpr bool UW = true;
@@ -1640,6 +1661,7 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
     const uint32_t rs = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[1]);
     const uint32_t r1 = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[2]);
     const uint32_t re = rs + FM < r1 ? rs + FM : r1;
+    if (cpu_mask && ((cpu_mask[e >> 5] >> (e & 31u)) & 1u)) return;
 
     const uint32_t cls = e & ((1u << cshift) - 1u);
     const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
@@ -1714,7 +1736,7 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
             else if constexpr (kRowS)
                 pwu[0] = u16_load_w<UW>(Wsp + wr);
             else
-                pwu[0] = u16_load_w<UW>(Wsp + (size_t)kb_n * ws_ld + kbk);
+                pwu[0] = u32_load_w<UW>((const uint32_t*)Wsp + (size_t)kb_n * ws_ld + kbk);
         }
 #pragma unroll
         for (uint32_t p = 0; p < kAP; ++p) {
@@ -1781,8 +1803,10 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
                 for (uint32_t q = 0; q < kSub; ++q)
                     s_ws[q * FN + tid - FM] =
                         r4d_fp8::e4m3((uint32_t)((pws >> (8 * q)) & 0xFFu)) * kSubScale;
-            } else {
-                s_ws[tid - FM] = (kRowS || tid == FM) ? bscale(pws) : 0.0f;
+            } else if constexpr (kRowS) {
+                s_ws[tid - FM] = bscale(pws);
+            } else if (tid == FM) {
+                s_ws[0] = __uint_as_float(pws);
             }
         }
         const Pass nxt = advance(cur);
@@ -1865,10 +1889,226 @@ __global__ __launch_bounds__(4 * kWave)
 void moe_down_dec_kernel(R4D_MOEDD_PARAMS) {
     if (CH::on) r4d_chain_wait();
     moe_down_dec_body<W4, I8>(Aq, As, c_even, c_odd, c_2, c_3, off, Y, T, N, n_expert, G, a_ld,
-                              as_ld, y_ld, mode, tab);
+                              as_ld, y_ld, mode, tab, cpu_mask);
     if (CH::on) r4d_chain_done();
 }
 #undef R4D_MOEDD_PARAMS
+
+/* Stage B2: 1-WG chained dispatch kernel for sorted-input down projection (w4nl64a8i8h).
+ * Splits host_pool misses between CPU and GPU by pcie_frac (smallest nrows first to CPU),
+ * copies ONLY the CPU-owned rows of Aq and As into the coherent mailbox, bumps seq_ctr on-device
+ * (AQL tape replay safe), and rings mb->doorbell. */
+template <class CH>
+__global__ __launch_bounds__(256) void moe_down_hybrid_dispatch_kernel(
+    R4dHybridMailbox* __restrict__ mb,
+    const uint8_t* __restrict__ Aq, const float* __restrict__ As,
+    const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
+    const int32_t* __restrict__ off,
+    uint32_t T, uint32_t N, uint32_t K, uint32_t as_cols,
+    uint32_t n_expert, uint32_t a_ld, uint32_t as_ld, uint32_t mode,
+    float pcie_frac, uint32_t min_miss) {
+    if (CH::on) r4d_chain_wait();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t cshift = (mode >> 1) & 3u;
+    const uint32_t ash = (mode >> 3) & 1u;
+
+    __shared__ uint32_t s_miss_e[R4D_HYBRID_MAX_JOBS];
+    __shared__ uint32_t s_miss_rs[R4D_HYBRID_MAX_JOBS];
+    __shared__ uint32_t s_miss_re[R4D_HYBRID_MAX_JOBS];
+    __shared__ uint32_t s_miss_cnt;
+    __shared__ uint32_t s_n_cpu;
+    __shared__ uint32_t s_mask[R4D_HYBRID_MAX_EXPERTS / 32];
+
+    if (tid < R4D_HYBRID_MAX_EXPERTS / 32) s_mask[tid] = 0u;
+    if (tid == 0u) s_miss_cnt = 0u;
+    __syncthreads();
+
+    const uint32_t n_ranges = mb->n_ranges;
+    auto in_host_pool = [&](uint64_t addr) -> bool {
+        for (uint32_t r = 0u; r < n_ranges; ++r) {
+            if (addr >= mb->host_lo[r] && addr < mb->host_hi[r]) return true;
+        }
+        return false;
+    };
+
+    for (uint32_t e = tid; e < n_expert; e += 256u) {
+        const uint32_t oa = (uint32_t)off[e];
+        const uint32_t ob = (uint32_t)off[e + 1];
+        const uint32_t rs = oa < T ? oa : T;
+        const uint32_t re = ob < T ? ob : T;
+        if (re > rs) {
+            const uint32_t cls = e & ((1u << cshift) - 1u);
+            const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+            const uint64_t wp = (uint64_t)wtab_at(C.w, C.w_s0, e >> cshift);
+            const uint64_t sp = (uint64_t)wtab_at(C.s, C.s_s0, e >> cshift);
+            if (in_host_pool(wp) && in_host_pool(sp)) {
+                const uint32_t idx = atomicAdd(&s_miss_cnt, 1u);
+                if (idx < R4D_HYBRID_MAX_JOBS) {
+                    s_miss_e[idx] = e;
+                    s_miss_rs[idx] = rs;
+                    s_miss_re[idx] = re;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        const uint32_t n_miss = s_miss_cnt < R4D_HYBRID_MAX_JOBS ? s_miss_cnt : R4D_HYBRID_MAX_JOBS;
+        uint32_t n_cpu = 0u;
+        if (n_miss >= min_miss) {
+            uint32_t n_gpu = (pcie_frac <= 0.0f) ? 0u : (uint32_t)(n_miss * pcie_frac + 0.5f);
+            if (n_gpu > n_miss) n_gpu = n_miss;
+            n_cpu = n_miss - n_gpu;
+        }
+        uint32_t out_j = 0u;
+        for (uint32_t pass = 0u; pass < 3u && out_j < n_cpu; ++pass) {
+            for (uint32_t k = 0u; k < n_miss && out_j < n_cpu; ++k) {
+                const uint32_t nr = s_miss_re[k] - s_miss_rs[k];
+                const bool take = (pass == 0u) ? (nr == 1u) : (pass == 1u) ? (nr == 2u) : (nr >= 3u);
+                if (!take) continue;
+                const uint32_t e = s_miss_e[k];
+                s_mask[e >> 5] |= (1u << (e & 31u));
+                const uint32_t cls = e & ((1u << cshift) - 1u);
+                const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+                R4dHybridJob& jb = mb->jobs[out_j++];
+                jb.w_ptr = (uint64_t)wtab_at(C.w, C.w_s0, e >> cshift);
+                jb.s_ptr = (uint64_t)wtab_at(C.s, C.s_s0, e >> cshift);
+                jb.expert = e;
+                jb.rs = s_miss_rs[k];
+                jb.re = s_miss_re[k];
+                jb.n = C.n;
+                jb.k = C.k;
+                jb.fc = C.n;
+                jb.w_ld = C.w_ld;
+                jb.ws_ld = C.s_ld;
+            }
+        }
+        s_n_cpu = out_j;
+        if (out_j > 0u) {
+            mb->op_kind = R4D_HYBRID_OP_DOWN_W4NL64;
+            mb->n_jobs = out_j;
+            mb->M = T;
+            mb->T = T;
+            mb->N = N;
+            mb->K = K;
+            mb->as_cols = as_cols;
+            mb->top_k = 1u;
+            mb->ash = ash;
+            mb->run_tiles = 0u;
+            mb->parts = 1u;
+            mb->fy = N;
+            mb->a_sorted = 1u;
+            mb->active = 1u;
+        } else {
+            mb->active = 0u;
+        }
+    }
+    __syncthreads();
+
+    if (tid < R4D_HYBRID_MAX_EXPERTS / 32) {
+        mb->cpu_mask[tid] = s_mask[tid];
+    }
+
+    const uint32_t n_cpu = s_n_cpu;
+    if (n_cpu == 0u) {
+        __threadfence_system();
+        __syncthreads();
+        if (CH::on) r4d_chain_done();
+        return;
+    }
+
+    /* Copy ONLY the sorted rows owned by CPU jobs (typically ~10-20 KiB total). */
+    const bool vec16 = ((a_ld & 15u) == 0u) && ((K & 15u) == 0u) && ((((uintptr_t)Aq) & 15u) == 0u);
+    for (uint32_t j = 0u; j < n_cpu; ++j) {
+        const uint32_t rs = mb->jobs[j].rs;
+        const uint32_t re = mb->jobs[j].re;
+        const uint32_t nrows = re - rs;
+        if (vec16) {
+            const uint32_t kw = K >> 4;
+            const uint32_t total = nrows * kw;
+            for (uint32_t i = tid; i < total; i += 256u) {
+                const uint32_t r = i / kw;
+                const uint32_t c = i - r * kw;
+                *(uint4*)(mb->aq + (size_t)(rs + r) * K + (c << 4)) =
+                    *(const uint4*)(Aq + (size_t)(rs + r) * a_ld + (c << 4));
+            }
+        } else {
+            const uint32_t total = nrows * K;
+            for (uint32_t i = tid; i < total; i += 256u) {
+                const uint32_t r = i / K;
+                const uint32_t c = i - r * K;
+                mb->aq[(size_t)(rs + r) * K + c] = (int8_t)Aq[(size_t)(rs + r) * a_ld + c];
+            }
+        }
+        const uint32_t total_as = nrows * as_cols;
+        for (uint32_t i = tid; i < total_as; i += 256u) {
+            const uint32_t r = i / as_cols;
+            const uint32_t c = i - r * as_cols;
+            mb->as[(size_t)(rs + r) * as_cols + c] = As[(size_t)(rs + r) * as_ld + c];
+        }
+    }
+
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0u) {
+        const uint32_t seq = mb->seq_ctr + 1u;
+        mb->seq_ctr = seq;
+        __hip_atomic_store(&mb->doorbell, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __syncthreads();
+    if (CH::on) r4d_chain_done();
+}
+
+/* Stage B2: 1-WG chained merge kernel for down projection. */
+template <class CH>
+__global__ __launch_bounds__(256) void moe_down_hybrid_merge_kernel(
+    R4dHybridMailbox* __restrict__ mb, uint16_t* __restrict__ Y, uint32_t N, uint32_t y_ld) {
+    if (CH::on) r4d_chain_wait();
+    const uint32_t tid = threadIdx.x;
+    __shared__ uint32_t s_active, s_njobs;
+    if (tid == 0u) {
+        const uint32_t act = __hip_atomic_load(&mb->active, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        s_active = act;
+        if (act) {
+            const uint32_t seq = mb->seq_ctr;
+            while ((int32_t)(__hip_atomic_load(&mb->done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - seq) < 0) {
+                __builtin_amdgcn_s_sleep(1);
+            }
+            s_njobs = mb->n_jobs;
+        }
+    }
+    __syncthreads();
+
+    if (s_active) {
+        const uint32_t nj = s_njobs;
+        const bool vec8 = ((N & 7u) == 0u) && ((y_ld & 7u) == 0u) && ((((uintptr_t)Y) & 15u) == 0u);
+        for (uint32_t j = 0u; j < nj; ++j) {
+            const uint32_t rs = mb->jobs[j].rs;
+            const uint32_t re = mb->jobs[j].re;
+            const uint32_t nrows = re - rs;
+            if (vec8) {
+                const uint32_t nw = N >> 3;
+                const uint32_t total = nrows * nw;
+                for (uint32_t i = tid; i < total; i += 256u) {
+                    const uint32_t r = i / nw;
+                    const uint32_t c = i - r * nw;
+                    *(uint4*)(Y + (size_t)(rs + r) * y_ld + (c << 3)) =
+                        *(const uint4*)(mb->y_buf + (size_t)(rs + r) * N + (c << 3));
+                }
+            } else {
+                const uint32_t total = nrows * N;
+                for (uint32_t i = tid; i < total; i += 256u) {
+                    const uint32_t r = i / N;
+                    const uint32_t c = i - r * N;
+                    Y[(size_t)(rs + r) * y_ld + c] = mb->y_buf[(size_t)(rs + r) * N + c];
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (CH::on) r4d_chain_done();
+}
 
 /* One or a few routed rows at I4 with BF16 scales per 128 K (signed or a 16-entry codebook).
  * A block owns one sorted row and 64 columns;
@@ -2706,6 +2946,15 @@ static int g_moe_down_dec_pin = 0;
 static inline long long r4d_moe_down_dec_g(long long T) {
     if (g_moe_down_dec_pin < 0) return 0;
     if (g_moe_down_dec_pin > 0) return g_moe_down_dec_pin;
+    static const long long env_g = [] {
+        const char* e = std::getenv("R4D_MOE_DOWN_G");
+        if (e && *e) {
+            long long v = std::atoll(e);
+            if (v >= 1 && v <= 4) return v;
+        }
+        return 0LL;
+    }();
+    if (env_g > 0) return env_g;
     return T >= kMoeDownDecG4Rows ? 4 : T >= kMoeDownDecG2Rows ? 2 : 1;
 }
 /* The map's upper bound, defined once so the scratch hook and the launcher agree exactly (or the
@@ -2891,7 +3140,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     for (int q = 0; q < ncls; ++q) {
         if (Nc[q] <= 0 || Kc[q] <= 0) return R4D_NO(RAD_E_SHAPE);
         /* A part of every class is whole 64-column tiles, so a tile is all weight or all padding. */
-        if (Kc[q] % a_group || Nc[q] % (64 * parts)) return R4D_NO(RAD_E_SHAPE);
+        if (Kc[q] % a_group || Nc[q] % ((W4 || I8 ? 64 : kBlock) * parts)) return R4D_NO(RAD_E_SHAPE);
         if (Nc[q] > N) N = Nc[q];
         if (Kc[q] > K) K = Kc[q];
     }
@@ -2968,7 +3217,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
             rc = wtab_of(ws, RAD_BF16, 16, cnt, n, k / kBlock, &c->s, &s_s0, &ws_ld);
             if (rc != RAD_OK) return rc;
         } else {
-            rc = wtab_of(ws, RAD_BF16, 16, cnt, (n + kBlock - 1) / kBlock, k / kBlock, &c->s,
+            rc = wtab_of(ws, RAD_F32, 32, cnt, (n + kBlock - 1) / kBlock, k / kBlock, &c->s,
                          &s_s0, &ws_ld);
             if (rc != RAD_OK) return rc;
         }
@@ -3037,6 +3286,58 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         const long long g2 = r4d_moe_down_dec_g(T);
         if (!dn_dec && g_moe_down_dec_pin > 0) return R4D_NO(RAD_E_UNSUPPORTED);
         if (dn_dec && g2 > 0) {
+            R4dHybridMailbox* mb = nullptr;
+            const uint32_t* cpu_mask = nullptr;
+            if constexpr (W4 == 2 && I8) {
+                static const int env_hybrid = [] {
+                    const char* e = std::getenv("RADIANCE_CPU_HYBRID_MOE");
+                    return (e && *e) ? std::atoi(e) : 0;
+                }();
+                static const float env_down_pcie_frac = [] {
+                    const char* e = std::getenv("RADIANCE_CPU_HYBRID_DOWN_PCIE_FRAC");
+                    if (!e || !*e) e = std::getenv("RADIANCE_CPU_HYBRID_PCIE_FRAC");
+                    float v = (e && *e) ? std::strtof(e, nullptr) : 0.25f;
+                    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                }();
+                static const uint32_t env_min_miss = [] {
+                    const char* e = std::getenv("RADIANCE_CPU_HYBRID_MIN_MISS");
+                    int v = (e && *e) ? std::atoi(e) : 1;
+                    return (uint32_t)(v < 1 ? 1 : v);
+                }();
+                const bool use_hybrid =
+                    env_hybrid >= 2 && T <= (long long)R4D_HYBRID_MAX_T &&
+                    K <= 2560 && N <= 2560 &&
+                    (size_t)T * (size_t)K <= R4D_HYBRID_MAX_AQ_BYTES &&
+                    (size_t)T * (size_t)N <= R4D_HYBRID_MAX_Y_ELEMS &&
+                    r4d_get_host_pool_ranges().n > 0;
+                if (use_hybrid) {
+                    mb = r4d_hybrid_get_mailbox();
+                    if (mb) {
+                        r4d_hybrid_sync_ranges(mb);
+                        cpu_mask = mb->cpu_mask;
+                        const uint32_t as_cols = (uint32_t)(K / a_group);
+                        int drc;
+                        if (chain) {
+                            drc = R4D_EMIT(stream, moe_down_hybrid_dispatch_kernel<r4dchain>,
+                                           dim3(1), dim3(256), 0, mb,
+                                           (const uint8_t*)Aq->data, (const float*)As->data,
+                                           ce, co, c2, c3, (const int32_t*)off->data,
+                                           (uint32_t)T, (uint32_t)N, (uint32_t)K, as_cols,
+                                           (uint32_t)n_expert, (uint32_t)a_ld, (uint32_t)as_ld,
+                                           mode, env_down_pcie_frac, env_min_miss);
+                        } else {
+                            drc = R4D_EMIT(stream, moe_down_hybrid_dispatch_kernel<R4dUnchained>,
+                                           dim3(1), dim3(256), 0, mb,
+                                           (const uint8_t*)Aq->data, (const float*)As->data,
+                                           ce, co, c2, c3, (const int32_t*)off->data,
+                                           (uint32_t)T, (uint32_t)N, (uint32_t)K, as_cols,
+                                           (uint32_t)n_expert, (uint32_t)a_ld, (uint32_t)as_ld,
+                                           mode, env_down_pcie_frac, env_min_miss);
+                        }
+                        if (drc != RAD_OK) return drc;
+                    }
+                }
+            }
             const unsigned slots  = (unsigned)(std::min(T, n_expert) + (T + 15) / 16);
             const unsigned groups = (unsigned)((N + 64 * g2 - 1) / (64 * g2));
 #define R4D_MOE_DD(CH_)                                                                          \
@@ -3045,10 +3346,24 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3, \
                                (const int32_t*)off->data, (uint16_t*)Y->data,                    \
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)g2,       \
-                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv)
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv,      \
+                               cpu_mask)
             if (chain) R4D_MOE_DD(r4dchain); else R4D_MOE_DD(R4dUnchained);
 #undef R4D_MOE_DD
             if (emit_rc != RAD_OK) return emit_rc;
+            if (mb) {
+                int mrc;
+                if (chain) {
+                    mrc = R4D_EMIT(stream, moe_down_hybrid_merge_kernel<r4dchain>,
+                                   dim3(1), dim3(256), 0, mb, (uint16_t*)Y->data,
+                                   (uint32_t)N, (uint32_t)y_ld);
+                } else {
+                    mrc = R4D_EMIT(stream, moe_down_hybrid_merge_kernel<R4dUnchained>,
+                                   dim3(1), dim3(256), 0, mb, (uint16_t*)Y->data,
+                                   (uint32_t)N, (uint32_t)y_ld);
+                }
+                if (mrc != RAD_OK) return mrc;
+            }
             R4D_MOE_CHK();
             return RAD_OK;
         }
@@ -3070,8 +3385,18 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                            R4dUnchained>;
         };
         auto kern = pick(std::integral_constant<uint32_t, kFK>{});
-        if constexpr (W4 >= 2) {
-            bool fk2 = r4d_moe_gu_fk256<W4>(T, a_sorted);
+        if constexpr ((W4 == 0 && !I8) || W4 >= 2) {
+            bool fk2 = false;
+            if constexpr (W4 == 0) {
+                static const bool fp8_fk256 = [] {
+                    const char* e = std::getenv("R4D_MOE_FP8_FK256");
+                    return !(e && std::strcmp(e, "0") == 0);
+                }();
+                fk2 = fp8_fk256 && !a_sorted && g_moe_fk_pin != 1 &&
+                      (g_moe_fk_pin == 2 || T <= 128);
+            } else {
+                fk2 = r4d_moe_gu_fk256<W4>(T, a_sorted);
+            }
             for (int q = 0; q < ncls; ++q) fk2 = fk2 && Kc[q] % (2 * (long long)kBlock) == 0;
             if (fk2) kern = pick(std::integral_constant<uint32_t, 2 * kFK>{});
         }
@@ -3227,6 +3552,14 @@ extern "C" void r4d_moe_gemm_pin_down_mt(int pin) {
 }
 extern "C" void r4d_moe_gemm_pin_down_dec(int pin) {
     g_moe_down_dec_pin = pin < (int)kMoeDownDecMaxG ? pin : (int)kMoeDownDecMaxG;
+}
+
+/* Native block-FP8: no scale narrowing or weight relayout. */
+extern "C" int r4d_rad_moe_fp8_f32(const RadArgs* a, RadStream s) {
+    return moe_gemm_launch<0>(a, s);
+}
+extern "C" int r4d_rad_moe_fp8_f32_mod4(const RadArgs* a, RadStream s) {
+    return moe_gemm_launch<0>(a, s, 4);
 }
 
 /* The four-bit forms (an E4M3 scale per 64 or 32 of K for w4nl64a8h / w4nl32a8h, else a bf16

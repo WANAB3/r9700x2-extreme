@@ -197,6 +197,122 @@ TEST(a_qwen4_moe_checkpoint_reads_the_releases_compat_tokenizer) {
     CHECK_EQ(root.tok_dir(), dir);
 }
 
+TEST(qwen4_moe_keeps_its_identity_and_released_geometry) {
+    const std::string dir = write_checkpoint({bf16("x", {2, 2}, 0)}, R"({
+        "model_type":"qwen4_moe",
+        "text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,
+            "num_hidden_layers":40,"num_attention_heads":16,"num_key_value_heads":2,
+            "head_dim":256,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+            "num_experts":256,"num_experts_per_tok":8,"vocab_size":248320,
+            "max_position_embeddings":1048576,"hc_count":4,"hc_lowrank":256,
+            "mtp_num_hidden_layers":1,"ple_layer_ids":[2],"ple_embed_dim":2048,
+            "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},
+        "vision_config":{"hidden_size":1152,"depth":27,"out_hidden_size":2048},
+        "quantization_config":{"quant_method":"fp8","weight_block_size":[128,128]}
+    })");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK(ck.import_refusal().empty());
+    CHECK(ck.imports() == Checkpoint::Import::None);
+    const auto& meta = ck.meta();
+    CHECK_EQ(meta.arch, std::string("qwen4exp"));
+    CHECK_EQ(meta.quant, std::string("fp8_e4m3"));
+    CHECK_EQ(meta.m.n_layers, (int64_t)40);
+    CHECK_EQ(meta.m.n_embd, (int64_t)2048);
+    CHECK_EQ(meta.m.n_head, (int64_t)16);
+    CHECK_EQ(meta.m.n_head_kv, (int64_t)2);
+    CHECK_EQ(meta.m.head_dim, (int64_t)256);
+    CHECK_EQ(meta.m.n_ff, (int64_t)512);
+    CHECK_EQ(meta.m.n_expert, (int64_t)256);
+    CHECK_EQ(meta.m.n_expert_used, (int64_t)8);
+    CHECK_EQ(meta.m.n_expert_shared, (int64_t)1);
+    CHECK_EQ(meta.m.n_ctx_train, (int64_t)1048576);
+    CHECK_EQ(meta.m.rope_theta, 10000000.0f);
+    CHECK_EQ(std::string(meta.get("model_type")), std::string("qwen4_moe"));
+    CHECK_EQ(std::string(meta.get("text_config.model_type")), std::string("qwen4_moe_text"));
+    CHECK_EQ(std::string(meta.get("hc_lowrank")), std::string("256"));
+    CHECK_EQ(std::string(meta.get("ple_layer_ids")), std::string("2"));
+    CHECK_EQ(std::string(meta.get("mtp_num_hidden_layers")), std::string("1"));
+    CHECK_EQ(std::string(meta.get("vision_config.hidden_size")), std::string("1152"));
+}
+
+/* Real releases store each expert separately. Gate/up and their F32 inverse scales
+ * must follow the same row order, including reads across the fusion boundary and
+ * the scale rows belonging to either TP2 half. Non-BF16-exact scales catch an
+ * accidental import through a quantising recipe. The native MTP uses the same layout. */
+TEST(qwen4_individual_fp8_experts_preserve_codes_and_f32_scales) {
+    for (const std::string prefix : {
+            "model.language_model.layers.0.mlp.experts.7", "mtp.layers.0.mlp.experts.255"}) {
+        const std::string gate = prefix + ".gate_proj.weight";
+        const std::string up = prefix + ".up_proj.weight";
+        const std::string down = prefix + ".down_proj.weight";
+        auto scale = [](const std::string& name, int64_t rows, int64_t cols, float tag) {
+            T s{name + "_scale_inv", "F32", {rows, cols},
+                std::vector<uint8_t>((size_t)(rows * cols) * sizeof(float))};
+            for (int64_t i = 0; i < rows * cols; ++i)
+                rad_store_f32(s.bytes.data(), RAD_F32, i, tag + (float)i / 65536.0f);
+            return s;
+        };
+        const T g = fp8(gate, {512, 2048}), u = fp8(up, {512, 2048});
+        const T d = fp8(down, {2048, 512});
+        const T gs = scale(gate, 4, 16, 1.0001f), us = scale(up, 4, 16, 2.0001f);
+        const T ds = scale(down, 16, 4, 3.0001f);
+        const std::string dir = write_checkpoint({g, gs, u, us, d, ds}, kConfig);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        Program prog;
+        prog.name_map.push_back(map("gu", RAD_MAP_CONCAT, {gate.c_str(), up.c_str()}));
+        prog.name_map.push_back(map("down", RAD_MAP_COPY, {down.c_str()}));
+        CkptWeight w;
+        std::string why;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "gu", false, &w, &why), RAD_OK);
+        REQUIRE(w.trivial && !w.imported);
+        CHECK_EQ(w.rows, (int64_t)1024);
+        CHECK_EQ(w.cols, (int64_t)2048);
+        REQUIRE_EQ(w.enc.n_planes, 2);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_F8E4M3);
+        CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_F32);
+        CHECK_EQ(w.enc.plane[1].block[0], (int64_t)128);
+        CHECK_EQ(w.enc.plane[1].block[1], (int64_t)128);
+        std::vector<uint8_t> codes(4096);
+        REQUIRE_EQ(ckpt_plane_rows(w, 0, 511, 2, codes.data(), &why), RAD_OK);
+        CHECK_EQ(std::memcmp(codes.data(), g.bytes.data() + 511 * 2048, 2048), 0);
+        CHECK_EQ(std::memcmp(codes.data() + 2048, u.bytes.data(), 2048), 0);
+        std::vector<float> scales(8 * 16);
+        REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, 8, scales.data(), &why), RAD_OK);
+        CHECK_EQ(std::memcmp(scales.data(), gs.bytes.data(), gs.bytes.size()), 0);
+        CHECK_EQ(std::memcmp(scales.data() + 64, us.bytes.data(), us.bytes.size()), 0);
+        for (int rank = 0; rank < 2; ++rank) {
+            std::vector<float> half(2 * 16);
+            REQUIRE_EQ(ckpt_plane_rows(w, 1, rank * 2, 2, half.data(), &why), RAD_OK);
+            CHECK_EQ(std::memcmp(half.data(), gs.bytes.data() + rank * 32 * sizeof(float),
+                                 half.size() * sizeof(float)), 0);
+            REQUIRE_EQ(ckpt_plane_rows(w, 1, 4 + rank * 2, 2, half.data(), &why), RAD_OK);
+            CHECK_EQ(std::memcmp(half.data(), us.bytes.data() + rank * 32 * sizeof(float),
+                                 half.size() * sizeof(float)), 0);
+        }
+        std::vector<float> decoded(2 * 2048);
+        REQUIRE_EQ(ckpt_rows_f32(w, 511, 2, decoded.data(), &why), RAD_OK);
+        for (int c : {0, 127, 128, 2047}) {
+            CHECK_EQ(decoded[(size_t)c],
+                     rad_load_f32(g.bytes.data(), RAD_F8E4M3, 511 * 2048 + c) *
+                     rad_load_f32(gs.bytes.data(), RAD_F32, 3 * 16 + c / 128));
+            CHECK_EQ(decoded[(size_t)(2048 + c)],
+                     rad_load_f32(u.bytes.data(), RAD_F8E4M3, c) *
+                     rad_load_f32(us.bytes.data(), RAD_F32, c / 128));
+        }
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "down", false, &w, &why), RAD_OK);
+        REQUIRE(w.trivial && !w.imported);
+        REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, 16, scales.data(), &why), RAD_OK);
+        CHECK_EQ(std::memcmp(scales.data(), ds.bytes.data(), ds.bytes.size()), 0);
+        std::vector<float> row(512);
+        REQUIRE_EQ(ckpt_rows_f32(w, 129, 1, row.data(), &why), RAD_OK);
+        for (int c : {0, 255, 256, 511})
+            CHECK_EQ(row[(size_t)c], rad_load_f32(d.bytes.data(), RAD_F8E4M3, 129 * 512 + c) *
+                                    rad_load_f32(ds.bytes.data(), RAD_F32, 4 + c / 128));
+    }
+}
+
 /* The index is checkpoint-supplied data like the tensors, and its weight_map values are paths:
  * a poisoned one must not lead the loader to open files outside the model dir as the serving
  * user. */

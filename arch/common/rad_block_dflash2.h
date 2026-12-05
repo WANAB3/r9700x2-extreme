@@ -180,6 +180,8 @@ struct Dflash2 {
         /* LiLiCorr's backbone (the LILICORR section above): sinks, and the head left to the
          * plugin. sel_rank and sel_topk are then unused. */
         int     lili = 0;
+        /* Target token_embd.weight is replicated (RAD_SHARD_NONE): full vocab lookup, no AR. */
+        bool    embed_rep = false;
         int64_t steps() const { return block - 1; }
         int64_t nodes() const { return tree && tree_nodes > 0 ? tree_nodes : steps(); }
         int64_t ng(int64_t n_embd) const { return group ? n_embd / group : 0; }
@@ -355,6 +357,7 @@ struct Dflash2 {
      * rows are this rank's vocabulary slice, so above one rank the head must be vocab-sharded
      * (head_sharded). 0: the copy. */
     rad_weight w_thead = 0;
+    const char* dh_name = nullptr;           /* optional override for draft head weight name */
     /* Config::vocab_real's fill over this rank's padded columns of `dlog`, [pad_lo, pad_lo +
      * pad_n); 0 when this rank holds none. */
     rad_op     op_dpad = 0;
@@ -506,8 +509,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     }
     /* The target's own head (w_thead) is declared by the plugin; the copy is this block's. */
     if (!cfg.lili && !w_thead) {
-        const char* dhn = nm.f("dflash.draft_head.weight");
-        RAD_ARCH_TRY(map_copy(b, dhn, ck_lm));
+        const char* dhn = dh_name ? nm.f("%s", dh_name) : nm.f("dflash.draft_head.weight");
+        if (!dh_name) RAD_ARCH_TRY(map_copy(b, dhn, ck_lm));
         RAD_ARCH_TRY(dhead.declare_weights(b, dhn, nm.f("dflash.draft_head.scale"),
                                            head_rows(g), g.n_embd, dh_split, grp_model(),
                                            true, false));
@@ -666,8 +669,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     op_cstore = dflash_decl_kv_store(b, g, kv, crows, g.n_head_kv, w.ck, w.cv);
 
     /* ---------------------------------------------------------------- the query pass */
-    op_embed = dflash_decl_embed(b, g, qrows, cfg.escale, g.dtype, w_tok, w.x);
-    if (g.world > 1)
+    op_embed = dflash_decl_embed(b, g, qrows, cfg.escale, g.dtype, w_tok, w.x, cfg.embed_rep);
+    if (g.world > 1 && !cfg.embed_rep)
         op_embed_ar = decl_all_reduce_exact(b, g, w.x, g.n_embd, qrows, g.dtype);
     op_qh2 = dflash_decl_quant(b, qop, qrows, g.n_embd, qgr, g.dtype, w.h2,   w.h2q, w.h2s);
     op_qat = dflash_decl_quant(b, qop, qrows, qd,       qgr, g.dtype, w.attn, w.atq, w.ats);

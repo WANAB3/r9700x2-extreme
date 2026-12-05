@@ -3,6 +3,7 @@
 #include <math.h>
 
 #include "xprefetch.h"
+#include "../../libr4d/r4d_chain.h"
 
 namespace {
 
@@ -19,7 +20,7 @@ constexpr uint32_t kLgE = 16, kLgJ = 16, kLgLds = 40u << 10;
  * copy; other targets unroll it. Silenced for this kernel only. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
-__global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
+__device__ __forceinline__ void xp_logits_body(const uint16_t* __restrict__ h,
                                                  const uint16_t* __restrict__ w, float* __restrict__ lg,
                                                  uint32_t rows, uint32_t n_embd, uint32_t ne) {
     __shared__ uint4 s_h[kLgLds / 16];
@@ -87,6 +88,14 @@ __global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
         }
     }
 }
+template <class CH>
+__global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
+                                                 const uint16_t* __restrict__ w, float* __restrict__ lg,
+                                                 uint32_t rows, uint32_t n_embd, uint32_t ne) {
+    if (CH::on) r4d_chain_wait();
+    xp_logits_body(h, w, lg, rows, n_embd, ne);
+    if (CH::on) r4d_chain_done();
+}
 #pragma clang diagnostic pop
 
 /* One block. Counts whether the step routed the group's previous records, takes each row's top-k
@@ -95,19 +104,19 @@ __global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
  * writes the kXpSlots best as jobs, then the mailbox number. xp_step has already restored the
  * previous records' entries. */
 constexpr float kXpPrevBoost = 0.5f;
-__global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uint32_t rows, uint32_t ne,
+__device__ __forceinline__ void xp_plan_body(const float* __restrict__ lg, uint32_t rows, uint32_t ne,
                                                uint32_t k, void** const* __restrict__ map,
                                                const int32_t* __restrict__ place,
                                                const int32_t* __restrict__ cnt, rad::XpPools pools,
                                                uint64_t ring, uint64_t rs, rad::XpRec* rec, int32_t* nrec,
-                                               rad::XpBox* box, uint32_t seq, rad::XpStats* stats) {
+                                               rad::XpBox* box, uint32_t seq, rad::XpStats* stats, uint32_t max_slots, int union_score) {
     constexpr int NC = rad::kXpMaxRows * rad::kXpMaxK;
     __shared__ int      s_e[NC];
     __shared__ float    s_pr[NC];
     __shared__ int      s_pool[NC];
     __shared__ uint64_t s_p[NC];
     __shared__ float    s_sc[NC];      /* the candidate's score, or -1 */
-    __shared__ int      s_sel[rad::kXpSlots];
+    __shared__ int      s_sel[rad::kXpMaxSlots];
     __shared__ int      s_n;
     const uint32_t tid = threadIdx.x, lane = tid % warpSize, wave = tid / warpSize;
     const uint32_t nw = blockDim.x / warpSize;
@@ -191,16 +200,19 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
         }
     }
     __syncthreads();
-    /* The first occurrence of an expert carries its highest probability; the rest drop out. */
+    /* The first occurrence of an expert carries its score (max prob or exact multi-row union prob). */
     for (uint32_t o = tid; o < nc; o += blockDim.x) {
         const int e = s_e[o];
         float best = s_pr[o];
+        float p_miss = 1.f;
         bool first = true;
         for (uint32_t u = 0; u < nc; ++u)
             if (s_e[u] == e) {
                 if (u < o) first = false;
                 best = fmaxf(best, s_pr[u]);
+                p_miss *= fmaxf(0.f, 1.f - s_pr[u]);
             }
+        if (union_score) best = 1.f - p_miss;
         /* The counts row holds the previous pass until this layer's router runs. */
         if (first && cnt && place && e >= 0 && (uint32_t)e < ne) {
             const int pl = place[e];
@@ -218,7 +230,7 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
             const float su = s_sc[u];
             if (su > sc || (su == sc && u < o)) ++rank;
         }
-        if (rank < (uint32_t)rad::kXpSlots) { s_sel[rank] = (int)o; atomicAdd(&s_n, 1); }
+        if (rank < max_slots) { s_sel[rank] = (int)o; atomicAdd(&s_n, 1); }
     }
     __syncthreads();
     const int n = s_n;
@@ -260,11 +272,24 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
     }
 }
 
+template <class CH>
+__global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uint32_t rows, uint32_t ne,
+                                               uint32_t k, void** const* __restrict__ map,
+                                               const int32_t* __restrict__ place,
+                                               const int32_t* __restrict__ cnt, rad::XpPools pools,
+                                               uint64_t ring, uint64_t rs, rad::XpRec* rec, int32_t* nrec,
+                                               rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
+                                               uint32_t max_slots, int union_score) {
+    if (CH::on) r4d_chain_wait();
+    xp_plan_body(lg, rows, ne, k, map, place, cnt, pools, ring, rs, rec, nrec, box, seq, stats, max_slots, union_score);
+    if (CH::on) r4d_chain_done();
+}
+
 /* Compute stream, before a layer's routed GEMMs. Restores the previous layer's patches (its GEMMs
  * are earlier in the stream), then points this layer's units at the ring, only where an entry still
  * holds what the plan read (a later heat-engine move wins) and only if `done` holds the request
  * number, which the DMA list writes after its copies. */
-__global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rrec, const int32_t* __restrict__ rn,
+__device__ __forceinline__ void xp_step_body(const rad::XpRec* __restrict__ rrec, const int32_t* __restrict__ rn,
                                                const rad::XpRec* __restrict__ prec, const int32_t* __restrict__ pn,
                                                const uint32_t* done, uint32_t seq) {
     const int t = (int)threadIdx.x;
@@ -283,13 +308,26 @@ __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rr
         atomicCAS((unsigned long long*)r.ent[q], (unsigned long long)r.oldv[q], (unsigned long long)r.newv[q]);
 }
 
+template <class CH>
+__global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rrec, const int32_t* __restrict__ rn,
+                                               const rad::XpRec* __restrict__ prec, const int32_t* __restrict__ pn,
+                                               const uint32_t* done, uint32_t seq) {
+    if (CH::on) r4d_chain_wait();
+    xp_step_body(rrec, rn, prec, pn, done, seq);
+    if (CH::on) r4d_chain_done();
+}
+
 }  // namespace
 
 extern "C" int rad_xp_logits_launch(const uint16_t* h, const uint16_t* w, float* logits, uint32_t rows,
-                                    uint32_t n_embd, uint32_t ne, void* stream) {
+                                    uint32_t n_embd, uint32_t ne, int chain, void* stream) {
     if (rows == 0 || rows > (uint32_t)rad::kXpMaxRows || n_embd % 256u || n_embd > 256u * kLgJ) return -1;
-    hipLaunchKernelGGL(xp_logits, dim3((ne + kLgE - 1) / kLgE), dim3(256), 0, (hipStream_t)stream, h, w,
-                       logits, rows, n_embd, ne);
+    if (chain)
+        hipLaunchKernelGGL((xp_logits<r4dchain>), dim3((ne + kLgE - 1) / kLgE), dim3(256), 0, (hipStream_t)stream,
+                           h, w, logits, rows, n_embd, ne);
+    else
+        hipLaunchKernelGGL((xp_logits<R4dUnchained>), dim3((ne + kLgE - 1) / kLgE), dim3(256), 0, (hipStream_t)stream,
+                           h, w, logits, rows, n_embd, ne);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
@@ -297,15 +335,23 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   void** const* map, const int32_t* place, const int32_t* cnt,
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                  void* stream) {
-    if (k == 0 || k > (uint32_t)rad::kXpMaxK || ne > (uint32_t)rad::kXpMaxNe) return -1;
-    hipLaunchKernelGGL(xp_plan, dim3(1), dim3(256), 0, (hipStream_t)stream, logits, rows, ne, k, map, place,
-                       cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats);
+                                  uint32_t max_slots, int union_score, int chain, void* stream) {
+    if (k == 0 || k > (uint32_t)rad::kXpMaxK || ne > (uint32_t)rad::kXpMaxNe ||
+        max_slots == 0 || max_slots > (uint32_t)rad::kXpMaxSlots) return -1;
+    if (chain)
+        hipLaunchKernelGGL((xp_plan<r4dchain>), dim3(1), dim3(256), 0, (hipStream_t)stream, logits, rows, ne, k,
+                           map, place, cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats, max_slots, union_score);
+    else
+        hipLaunchKernelGGL((xp_plan<R4dUnchained>), dim3(1), dim3(256), 0, (hipStream_t)stream, logits, rows, ne, k,
+                           map, place, cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats, max_slots, union_score);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
-                                  const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream) {
-    hipLaunchKernelGGL(xp_step, dim3(1), dim3(128), 0, (hipStream_t)stream, rrec, rn, prec, pn, done, seq);
+                                  const int32_t* pn, const uint32_t* done, uint32_t seq, int chain, void* stream) {
+    if (chain)
+        hipLaunchKernelGGL((xp_step<r4dchain>), dim3(1), dim3(128), 0, (hipStream_t)stream, rrec, rn, prec, pn, done, seq);
+    else
+        hipLaunchKernelGGL((xp_step<R4dUnchained>), dim3(1), dim3(128), 0, (hipStream_t)stream, rrec, rn, prec, pn, done, seq);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }

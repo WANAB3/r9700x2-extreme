@@ -114,6 +114,35 @@ export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=1027"
 ./build/bin/radiance --config /path/to/your-lv1.yaml
 ```
 
+### Qwen4-35B-A3B-FP8 on two R9700s
+
+Use the official [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
+snapshot, including its tokenizer assets. Convert it without a Flash-Next recipe: the
+individual expert codes and their FP32 block scales, the FP8 n-gram table and its shared
+scale, and the native MTP weights are already in the checkpoint. Do not reuse a Flash-Next
+drafter, expert profile, or speed preset.
+
+```bash
+export RADIANCE_HOME="$PWD/build/radiance_home"
+./build/bin/rad-convert "$HOME/models/Qwen4-35B-A3B-FP8" \
+  -o "$HOME/models/rad/qwen4-35b-a3b-fp8.rad" --home "$RADIANCE_HOME" \
+  --cpu --kv-cache-dtype bf16 --max-tok 64 --max-ctx 4096 --max-spec 9
+```
+
+The last three size limits are used to check the conversion graph, not as runtime limits.
+Set `model:` in [`configs/r9700-x2-qwen4-35b-fp8.yaml`](configs/r9700-x2-qwen4-35b-fp8.yaml)
+to the resulting file, set `RADIANCE_API_KEY`, and run `build/bin/radiance --config` with that
+YAML in a shell without Flash-Next's `Lv 1` / `Lv 2` environment overrides. It uses the
+original FP8 checkpoint as its baseline, an exact TP wire, BF16 KV and FP32 recurrent state.
+The GQA8 lookup uses four-token pages; the 20B-parameter n-gram table is placed in host RAM.
+
+To compare a smaller **draft-only** vocabulary projection without changing the target,
+repeat the conversion above with `--recipe data/recipes/qwen4-35b-a3b-fp8-draft-u2.recipe`,
+`--reuse "$HOME/models/rad/qwen4-35b-a3b-fp8.rad"` and a **different** output file.
+This adds one 132.6 MiB U2 projection. The shortlist is rescored with the original BF16
+head; the target still verifies the proposal. Leave `RADIANCE_DRAFT_HEAD_VOCAB` unset
+for the full vocabulary. Compare accepted drafts and end-to-end decode, not just head size.
+
 ## License & Attribution
 
 Licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) (Copyright 2026 Deadcode and the radiance contributors, upstream at [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)).

@@ -65,6 +65,12 @@ struct ChatOptions {
 /* Everything the scheduler and the sampler need for one request, produced in one pass. */
 struct ChatPrompt {
     std::string prompt;
+    struct Segment {
+        std::string text;
+        bool control = false;
+        int64_t media_index = -1;
+    };
+    std::vector<Segment> segments;
     std::string generation_prompt;    /* the assistant prefix already inside `prompt` */
 
     std::string grammar;              /* GBNF; empty when the request is unconstrained */

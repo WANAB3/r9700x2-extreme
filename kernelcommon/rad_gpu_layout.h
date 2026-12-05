@@ -1584,6 +1584,30 @@ extern "C" int RAD_LAYOUT_FN(rad_unrelayout_moe_w4_mod4)(const RadParam* p, int 
     return moew4_unrelayout_by(moe_view_mod4, p, n_p, operand, enc, sel, src, src_bytes, pl, n);
 }
 
+static int moe_fp8_f32_layout(MoeViewFn view, const RadParam* p, int n_p, int operand,
+                              const RadEncoding* enc, const int* sel, const RadTensor* pl, int n) {
+    MoeView v;
+    const int rc = view(p, n_p, operand, &v);
+    if (rc != RAD_OK) return rc;
+    if (!RAD_LAYOUT_FN(enc)::affine(enc, RAD_F8E4M3, RAD_F32, 128, 128)) return RAD_E_DTYPE;
+    const long long N = RAD_LAYOUT_FN(pgeti_or)(v.p, v.n, "N", 0), K = RAD_LAYOUT_FN(pgeti_or)(v.p, v.n, "K", 0);
+    const bool scale = v.operand == Q_BSCALE;
+    if (n != 1 || !pl || !sel || N % 128 || K % 128 ||
+        !selects(enc, sel, n, scale ? "scale" : "codes") ||
+        !dims(pl[0], scale ? N / 128 : N, scale ? K / 128 : K)) return RAD_E_SHAPE;
+    return RAD_E_UNSUPPORTED; /* both canonical planes can be read in place */
+}
+extern "C" int RAD_LAYOUT_FN(rad_layout_moe_fp8_f32)(const RadParam* p, int n_p, int operand,
+                                                     const RadEncoding* enc, const int* sel,
+                                                     const RadTensor* pl, int n, RadLayout*) {
+    return moe_fp8_f32_layout(moe_view, p, n_p, operand, enc, sel, pl, n);
+}
+extern "C" int RAD_LAYOUT_FN(rad_layout_moe_fp8_f32_mod4)(const RadParam* p, int n_p, int operand,
+                                                          const RadEncoding* enc, const int* sel,
+                                                          const RadTensor* pl, int n, RadLayout*) {
+    return moe_fp8_f32_layout(moe_view_mod4, p, n_p, operand, enc, sel, pl, n);
+}
+
 extern "C" int RAD_LAYOUT_FN(rad_layout_moe_mxfp4)(const RadParam* p, int n_p, int operand,
 #if RAD_LAYOUT_IS_R4D
                                         const RadEncoding* enc, const int* sel,

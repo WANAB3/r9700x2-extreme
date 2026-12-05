@@ -29,6 +29,8 @@
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
 #include "text/tokenizer.h"
+#include "text/qwen4.h"
+#include "server/qwen4_reply.h"
 #include "mm/processor.h"
 
 #include "util/json.h"
@@ -338,6 +340,8 @@ public:
     bool stopped() const override { return d_.stopped(); }
     std::string stop_hit() const override { return d_.stop_hit(); }
     void defer_stops_until(const std::string& m) override { d_.defer_stops_until(m); }
+    bool tracks_controls() const override { return d_.tracks_controls(); }
+    std::span<const TextControl> controls() const override { return d_.controls(); }
 private:
     Detokenizer d_;
 };
@@ -518,8 +522,11 @@ public:
 
         ChatFormat f;
         std::string why;
-        declared_ = declared != nullptr;
-        if (declared) {
+        native_qwen4_ = v.chat_template() == kQwen4Chat;
+        declared_ = declared != nullptr || native_qwen4_;
+        if (native_qwen4_) {
+            f = qwen4_chat_format();
+        } else if (declared) {
             if (chat_format_from_abi(declared, &f, &why) < 0 || chat_format_check(f, &why) < 0) {
                 RAD_ERR("chat: plugin '%s' declares a reply format the parser cannot run: %s",
                         plugin.c_str(), why.c_str());
@@ -571,7 +578,9 @@ public:
     static std::vector<int32_t> eog_call_markers(const Vocab& v, const RadChatFormat* declared) {
         ChatFormat f;
         std::string why, refused;
-        if (declared) {
+        if (v.chat_template() == kQwen4Chat) {
+            f = qwen4_chat_format();
+        } else if (declared) {
             if (chat_format_from_abi(declared, &f, &why) < 0 || chat_format_check(f, &why) < 0)
                 return {};
         } else {
@@ -593,6 +602,7 @@ public:
     bool supports_tools() const override { return t_.caps().tools; }
     std::string tools_probe_error() const override { return t_.caps().probe_error; }
     bool supports_reasoning() const override { return t_.caps().preserve_reasoning; }
+    bool segmented_input() const override { return native_qwen4_; }
     std::string tool_refusal() const override { return tool_refusal_; }
     std::string source() const override { return t_.source(); }
     /* Under llama-server's names (its chat_template_caps), from the same probe. */
@@ -647,6 +657,10 @@ public:
         const bool doc = !opt.json_schema.empty();
 
         out->prompt            = std::move(p.prompt);
+        out->segments.clear();
+        out->segments.reserve(p.segments.size());
+        for (auto& s : p.segments)
+            out->segments.push_back({std::move(s.text), s.control, s.media_index});
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
         out->preserved_tokens  = declared_ ? chat_format_markers(f) : p.preserved_tokens;
@@ -737,7 +751,9 @@ public:
         out->think_close       = rm.close;
         out->think_frame       = rm.frame;
         out->think_starts_open = rm.starts_open;
-        out->parser = std::make_shared<ReplyParserBridge>(std::move(rp));
+        out->parser = native_qwen4_
+            ? qwen4_reply_parser(rm.starts_open, ro.extract_reasoning, calls)
+            : std::make_shared<ReplyParserBridge>(std::move(rp));
         if (!built_key.empty()) {
             BuiltCall b;
             b.grammar           = out->grammar;
@@ -774,6 +790,7 @@ private:
     std::vector<std::string> terminators_;
     std::shared_ptr<const ReplyFormat> fmt_;
     bool declared_ = false;
+    bool native_qwen4_ = false;
     std::string tool_refusal_;
     mutable std::mutex built_mu_;
     mutable std::unordered_map<std::string, BuiltCall> built_;

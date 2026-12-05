@@ -22,6 +22,7 @@
  */
 #pragma once
 #include "rad_internal.h"
+#include "util/text_control.h"
 
 #include <cstdint>
 #include <memory>
@@ -262,6 +263,8 @@ public:
 
     std::string push(int32_t token);
     std::string flush();
+    const std::vector<TextControl>& controls() const { return controls_; }
+    bool tracks_controls() const { return track_controls_; }
 
     /* True once a stop string has been seen. The text before it has already been returned; the
      * stop string itself and anything after it never is. */
@@ -287,6 +290,8 @@ private:
     std::vector<std::string>     stops_;
     bool        render_special_ = false;
     std::unordered_set<int32_t>  preserved_;   /* control ids this stream renders anyway */
+    bool track_controls_ = false;
+    std::vector<TextControl> pending_controls_, controls_;
     std::string pending_;      /* decoded but not yet safe to emit */
     std::string all_;          /* everything, for the caller's record */
     bool        stopped_ = false;
@@ -307,6 +312,7 @@ private:
     bool        tok_ready_ = false;
 
     size_t safe_prefix() const;   /* how much of pending_ can be released */
+    std::string take_prefix(size_t bytes);
 };
 
 /* ================================================================== sources and sinks */

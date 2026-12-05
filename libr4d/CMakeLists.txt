@@ -224,7 +224,9 @@ endforeach()
 # descriptions and fusion claims. They are pure host C++ that includes neither r4d.h nor
 # hip_runtime.h, so these tables compile and can be inspected without ROCm.
 set(R4D_DECLARATION r4d_rows.cpp r4d_layout.cpp r4d_fp8_layout.cpp r4d_iqr_layout.cpp r4d_shapes.cpp
-                    r4d_fuse.cpp r4d_hsimd.cpp)
+                    r4d_fuse.cpp r4d_hsimd.cpp r4d_moe_cpu_hybrid.cpp)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/r4d_moe_cpu_hybrid.cpp
+  PROPERTIES COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi2")
 # The relayouts' hot loops, once per CPU level (r4d_hsimd.h); r4d_hsimd.cpp picks one at runtime.
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
 rad_simd_level_objects(r4d_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/r4d_hsimd_kernels.cpp R4D_HSIMD_OBJS

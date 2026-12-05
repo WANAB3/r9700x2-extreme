@@ -1133,15 +1133,9 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_str("--draft-head-vocab", "SPEC",
                 "2-bit MTP draft-head shortlist spec (e.g. \"81920,65536\" or \"bal:98304\")",
                 &Config::draft_head_vocab, "full"),
-        opt_custom("--draft-model", "PATH", "NOT IMPLEMENTED -- merge the drafter at convert time",
-                [](const char*, const char*, Config*, ParseCtx*) {
-                    RAD_ERR("--draft-model is not implemented. This engine loads its drafter from the "
-                            "model container, not from a second one: merge it at conversion time with "
-                            "`rad-convert --draft-model DIR` and pass the container to --model. "
-                            "An MTP head that ships inside the target checkpoint needs neither flag.");
-                    return false;
-                },
-                [](const Config&) { return std::string("not implemented (the container's own drafter)"); }),
+        opt_str("--draft-model", "PATH",
+                "draft sidecar (.rad) written by rad-sidecar --draft-dir",
+                &Config::draft_model, "container"),
 
         opt_str("--host", "ADDR", "listen address", &Config::host),
         opt_int("--port", "N", "listen port", &Config::port, 0, 65535),

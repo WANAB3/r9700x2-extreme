@@ -99,7 +99,22 @@
 #include <arch/rad_qsa.h>
 #include <arch/rad_block_vit.h>
 
-namespace qwen4exp_fp8 {
+#ifndef QWEN4_NS
+#define QWEN4_NS qwen4exp_fp8
+#endif
+#ifndef QWEN4_ARCH_ID
+#define QWEN4_ARCH_ID "qwen4exp"
+#endif
+#ifndef QWEN4_QUANT
+#define QWEN4_QUANT ""
+#endif
+#ifndef QWEN4_DESCRIPTION
+#define QWEN4_DESCRIPTION \
+    "Qwen4-Exp (Qwen3.8-Flash-Next): hybrid Gated DeltaNet / gated attention, a gated " \
+    "residual four streams wide and routed experts"
+#endif
+
+namespace QWEN4_NS {
 
 using namespace rad::arch;
 
@@ -481,6 +496,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
     dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
 
+    dc.embed_rep = m.embed_rep;
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
                               nm.ckpt("lm_head.weight"), dw));
     m.have_df = true;
@@ -545,8 +561,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     g.wadd_qk = 1.0f;
 
     /* ---- the gated residual's geometry. */
-    m.hccfg.hc      = meta_int2(meta, "qwen4exp.hc_count",   "hc_count",   0);
-    m.hccfg.lowrank = meta_int2(meta, "qwen4exp.hc_lowrank", "hc_lowrank", 0);
+    m.hccfg.hc      = meta_int2(meta, QWEN4_ARCH_ID ".hc_count",   "hc_count",   0);
+    m.hccfg.lowrank = meta_int2(meta, QWEN4_ARCH_ID ".hc_lowrank", "hc_lowrank", 0);
     if (m.hccfg.hc <= 1 || m.hccfg.lowrank <= 0) {
         fprintf(stderr, "radiance: qwen4exp: the container does not describe the gated residual "
                         "(hc_count %lld, hc_lowrank %lld). Every norm in this architecture is one "
@@ -579,7 +595,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * than the model. */
 
     /* ---- the layer schedule. */
-    const int64_t interval = meta_int2(meta, "qwen4exp.full_attention_interval",
+    const int64_t interval = meta_int2(meta, QWEN4_ARCH_ID ".full_attention_interval",
                                        "full_attention_interval", 0);
     if (interval <= 1) {
         fprintf(stderr, "radiance: qwen4exp: full_attention_interval is %lld; this is a hybrid "
@@ -589,20 +605,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     /* The config file says "full_attention" for the QSA layers (HuggingFace's post_init rewrites
      * them to "qwen_sparse_attention" in memory), so both spellings mean a full layer. */
-    RAD_ARCH_TRY(check_layer_schedule("qwen4exp", meta_text_gets(meta, "layer_types", nullptr),
+    RAD_ARCH_TRY(check_layer_schedule(QWEN4_ARCH_ID, meta_text_gets(meta, "layer_types", nullptr),
                                       g.n_layer, interval,
-                                      {"full_attention", "qwen_sparse_attention"}));
+                                      {"full_attention", "qwen_sparse_attention", "indexed_attention"}));
 
     /* ---- the delta net. */
     {
         GdnQ::Config& gc = m.gcfg;
-        const int64_t nk = meta_int2(meta, "qwen4exp.ssm.key_head_count",
+        const int64_t nk = meta_int2(meta, QWEN4_ARCH_ID ".ssm.key_head_count",
                                      "linear_num_key_heads", 0);
-        const int64_t nv = meta_int2(meta, "qwen4exp.ssm.value_head_count",
+        const int64_t nv = meta_int2(meta, QWEN4_ARCH_ID ".ssm.value_head_count",
                                      "linear_num_value_heads", 0);
-        gc.head_k     = meta_int2(meta, "qwen4exp.ssm.key_head_dim",   "linear_key_head_dim",   0);
-        gc.head_v     = meta_int2(meta, "qwen4exp.ssm.value_head_dim", "linear_value_head_dim", 0);
-        gc.conv_width = meta_int2(meta, "qwen4exp.ssm.conv_kernel",    "linear_conv_kernel_dim", 0);
+        gc.head_k     = meta_int2(meta, QWEN4_ARCH_ID ".ssm.key_head_dim",   "linear_key_head_dim",   0);
+        gc.head_v     = meta_int2(meta, QWEN4_ARCH_ID ".ssm.value_head_dim", "linear_value_head_dim", 0);
+        gc.conv_width = meta_int2(meta, QWEN4_ARCH_ID ".ssm.conv_kernel",    "linear_conv_kernel_dim", 0);
         gc.chunk      = 64;
         /* `output_gate_type` is a checkpoint property: Qwen3.5/3.6 leave it unset and mean silu,
          * Qwen4-Exp states "sigmoid". libr4d's gated norm has both. */
@@ -659,10 +675,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * rank's width, by whole fp8 blocks and parity (see the file header). */
     {
         MoeQ::Config& mc = m.moecfg;
-        mc.n_expert    = meta_int2(meta, "qwen4exp.expert_count",      "num_experts", 0);
-        mc.top_k       = meta_int2(meta, "qwen4exp.expert_used_count", "num_experts_per_tok", 0);
+        mc.n_expert    = meta_int2(meta, QWEN4_ARCH_ID ".expert_count",      "num_experts", 0);
+        mc.top_k       = meta_int2(meta, QWEN4_ARCH_ID ".expert_used_count", "num_experts_per_tok", 0);
         mc.n_ff_exp    = g.n_ff;
-        mc.n_ff_shared = meta_int2(meta, "qwen4exp.expert_shared_feed_forward_length",
+        mc.allow_block_fp8_f32 = true;
+        mc.n_ff_shared = meta_int2(meta, QWEN4_ARCH_ID ".expert_shared_feed_forward_length",
                                    "shared_expert_intermediate_size", 0);
         /* The shared expert is split by whole fp8 scale blocks: evenly when possible, otherwise
          * as evenly as whole blocks allow, by the rank's place (shared_place). Its 640 columns are
@@ -868,8 +885,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     {
-        int64_t budget       = meta_int2(meta, "qwen4exp.indexer_budget", "indexer_budget", 0);
-        const int64_t ratio  = meta_int2(meta, "qwen4exp.indexer_compress_ratio",
+        int64_t budget       = meta_int2(meta, QWEN4_ARCH_ID ".indexer_budget", "indexer_budget", 0);
+        const int64_t ratio  = meta_int2(meta, QWEN4_ARCH_ID ".indexer_compress_ratio",
                                          "indexer_compress_ratio", 0);
         if (const char* env_tk = std::getenv("RADIANCE_QSA_TOPK"); env_tk && *env_tk && ratio > 0 && budget > 0) {
             const int64_t req_tk = std::strtoll(env_tk, nullptr, 10);
@@ -884,8 +901,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         m.qsacfg.budget   = budget;
         m.qsacfg.ratio    = ratio;
-        m.qsacfg.heads    = meta_int2(meta, "qwen4exp.indexer_n_heads", "indexer_n_heads", 0);
-        m.qsacfg.head_dim = meta_int2(meta, "qwen4exp.indexer_head_dim", "indexer_head_dim", 0);
+        m.qsacfg.heads    = meta_int2(meta, QWEN4_ARCH_ID ".indexer_n_heads", "indexer_n_heads", 0);
+        m.qsacfg.head_dim = meta_int2(meta, QWEN4_ARCH_ID ".indexer_head_dim", "indexer_head_dim", 0);
         m.qsacfg.rot        = m.n_rot;
         m.qsacfg.topk       = (ratio > 0) ? budget / ratio : 0;
         m.qsacfg.max_blocks = (ratio > 0) ? (g.max_ctx + ratio - 1) / ratio : 0;
@@ -1394,22 +1411,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (l == m.ple_layer) {
             PleLayer::Config pc{};
             pc.hc         = m.hccfg.hc;
-            pc.embed_dim  = meta_int2(meta, "qwen4exp.ple_embed_dim", "ple_embed_dim", 0);
-            pc.ngram      = meta_int2(meta, "qwen4exp.ngram_size", "ngram_size", 0);
+            pc.embed_dim  = meta_int2(meta, QWEN4_ARCH_ID ".ple_embed_dim", "ple_embed_dim", 0);
+            pc.ngram      = meta_int2(meta, QWEN4_ARCH_ID ".ngram_size", "ngram_size", 0);
             const int64_t per_ngram =
-                meta_int2(meta, "qwen4exp.heads_per_ngram", "heads_per_ngram", 0);
+                meta_int2(meta, QWEN4_ARCH_ID ".heads_per_ngram", "heads_per_ngram", 0);
             pc.heads      = (pc.ngram - 1) * per_ngram;
-            pc.eos        = meta_int2(meta, "qwen4exp.eos_token_id", "eos_token_id", -1);
-            pc.shards     = meta_int2(meta, "qwen4exp.split_ngram_parts", "split_ngram_parts", 0);
-            pc.conv_width = meta_int2(meta, "qwen4exp.ple_conv_kernel_size",
+            pc.eos        = meta_int2(meta, QWEN4_ARCH_ID ".eos_token_id", "eos_token_id", -1);
+            pc.shards     = meta_int2(meta, QWEN4_ARCH_ID ".split_ngram_parts", "split_ngram_parts", 0);
+            pc.conv_width = meta_int2(meta, QWEN4_ARCH_ID ".ple_conv_kernel_size",
                                       "ple_conv_kernel_size", 0);
             /* The dilation is the n-gram size (`conv_dilation = config.ngram_size` in the
              * reference), not a separate key and not 1. */
             pc.dilation   = pc.ngram;
             pc.rows       = ngram_table_rows(
-                meta_int2(meta, "qwen4exp.ngram_vocab_size_base", "ngram_vocab_size_base", 0),
+                meta_int2(meta, QWEN4_ARCH_ID ".ngram_vocab_size_base", "ngram_vocab_size_base", 0),
                 pc.heads,
-                meta_int2(meta, "qwen4exp.make_ngram_vocab_size_divisible_by",
+                meta_int2(meta, QWEN4_ARCH_ID ".make_ngram_vocab_size_divisible_by",
                           "make_ngram_vocab_size_divisible_by", 1));
 
             PleLayer::Wire pw{};
@@ -1696,8 +1713,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * Declared only when the checkpoint carries a head and the deployment speculates; at
      * max_spec 0 the weights stay off the card (the container still carries them, since
      * rad-convert declares at a non-zero max_spec). */
-    const int64_t nextn = meta_int2(meta, "qwen4exp.mtp_num_hidden_layers",
-                                    "mtp_num_hidden_layers", 0);
+    const int64_t nextn = meta_int2(meta, QWEN4_ARCH_ID ".mtp_num_hidden_layers",
+                                    "mtp_num_hidden_layers", meta_text_geti(meta, "num_mtp_layers", 0));
     /* Not with a DFlash2 drafter (`n_taps` > 0): a deployment drafts with one of the two. */
     if (nextn > 0 && rad_ctx_draft_head(ctx) && m.n_taps == 0) {
         const char* mpre = "mtp";
@@ -1709,22 +1726,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.b_mtp_hout = decl_b(b, nm.f("mtp_hout"), g.act_dtype, {g.max_logit_rows, g.n_embd});
         /* The 2-bit draft head, when the model holds one: asked once here, since the answer
          * decides the head's buffers and the block reads it back from them. */
-        if (mtp_draft_head_q2(b, MtpHcBlock::head_name(nm), nm.ckpt("lm_head.weight"))) {
+        const bool q2 = mtp_draft_head_q2(b, MtpHcBlock::head_name(nm), nm.ckpt("lm_head.weight"));
+        if (q2) {
             const int64_t dmpad = ((g.max_logit_rows + 15) / 16) * 16;
             m.b_mtp_dq   = decl_b(b, nm.f("mtp_dq"),   RAD_I8,  {g.max_logit_rows, g.n_embd});
             m.b_mtp_ds   = decl_b(b, nm.f("mtp_ds"),   RAD_F32, {g.max_logit_rows, 1});
             m.b_mtp_dsum = decl_b(b, nm.f("mtp_dsum"), RAD_F32, {g.n_embd / 128, dmpad});
-            /* This rank's rows, not the model's: the 2-bit head is vocab-parallel and the merge
-             * reassembles it (rad_arch.h). */
-            m.b_mtp_dlog = decl_b(b, nm.f("mtp_dlog"), g.act_dtype,
-                                  {g.max_logit_rows, vocab_head_rows(g)});
-            if (vocab_head_sharded(g)) {
+        }
+        if (q2 || ctx->draft_coupling) {
+            m.b_mtp_dlog = decl_b(b, nm.f("mtp_dlog"), q2 ? g.act_dtype : RAD_F32,
+                                  {g.max_logit_rows, q2 ? vocab_head_rows(g) : g.n_vocab});
+            if (q2 ? vocab_head_sharded(g) : g.world > 1) {
                 m.b_mtp_dpair = decl_b(b, nm.f("mtp_dpair"), RAD_F32,
                                        {g.max_logit_rows, kDraftTopR, 2});
                 m.b_mtp_dgath = decl_b(b, nm.f("mtp_dgath"), RAD_F32,
                                        {g.max_logit_rows, (int64_t)g.world * kDraftTopR, 2});
                 const char* dhv = std::getenv("RADIANCE_DRAFT_HEAD_VOCAB");
-                if (dhv && std::strncmp(dhv, "bal:", 4) == 0 && g.world == 2) {
+                if (q2 && dhv && std::strncmp(dhv, "bal:", 4) == 0 && g.world == 2) {
                     m.b_mtp_cidx  = decl_b(b, nm.f("mtp_cidx"), RAD_I32, {g.max_logit_rows, 16});
                     m.b_mtp_cval  = decl_b(b, nm.f("mtp_cval"), RAD_F32, {g.max_logit_rows, 16});
                     m.b_mtp_cpair = decl_b(b, nm.f("mtp_cpair"), RAD_F32, {g.max_logit_rows, 16, 2});
@@ -2383,7 +2401,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
         out->draft_depth_fixed = 1;
-    } else if (meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0)
+    } else if (meta_int2(meta, QWEN4_ARCH_ID ".mtp_num_hidden_layers", "mtp_num_hidden_layers", meta_text_geti(meta, "num_mtp_layers", 0)) > 0)
         out->draft_depth = 3;
     out->shape_probe_ok = 1;      /* declare() writes scratch under shape_probe */
     /* The gated residual applies a control vector after every block's write (HcProject). */
@@ -2400,18 +2418,22 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     return RAD_OK;
 }
 
-}  /* namespace qwen4exp_fp8 */
+}  /* namespace QWEN4_NS */
 
 #ifndef RAD_ARCH_NO_EXPORTS
-RAD_ARCH_PROBE(qwen4exp_fp8)
+#define QWEN4_PLUGIN_X(NS, ...) RAD_ARCH_PLUGIN(NS, __VA_ARGS__)
+RAD_ARCH_PROBE(QWEN4_NS)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(qwen4exp_fp8, "qwen4exp", "", "0.1.0",
-                "Qwen4-Exp (Qwen3.8-Flash-Next): hybrid Gated DeltaNet / gated attention, a gated "
-                "residual four streams wide and 512 routed experts, from a dense bf16 checkpoint "
-                "quantised ahead of time by a recipe")
+QWEN4_PLUGIN_X(QWEN4_NS, QWEN4_ARCH_ID, QWEN4_QUANT, "0.1.0", QWEN4_DESCRIPTION)
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
                                       const int32_t* used_max_h) {
-    return qwen4exp_fp8::pass_key(c, batch, used_max_h);
+    return QWEN4_NS::pass_key(c, batch, used_max_h);
 }
+#undef QWEN4_PLUGIN_X
 #endif
+
+#undef QWEN4_NS
+#undef QWEN4_ARCH_ID
+#undef QWEN4_QUANT
+#undef QWEN4_DESCRIPTION

@@ -812,6 +812,10 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                 if (r.shape == ApiShape::LlamaNative || r.return_tokens)
                     g.tokens.push_back(buf[i].token);
                 std::string piece = g.detok->push(buf[i].token);
+                for (auto c : g.detok->controls()) {
+                    c.at += g.text.size();
+                    g.controls.push_back(c);
+                }
                 if (!piece.empty()) g.text += piece;
                 if (!r.want_logprobs) continue;
                 LogprobEntry e;
@@ -856,7 +860,13 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
             if (g.stops_floor == std::string::npos) {
                 const size_t n = r.stops_after.size();
                 const size_t from = g.closer_scanned >= n ? g.closer_scanned - n + 1 : 0;
-                const size_t m = g.text.find(r.stops_after, from);
+                size_t m = std::string::npos;
+                if (g.detok->tracks_controls()) {
+                    while (g.closer_control < g.controls.size()) {
+                        const auto& c = g.controls[g.closer_control++];
+                        if (g.text.compare(c.at, c.size, r.stops_after) == 0) { m = c.at; break; }
+                    }
+                } else m = g.text.find(r.stops_after, from);
                 g.closer_scanned = g.text.size();
                 if (m != std::string::npos) g.stops_floor = m + n;
             }
@@ -889,6 +899,10 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
 
         if (finished) {
             std::string tail = g.detok->flush();
+            for (auto c : g.detok->controls()) {
+                c.at += g.text.size();
+                g.controls.push_back(c);
+            }
             if (!tail.empty()) { g.text += tail; progress = true; }
             g.finish = g.sink->finish_reason();
             if (g.sink->overflowed()) metrics_.observe_overflow();
@@ -1084,7 +1098,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
              * calls. */
             if (r.reply_parser) {
                 std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
-                rd->feed(g.text, nullptr);
+                rd->feed_controls(g.text, g.controls, nullptr);
                 rd->finish(nullptr);
                 c.msg = rd->message();
                 /* Claim a tool call only when every call closed and its arguments parse
@@ -1393,6 +1407,10 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
             if (!g.closed) {
                 if (maxstop > 1) safe -= stop_prefix_tail(g.text, g.emitted, st->r.stop, maxstop);
                 safe = json_stable_prefix(std::string_view(g.text.data(), safe));
+                /* Do not split a real protocol token while holding a client stop prefix. */
+                auto c = std::lower_bound(g.controls.begin(), g.controls.end(), safe,
+                    [](const TextControl& c, size_t end) { return c.at + c.size <= end; });
+                if (c != g.controls.end() && c->at < safe) safe = c->at;
                 if (safe <= g.emitted) continue;
             }
 
@@ -1433,7 +1451,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                     g.tokens_sent = g.tokens.size();
                 }
                 out += g.delta->push(std::string_view(g.text).substr(g.emitted, safe - g.emitted),
-                                     g.closed);
+                                     g.closed, g.controls);
             } else if (st->r.shape == ApiShape::LlamaNative) {
                 /* llama-server's native chunk: the new text, the ids that made it, the counts. */
                 if (safe > g.emitted || g.tokens.size() > g.tokens_sent || lp_n) {

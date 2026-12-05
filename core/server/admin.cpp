@@ -172,12 +172,9 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
 
         ChatRenderOptions opt;
         opt.add_generation_prompt = get_bool_or(b, "add_generation_prompt", true);
-        apply_template_defaults(b, lim_, &opt);
-        auto kw = b.find("chat_template_kwargs");
-        if (kw != b.end() && kw->is_object())
-            for (auto it = kw->begin(); it != kw->end(); ++it)
-                opt.template_kwargs[it.key()] = json_dump(it.value());
-        map_reasoning_effort(lim_, &opt);
+        ApiError thinking_error;
+        if (parse_thinking(b, lim_, &opt, &thinking_error) < 0)
+            return error_response(thinking_error, req.peer);
 
         json tools = json::array();
         auto t = b.find("tools");
@@ -187,9 +184,7 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
         std::string why;
         if (const int rs = deps_.chat->apply(*msgs, tools, opt, &render, &why); rs < 0)
             return error_response(template_refusal(opt, lim_, rs, why), req.peer);
-        toks = deps_.tok->encode(render.prompt,
-                                 get_bool_or(b, "add_special_tokens", false),
-                                 /*parse_special=*/true);
+        toks = encode_chat_prompt(*deps_.tok, render, get_bool_or(b, "add_special_tokens", false));
     } else {
         if (prom == b.end() || !prom->is_string())
             return error_response(err_bad("prompt", "must be a string, or send `messages`"),

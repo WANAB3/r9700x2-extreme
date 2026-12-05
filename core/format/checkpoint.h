@@ -130,6 +130,8 @@ public:
      * borrows the target's embedding and head, so it goes into the target's container with its
      * tensors and config.json keys under `draft.`. */
     int add_draft(const std::string& dir, const std::string& prefix);
+    /* Open a standalone drafter directory (e.g. DFlash2) under `prefix` for rad-sidecar. */
+    int open_draft(const std::string& dir, const std::string& prefix);
     /* Merge one more safetensors file, its tensor names kept: a release that ships its networks
      * as separate single files (ComfyUI's split_files: a diffusion model, a text encoder and a
      * VAE). A name already present is refused. */

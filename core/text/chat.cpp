@@ -1,4 +1,5 @@
 #include "text/chat.h"
+#include "text/qwen4.h"
 #include "text/tokenizer.h"
 
 /* Lifted headers: only this file, chatfmt.cpp and chatparse.cpp include them (see chat.h). */
@@ -22,6 +23,7 @@ struct ChatTemplate::Impl {
     ChatCaps                  caps;
     std::string               src;
     bool                      add_bos = false, add_eos = false;
+    bool                      qwen4 = false;
 };
 
 /* The template's own words: the lifted autoparser wraps whatever the render threw in a sentence
@@ -51,6 +53,16 @@ const char* ChatTemplate::chatml_source() {
 
 int ChatTemplate::load(const std::string& jinja_source, const std::string& bos,
                        const std::string& eos, bool add_bos, bool add_eos) {
+    impl_->qwen4 = jinja_source == kQwen4Chat;
+    if (impl_->qwen4) {
+        impl_->tmpls.reset();
+        impl_->src = jinja_source;
+        impl_->caps = ChatCaps{};
+        impl_->caps.preserve_reasoning = true;
+        impl_->caps.typed_content = true;
+        impl_->caps.object_arguments = true;
+        return RAD_OK;
+    }
     /* Gates the vendored LOG_DBG to stderr. Set here, where the template is first touched,
      * because the auto-parser analyses it in apply() and again in chatfmt.cpp; any later is too
      * late to trace a format the analyzer could not handle. */
@@ -134,7 +146,7 @@ int ChatTemplate::load_from_vocab(const Vocab& v) {
     return load(v.chat_template(), bos, eos, v.add_bos(), v.add_eos());
 }
 
-bool ChatTemplate::ready() const { return impl_ && impl_->tmpls != nullptr; }
+bool ChatTemplate::ready() const { return impl_ && (impl_->qwen4 || impl_->tmpls != nullptr); }
 const ChatCaps& ChatTemplate::caps() const { return impl_->caps; }
 const std::string& ChatTemplate::source() const { return impl_->src; }
 
@@ -457,6 +469,9 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
             return RAD_E_INVAL;
         }
     }
+
+    if (impl_->qwen4) return qwen4_chat(messages, tools, opt, out);
+    out->segments.clear();
 
     ojson aliased;
     const ojson& msgs = alias_reasoning(messages, &aliased) ? aliased : messages;

@@ -1,5 +1,6 @@
 #include "text/chatfmt.h"
 #include "text/chat.h"
+#include "text/qwen4.h"
 
 #include "rad_builder.h"
 
@@ -437,6 +438,10 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
     if (!tools_refused) tools_refused = &refused_unused;
     if (!why) why = &why_unused;
     tools_refused->clear();
+    if (jinja == kQwen4Chat) {
+        *out = qwen4_chat_format();
+        return RAD_OK;
+    }
     const std::string src = jinja.empty() ? std::string(ChatTemplate::chatml_source()) : jinja;
 
     ChatFormat f;

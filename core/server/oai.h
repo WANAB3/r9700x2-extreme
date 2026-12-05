@@ -286,6 +286,8 @@ RequestThinking request_thinking(const json& b);
  * the deployment's enable_thinking out; one that names an effort keeps its reasoning_effort out.
  * The chat endpoint and /tokenize both render through this, so both count the same prompt. */
 void apply_template_defaults(const json& b, const OaiLimits& lim, ChatRenderOptions* opt);
+/* Full request normalization, shared by chat admission and /tokenize messages. */
+int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt, ApiError* err);
 
 /* --reasoning-effort-map, applied to the effort chat_template_kwargs put in `opt`: a mapped word
  * replaces it, and one mapped to "none" or "minimal" turns thinking off instead, unless the
@@ -379,7 +381,8 @@ int decode_base64_or_data_url(const std::string& s, const std::string& field,
  * part's processed token run; `media` is consumed in order. */
 int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
                         std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
-                        const MediaOpts& opts, PromptInput* out, ApiError* err);
+                        const MediaOpts& opts, PromptInput* out, ApiError* err,
+                        std::span<const ChatRender::Segment> segments = {});
 /* Startup policy for a model-owned embedding formatter: never silently ignore an override. */
 int check_embedding_template(const IEmbedder* embed, bool overridden, std::string* why);
 /* Embeddings: fills `out->prompts` with one entry per input. */
@@ -548,7 +551,8 @@ public:
 
     /* Feed the text generated since the last push; returns the bytes for what it completed.
      * `is_final` says the generation is over, which resolves whatever the reader was holding. */
-    std::string push(std::string_view appended, bool is_final);
+    std::string push(std::string_view appended, bool is_final,
+                     std::span<const TextControl> controls = {});
 
     /* What closes the choice: the finish reason, and this choice's `timings` when valid
      * (llama.cpp sends them on the final chunk). `u` is the request's usage, for the shapes that

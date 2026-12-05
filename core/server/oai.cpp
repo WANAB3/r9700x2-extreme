@@ -1207,7 +1207,7 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
                                                    "request" : why);
 }
 
-static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
+int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
                           ApiError* err) {
     auto kw = b.find("chat_template_kwargs");
     const bool has_kw = kw != b.end() && !kw->is_null();
@@ -1280,6 +1280,8 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     bool think = opt->enable_thinking;
     if (!get_bool(b, "enable_thinking", &think, err)) return RAD_E_INVAL;
     opt->enable_thinking = think;
+    if (b.contains("enable_thinking") && !b["enable_thinking"].is_null())
+        opt->template_kwargs["enable_thinking"] = json(think).dump();
 
     /* Top-level `preserve_thinking` is shorthand for the template variable, as llama.cpp maps it
      * and as some clients send it. Qwen3.6+ templates read it to keep earlier assistant turns'
@@ -1722,6 +1724,9 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
                                                                                 : "video_url");
                     part["type"] = "media_marker";
                     part["text"] = RAD_MEDIA_MARKER;
+                    part["media_index"] = (int64_t)media->size() - 1;
+                    part["media_kind"] = kind == MediaKind::Video ? "video"
+                                       : kind == MediaKind::Audio ? "audio" : "image";
                     continue;
                 }
             }
@@ -1733,7 +1738,7 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
     /* Beside media, text that spells the marker would be taken for a media part's place in the
      * rendered prompt (tokenize_with_media); refused, as the embeddings endpoint refuses it. With
      * no media the marker is plain text. */
-    if (!media->empty() && spells_media_marker(messages)) {
+    if (!media->empty() && !(d.chat && d.chat->segmented_input()) && spells_media_marker(messages)) {
         *err = err_bad("messages", std::string("a message contains \"") + RAD_MEDIA_MARKER +
                                        "\", which this server reserves for the place of a media "
                                        "part, in a request that carries media");
@@ -1751,60 +1756,76 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
  * most expensive host work a request brings and must not stall the scheduler thread. */
 int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
                         std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
-                        const MediaOpts& opts, PromptInput* out, ApiError* err) {
+                        const MediaOpts& opts, PromptInput* out, ApiError* err,
+                        std::span<const ChatRender::Segment> segments) {
     out->text = rendered;
     auto pm = std::make_shared<mm::PromptMedia>();
-    const std::string marker = RAD_MEDIA_MARKER;
-    /* Whether the request carries several pictures: a processor with a multi-page mode picks it
-     * for a picture whose mode the request did not name (mm::ImageMode::several). */
     size_t n_images = 0;
     for (const auto& m : media) n_images += m.first == MediaKind::Image ? 1 : 0;
-    auto opts_for = [&](MediaKind k) {
-        MediaOpts mo = opts;
-        if (k == MediaKind::Image) mo.several_pictures = n_images > 1;
-        return mo;
-    };
-    size_t pos = 0, mi = 0;
-    for (;;) {
-        size_t at = rendered.find(marker, pos);
-        std::string seg = rendered.substr(pos, at == std::string::npos ? std::string::npos : at - pos);
-        if (!seg.empty()) {
-            /* add_special is false for every segment: the template already renders the special
-             * tokens, and an extra BOS would shift every position after it. */
-            auto ids = d.tok->encode(seg, false, /*parse_special=*/true);
-            out->tokens.insert(out->tokens.end(), ids.begin(), ids.end());
-        }
-        if (at == std::string::npos) break;
-        if (mi >= media.size()) {
-            *err = err_bad("messages",
-                           "the chat template rendered more media markers than the request had "
-                           "media parts");
+    std::vector<bool> used(segments.empty() ? 0 : media.size(), false);
+    size_t consumed = 0;
+    auto append_text = [&](const std::string& text, bool control) -> int {
+        if (text.empty()) return RAD_OK;
+        auto ids = d.tok->encode(text, false, control);
+        if (ids.empty()) {
+            *err = err_bad("messages", "a chat segment could not be tokenized");
             return RAD_E_INVAL;
         }
+        out->tokens.insert(out->tokens.end(), ids.begin(), ids.end());
+        return RAD_OK;
+    };
+    auto append_media = [&](size_t index) -> int {
+        if (index >= media.size() || (!used.empty() && used[index])) {
+            *err = err_bad("messages", "the chat template repeated a media part or rendered a media marker with no payload");
+            return RAD_E_INVAL;
+        }
+        auto& m = media[index];
+        MediaOpts mo = opts;
+        if (m.first == MediaKind::Image) mo.several_pictures = n_images > 1;
         std::shared_ptr<mm::Item> item;
         std::string why;
-        const int s = d.mm->prepare(media[mi].first, media[mi].second, opts_for(media[mi].first),
-                                    &item, &why);
+        const int s = d.mm->prepare(m.first, m.second, mo, &item, &why);
         if (s < 0 || !item) {
             *err = err_bad("messages[].content[]", "the media could not be used: " +
-                                                       (why.empty() ? std::string(rad_strerror(s))
-                                                                    : why));
+                           (why.empty() ? std::string(rad_strerror(s)) : why));
             return s < 0 ? s : RAD_E_INVAL;
         }
-        media[mi].second.clear();
-        media[mi].second.shrink_to_fit();
+        m.second.clear();
+        m.second.shrink_to_fit();
         mm::Placed pl;
-        pl.item = item;
+        pl.item = std::move(item);
         pl.tok = (int32_t)out->tokens.size();
-        out->tokens.insert(out->tokens.end(), item->expand.begin(), item->expand.end());
+        out->tokens.insert(out->tokens.end(), pl.item->expand.begin(), pl.item->expand.end());
         pm->items.push_back(std::move(pl));
-        ++mi;
-        pos = at + marker.size();
+        if (!used.empty()) used[index] = true;
+        ++consumed;
+        return RAD_OK;
+    };
+    if (!segments.empty()) {
+        for (const auto& segment : segments) {
+            if (segment.media_index >= 0) {
+                if (!segment.control) {
+                    *err = err_bad("messages", "the chat template placed media in an ordinary data segment");
+                    return RAD_E_INVAL;
+                }
+                RAD_TRY(append_media((size_t)segment.media_index));
+            } else {
+                RAD_TRY(append_text(segment.text, segment.control));
+            }
+        }
+    } else {
+        const std::string marker = RAD_MEDIA_MARKER;
+        size_t pos = 0;
+        for (;;) {
+            const size_t at = rendered.find(marker, pos);
+            RAD_TRY(append_text(rendered.substr(pos, at == std::string::npos ? at : at - pos), true));
+            if (at == std::string::npos) break;
+            RAD_TRY(append_media(consumed));
+            pos = at + marker.size();
+        }
     }
-    if (mi != media.size()) {
-        *err = err_bad("messages",
-                       "the chat template dropped a media part: the request carried more media "
-                       "than the rendered prompt has markers for");
+    if (consumed != media.size()) {
+        *err = err_bad("messages", "the chat template dropped a media part: the request carried more media than the rendered prompt has markers for");
         return RAD_E_INVAL;
     }
     pm->layout();
@@ -2420,14 +2441,14 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     if (media.empty()) {
         /* add_special is false: the template renders the model's special tokens; BOS is placed
          * below. */
-        p.tokens = d.tok->encode(rendered, false, /*parse_special=*/true);
+        p.tokens = encode_chat_prompt(*d.tok, render);
         p.text = rendered;
     } else {
         MediaOpts mo;
         mo.image_mode = out->image_mode;
         mo.image_base_size = out->image_base_size;
         mo.image_size = out->image_size;
-        RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err));
+        RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err, render.segments));
     }
     /* A tokenizer that states add_bos gets exactly one BOS in front. The render drops a BOS the
      * template writes when add_bos is set (ChatTemplate, as llama.cpp's chat does, which leaves it
@@ -2455,7 +2476,9 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * that point further from the prompt's end. The scheduler snapshots the linear state there
      * (Request::history_end). A media prompt's tokens are not its text's, so it is left out. */
     if (media.empty() && opt.add_generation_prompt) {
-        p.history_end = chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead);
+        p.history_end = render.segments.empty()
+            ? chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead)
+            : (int64_t)p.tokens.size() - (int64_t)d.tok->encode(render.generation_prompt, false, true).size();
         RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
     }
@@ -3446,7 +3469,8 @@ bool ReplyStream::absorb(const ReplyDelta& d) {
     return false;
 }
 
-std::string ReplyStream::push(std::string_view appended, bool is_final) {
+std::string ReplyStream::push(std::string_view appended, bool is_final,
+                              std::span<const TextControl> controls) {
     if (finished_) return std::string();
     std::string out;
     if (!reader_) {
@@ -3463,7 +3487,7 @@ std::string ReplyStream::push(std::string_view appended, bool is_final) {
         return out;
     }
     ev_.clear();
-    if (!appended.empty()) reader_->feed(appended, &ev_);
+    if (!appended.empty()) reader_->feed_controls(appended, controls, &ev_);
     if (is_final) reader_->finish(&ev_);
     out = emit(ev_);
     if (is_final) {

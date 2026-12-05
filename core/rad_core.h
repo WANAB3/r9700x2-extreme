@@ -1477,6 +1477,8 @@ struct Config {
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
     std::string weight_sidecar;
+    /* --draft-model FILE: a standalone draft sidecar (.rad) written by rad-sidecar --draft-dir. */
+    std::string draft_model;
     /* --expert-pin-top F: pin the hottest F of the routed experts (0 < F <= 1) by the profile's
      * share, keeping them resident: heat never demotes them. 0 is off. */
     float   expert_pin_top = 0.0f;

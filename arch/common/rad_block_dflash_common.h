@@ -126,17 +126,20 @@ inline rad_op dflash_decl_kv_store(RadBuilder* b, const Geom& g, rad_kvgroup kv,
 }
 
 inline rad_op dflash_decl_embed(RadBuilder* b, const Geom& g, int64_t rows, double escale,
-                                const char* dtype, rad_weight w_tok, rad_buf dst) {
+                                const char* dtype, rad_weight w_tok, rad_buf dst,
+                                bool embed_rep = false) {
+    const int64_t tok_vocab = embed_rep ? g.n_vocab_all : g.n_vocab;
+    const int64_t tok_off   = embed_rep ? 0 : g.vocab_off;
     if (escale != 1.0)
         return rw(b, RAD_OP(b, "embed_lookup",
                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
-                                RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", dtype),
-                                RAD_INT("vocab_offset", g.vocab_off), RAD_F64("mult", escale)),
+                                RAD_INT("n_vocab", tok_vocab), RAD_STR("dtype", dtype),
+                                RAD_INT("vocab_offset", tok_off), RAD_F64("mult", escale)),
                      RAD_WEIGHTS(w_tok)), {}, {dst});
     return rw(b, RAD_OP(b, "embed_lookup",
                  RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
-                            RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", dtype),
-                            RAD_INT("vocab_offset", g.vocab_off)),
+                            RAD_INT("n_vocab", tok_vocab), RAD_STR("dtype", dtype),
+                            RAD_INT("vocab_offset", tok_off)),
                  RAD_WEIGHTS(w_tok)), {}, {dst});
 }
 

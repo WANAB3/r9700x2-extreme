@@ -243,7 +243,7 @@ Kld::Kld() {
 }
 
 Kld::~Kld() {
-    for (int fd : { fd_logp_, fd_top_, fd_rows_ }) if (fd >= 0) ::close(fd);
+    for (int fd : { fd_logp_, fd_top_, fd_rows_, fd_taps_, fd_taps_sc_ }) if (fd >= 0) ::close(fd);
 }
 
 std::vector<int32_t> Kld::tokens(size_t d) const {
@@ -321,7 +321,12 @@ int Kld::load_corpus(const std::string& path, const std::shared_ptr<const Vocab>
          * prepended. */
         std::vector<int32_t> ids;
         RAD_TRY(tok.encode(j["prompt"].get<std::string>(), ids, false, true));
-        const int64_t from = j.value("score_from", (int64_t)0);
+        int64_t from = j.value("score_from", (int64_t)0);
+        if (from == 0 && j.contains("prompt_prefix") && j["prompt_prefix"].is_string()) {
+            std::vector<int32_t> pids;
+            RAD_TRY(tok.encode(j["prompt_prefix"].get<std::string>(), pids, false, true));
+            from = (int64_t)pids.size();
+        }
         if (add_doc(j.value("source", std::string()), ids, from) < 0) {
             RAD_ERR("kld: %s line %lld: %zu tokens leave nothing to score from position %lld",
                     corpus_.c_str(), (long long)lineno, ids.size(), (long long)from);
@@ -442,6 +447,84 @@ int Kld::load_ref(const std::string& dir) {
              (long long)n_rows_, docs_.size(), dir.c_str(), ref_model_.c_str(),
              sparse_ ? fmt("its %d most likely tokens and the tail", top_).c_str()
                      : "the whole vocabulary");
+    return RAD_OK;
+}
+
+int Kld::enable_taps(int64_t cols) {
+    if (!record_ || cols <= 0 || (cols % 128) != 0) return RAD_E_INVAL;
+    taps_cols_ = cols;
+    const int64_t n_tok = (int64_t)tokens_.size();
+    const int64_t ng = cols / 128;
+    fd_taps_    = create_sized(dir_ + "/taps.i8",     n_tok * cols);
+    fd_taps_sc_ = create_sized(dir_ + "/taps_sc.f16", n_tok * ng * 2);
+    if (fd_taps_ < 0 || fd_taps_sc_ < 0) {
+        RAD_ERR("kld: cannot create tap files in %s: %s", dir_.c_str(), std::strerror(errno));
+        return RAD_E_IO;
+    }
+    RAD_INFO("kld: tap dump enabled: %lld tokens x %lld cols (int8+f16/128, %.2f GiB)",
+             (long long)n_tok, (long long)cols,
+             (double)(n_tok * (cols + ng * 2)) / (1024.0 * 1024.0 * 1024.0));
+    return RAD_OK;
+}
+
+int Kld::record_taps(const std::vector<KldSpan>& spans, const uint16_t* bf16_rows, int64_t cols) {
+    if (fd_taps_ < 0 || !bf16_rows || cols != taps_cols_) return RAD_OK;
+    struct TapJob { int64_t tok_idx; int64_t src_row; };
+    std::vector<TapJob> jobs;
+    for (const KldSpan& s : spans) {
+        if (s.id == 0 || s.id > docs_.size()) continue;
+        const Doc& d = docs_[(size_t)(s.id - 1)];
+        for (int64_t j = 0; j < s.n; ++j) {
+            const int64_t p = s.pos0 + j;
+            if (p < 0 || p >= d.n) continue;
+            jobs.push_back({ d.off + p, s.tok_row0 + j });
+        }
+    }
+    if (jobs.empty()) return RAD_OK;
+    const int64_t ng = cols / 128;
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        std::vector<int8_t>   q((size_t)cols);
+        std::vector<uint16_t> sc((size_t)ng);
+        float tmp[128];
+        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < jobs.size();) {
+            const TapJob& tj = jobs[i];
+            const uint16_t* row = bf16_rows + tj.src_row * cols;
+            for (int64_t g = 0; g < ng; ++g) {
+                const uint16_t* gp = row + g * 128;
+                float amax = 0.0f;
+                for (int k = 0; k < 128; ++k) {
+                    const uint32_t bits = (uint32_t)gp[k] << 16;
+                    float v; std::memcpy(&v, &bits, 4);
+                    tmp[k] = v;
+                    const float av = std::fabs(v);
+                    if (av > amax) amax = av;
+                }
+                const float s_val = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+                const uint16_t s16 = rad_f32_to_f16(s_val);
+                sc[(size_t)g] = s16;
+                const float s_eff = rad_f16_to_f32(s16);
+                const float inv = s_eff > 0.0f ? (1.0f / s_eff) : 0.0f;
+                int8_t* qp = q.data() + g * 128;
+                for (int k = 0; k < 128; ++k) {
+                    const float scaled = std::clamp(tmp[k] * inv, -127.0f, 127.0f);
+                    qp[k] = (int8_t)std::lrintf(scaled);
+                }
+            }
+            if (!pwrite_all(fd_taps_, q.data(), (size_t)cols, tj.tok_idx * cols) ||
+                !pwrite_all(fd_taps_sc_, sc.data(), (size_t)ng * 2, tj.tok_idx * ng * 2))
+                io_err_.store(1);
+        }
+    };
+    const int nt = (int)std::min<size_t>((size_t)worker_count(), jobs.size());
+    std::vector<std::thread> th;
+    th.reserve((size_t)nt);
+    for (int t = 0; t < nt; ++t) th.emplace_back(work);
+    for (auto& t : th) t.join();
+    if (io_err_.load()) {
+        RAD_ERR("kld: writing tap files in %s failed", dir_.c_str());
+        return RAD_E_IO;
+    }
     return RAD_OK;
 }
 
@@ -707,7 +790,7 @@ int Kld::finish() {
     }
     if (!record_) return report();
 
-    for (int fd : { fd_logp_, fd_top_, fd_rows_ })
+    for (int fd : { fd_logp_, fd_top_, fd_rows_, fd_taps_, fd_taps_sc_ })
         if (fd >= 0 && ::fsync(fd) != 0) { RAD_ERR("kld: fsync: %s", std::strerror(errno)); return RAD_E_IO; }
     json m;
     m["format"]         = sparse_ ? kFormatTop : kFormat;
@@ -718,6 +801,7 @@ int Kld::finish() {
     m["n_vocab"]        = n_vocab_;
     m["top"]            = top_;
     m["rows"]           = n_rows_;
+    if (taps_cols_ > 0) { m["taps_cols"] = taps_cols_; m["taps_group"] = 128; m["total_tokens"] = (int64_t)tokens_.size(); }
     json docs = json::array();
     for (const Doc& d : docs_)
         docs.push_back({ {"source", d.source}, {"tokens", d.n}, {"score_from", d.score_from},

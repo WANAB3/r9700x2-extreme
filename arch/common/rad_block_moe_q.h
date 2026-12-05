@@ -318,6 +318,8 @@ struct MoeQ {
         /* Serve OCP MXFP4 experts as stored rather than refusing them by name (ERNIE-5.5's W4A8
          * QAT routed experts). Set by the plugin before probe(). */
         int     allow_mxfp4  = 0;
+        /* The checkpoint supplies an FP32 scale per 128x128 E4M3 expert tile. */
+        bool    allow_block_fp8_f32 = false;
     };
 
     /* Only the four planes with one row per (token, slot) are a pass tall; everything else has one
@@ -786,7 +788,7 @@ inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* 
                     guw, en);
             return RAD_E_DTYPE;
         }
-        if (known && (f == 0 || f == 9 || (f == 8 && !cfg->allow_mxfp4)))
+        if (known && (f == 0 || (f == 9 && !cfg->allow_block_fp8_f32) || (f == 8 && !cfg->allow_mxfp4)))
             return linear_refuse_retired(guw, f == 8 ? "MXFP4" : "block fp8");
         if (f != 3) break;
     }

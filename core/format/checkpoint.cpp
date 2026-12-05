@@ -1532,7 +1532,9 @@ void Checkpoint::detect_import() {
         if (qc("scale_fmt") == "ue8m0" && qc("expert_dtype") == "fp4" && fp8_br_ == 32 &&
             fp8_bc_ == 32)
             import_ = Import::Fp8Mx;
-        else
+        else if (!(qc("scale_fmt").empty() && qc("expert_dtype").empty() &&
+                   (qc("fmt").empty() || qc("fmt") == "e4m3") &&
+                   fp8_br_ == 128 && fp8_bc_ == 128))
             import_why_ = "fp8 here is neither ue8m0 block scales in 32x32 blocks with packed "
                           "FP4 experts, which is the DeepSeek-V4 release form, nor a stock FP8 "
                           "checkpoint";
@@ -2367,6 +2369,13 @@ int Checkpoint::add_draft(const std::string& dir, const std::string& prefix) {
     }
     meta_.finish();
     return RAD_OK;
+}
+
+int Checkpoint::open_draft(const std::string& dir, const std::string& prefix) {
+    kind_ = SafeT;
+    path_ = dir;
+    dir_  = dir;
+    return add_draft(dir, prefix);
 }
 
 /* PEFT exports wrap HF module paths in the name of the net the adapter trained: ai-toolkit spells

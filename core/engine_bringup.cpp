@@ -803,12 +803,21 @@ bool is_container(const std::string& path) {
 }  /* namespace */
 
 WeightSourceFn Engine::sources() const {
-    /* --weight-sidecar: a sidecar's entry answers before the container's of the same name. */
-    if (file_ && side_) {
-        const WeightSourceFn side = rad_container_sources(*side_), main = rad_container_sources(*file_);
-        return [side, main](const std::string& name, const Program& prog, WeightSource* out) {
-            const int st = side(name, prog, out);
-            return st == RAD_E_NOTFOUND ? main(name, prog, out) : st;
+    /* --weight-sidecar and --draft-model answer before the container for entries they hold. */
+    if (file_ && (side_ || draft_file_)) {
+        const WeightSourceFn side  = side_       ? rad_container_sources(*side_)       : WeightSourceFn{};
+        const WeightSourceFn draft = draft_file_ ? rad_container_sources(*draft_file_) : WeightSourceFn{};
+        const WeightSourceFn main  = rad_container_sources(*file_);
+        return [side, draft, main](const std::string& name, const Program& prog, WeightSource* out) {
+            if (side) {
+                const int st = side(name, prog, out);
+                if (st != RAD_E_NOTFOUND) return st;
+            }
+            if (draft) {
+                const int st = draft(name, prog, out);
+                if (st != RAD_E_NOTFOUND) return st;
+            }
+            return main(name, prog, out);
         };
     }
     if (file_) return rad_container_sources(*file_);
@@ -895,9 +904,66 @@ int Engine::open_weight_sidecar() {
     return RAD_OK;
 }
 
+int Engine::open_draft_sidecar() {
+    draft_file_.reset();
+    if (cfg_.draft_model.empty()) return RAD_OK;
+    const char* path = cfg_.draft_model.c_str();
+    if (!file_) {
+        RAD_ERR("--draft-model %s: a draft sidecar pairs with a .rad container, and %s is a "
+                "checkpoint", path, cfg_.model.c_str());
+        return RAD_E_INVAL;
+    }
+    auto df = std::make_unique<RadFile>();
+    RAD_TRY(df->open(path));
+    if (df->entry_count() <= 0) {
+        RAD_ERR("--draft-model %s holds no entries", path);
+        return RAD_E_FORMAT;
+    }
+    int64_t bytes = 0;
+    for (int64_t i = 0; i < df->entry_count(); ++i) {
+        const RadFileEntry& e = df->entry(i);
+        if (!rad_enc_valid(&df->encoding(e))) {
+            RAD_ERR("--draft-model %s: '%s' carries a malformed encoding", path, df->str(e.name));
+            return RAD_E_FORMAT;
+        }
+        bytes += (int64_t)e.bytes;
+    }
+    /* Merge all draft.* metadata keys into the model's KV list before probe()/declare(). */
+    int merged = 0;
+    for (int64_t i = 0; i < df->meta_count(); ++i) {
+        const RadFileKV& kv = df->meta_at(i);
+        const std::string k = df->str(kv.key);
+        if (k.compare(0, 6, "draft.") != 0) continue;
+        std::string v;
+        switch (kv.type) {
+            case RAD_P_INT:  v = fmt("%lld", (long long)kv.v.i); break;
+            case RAD_KV_F64: v = fmt("%.17g", kv.v.f); break;
+            default:         v = df->str(kv.v.s); break;
+        }
+        bool updated = false;
+        for (size_t j = 0; j < meta_kv_k_.size(); ++j) {
+            if (meta_kv_k_[j] == k) {
+                meta_kv_v_[j] = v;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            meta_kv_k_.push_back(k);
+            meta_kv_v_.push_back(v);
+        }
+        ++merged;
+    }
+    RAD_INFO("draft sidecar: %lld weights (%s), %d draft.* metadata keys from %s (--draft-model)",
+             (long long)df->entry_count(), humanb(bytes).c_str(), merged, path);
+    draft_file_ = std::move(df);
+    return RAD_OK;
+}
+
 int Engine::read_metadata() {
     if (!is_container(cfg_.model)) {
         RAD_TRY(read_checkpoint_metadata());
+        RAD_TRY(open_draft_sidecar());
         return open_weight_sidecar();   /* --weight-sidecar: refused for a checkpoint; nothing when empty */
     }
     file_ = std::make_unique<RadFile>();
@@ -955,6 +1021,7 @@ int Engine::read_metadata() {
         }
     }
     RAD_TRY(apply_rope_scaling());
+    RAD_TRY(open_draft_sidecar());
     meta_kv_kp_.clear(); meta_kv_vp_.clear();
     for (auto& s : meta_kv_k_) meta_kv_kp_.push_back(s.c_str());
     for (auto& s : meta_kv_v_) meta_kv_vp_.push_back(s.c_str());
@@ -2106,14 +2173,14 @@ int Engine::plan() {
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
              * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
              * reading below, so its queue is already counted there). */
-            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.tp == 1 &&
+            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.tp == 1 && !std::getenv("RADIANCE_XP_DISABLE") &&
                 (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") && rad_xp_supported(r->device)) {
                 /* Routed layers counted as Ctx::bind_routing does, including a head past the trunk. */
                 int64_t nl = r->program.meta.n_layers;
                 for (const WeightInfo& w : r->program.weights)
                     if (w.decl.group.expert >= 0) nl = std::max(nl, (int64_t)w.decl.group.layer + 1);
-                f.n_queues += 1;
-                f.prefetch = xp_device_bytes(wf.expert_unit_max, nl);
+                if (!xp_env_single_stream()) f.n_queues += 1;
+                f.prefetch = xp_device_bytes(wf.expert_unit_max, nl, xp_env_slots());
             }
             RadDeviceProps props{};
             rad_dev_props(r->device, &props);
@@ -4415,7 +4482,24 @@ int Engine::load_weights() {
 
         /* The heat engine, bound to the same plan. On a static plan (all_vram, --deterministic) it
          * returns RAD_OK with `enabled() == false`. */
-        RAD_TRY(r->heat.init(r->plan, HeatParams{}));
+        HeatParams hp{};
+        if (const char* e = std::getenv("RADIANCE_HEAT_MOVES"); e && *e) {
+            int v = std::atoi(e);
+            hp.moves_per_step = std::max(0, std::min(v, RAD_PLACE_MOVES_PER_STEP));
+        }
+        if (const char* e = std::getenv("RADIANCE_HEAT_HYST"); e && *e) {
+            float v = std::strtof(e, nullptr);
+            if (v >= 1.0f) hp.hysteresis = v;
+        }
+        if (const char* e = std::getenv("RADIANCE_HEAT_MIN_GAIN"); e && *e) {
+            float v = std::strtof(e, nullptr);
+            if (v >= 0.0f) hp.min_gain = v;
+        }
+        if (const char* e = std::getenv("RADIANCE_HEAT_DECAY"); e && *e) {
+            float v = std::strtof(e, nullptr);
+            if (v >= 0.5f && v < 1.0f) hp.decay = v;
+        }
+        RAD_TRY(r->heat.init(r->plan, hp));
 
         /* Every destination must lie inside the weights pool. A copy past its end targets memory
          * the process does not own, which on this driver does not fault: the copy never completes
@@ -4441,7 +4525,10 @@ int Engine::load_weights() {
              * giving the encoding and logical shape the share is cut in. With --weight-sidecar, a weight
              * sidecar's entry stands in for the container's of the same name (open_weight_sidecar);
              * its planes are staged like a checkpoint's, read by the workers, not the sweep. */
-            const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
+            const RadFile* sf = nullptr;
+            const RadFileEntry* se = nullptr;
+            if (side_ && (se = side_->find(w.source))) sf = side_.get();
+            else if (draft_file_ && (se = draft_file_->find(w.source))) sf = draft_file_.get();
             const RadFileEntry* e = se ? nullptr : file_ ? file_->find(w.source) : nullptr;
             const CkptWeight* cw = ckpt_src_ ? ckpt_src_->find(w.source) : nullptr;
             if (!e && !cw && !se) {
@@ -4456,7 +4543,7 @@ int Engine::load_weights() {
                 ++n_missing;
                 continue;
             }
-            const RadEncoding& src_enc = se ? side_->encoding(*se) : e ? file_->encoding(*e) : cw->enc;
+            const RadEncoding& src_enc = se ? sf->encoding(*se) : e ? file_->encoding(*e) : cw->enc;
             const uint32_t src_rank = se ? se->rank : e ? e->rank : cw->rank;
             const int64_t* src_shape = se ? se->shape : e ? e->shape : cw->shape;
 
@@ -4468,7 +4555,7 @@ int Engine::load_weights() {
                 rad_enc_format(&src_enc, have, sizeof have);
                 RAD_ERR("rank %d: '%s' was declared against '%s' as %s, and %s holds it as %s",
                         r->index, w.name.c_str(), w.source.c_str(), want,
-                        se ? side_->path() : cfg_.model.c_str(), have);
+                        se ? sf->path() : cfg_.model.c_str(), have);
                 return RAD_E_FORMAT;
             }
 
@@ -4481,16 +4568,18 @@ int Engine::load_weights() {
             w.tier        = r->plan.weight[i].tier;
             w.site        = r->plan.weight[i].site;
             w.slab_slot   = r->plan.weight[i].slab_slot;
-            w.file_offset = e ? file_->plane(*e, w.sel[0]).offset : 0;
+            w.file_offset = e ? file_->plane(*e, w.sel[0]).offset
+                              : (se && sf == draft_file_.get()) ? sf->plane(*se, w.sel[0]).offset : 0;
             const bool direct = weight_file_direct(w, cfg_.tp);
-            if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
-                RAD_ERR("rank %d: '%s' comes from the weight sidecar %s (--weight-sidecar) and was "
+            const bool draft_mapped = (se && sf == draft_file_.get() && w.tier == Tier::Mapped);
+            if (se && ((w.tier == Tier::Mapped && !draft_mapped) || w.tier == Tier::SSD)) {
+                RAD_ERR("rank %d: '%s' comes from sidecar %s and was "
                         "placed on the %s tier, which reads the container where it lies; a sidecar's "
-                        "weight is loaded into a pool", r->index, w.name.c_str(), side_->path(),
+                        "weight is loaded into a pool", r->index, w.name.c_str(), sf->path(),
                         tier_name(w.tier));
                 return RAD_E_STATE;
             }
-            if ((w.tier == Tier::Mapped || w.tier == Tier::SSD) && (!direct || !e)) {
+            if ((w.tier == Tier::Mapped || w.tier == Tier::SSD) && (!direct || (!e && !draft_mapped))) {
                 RAD_ERR("rank %d: '%s' was placed on the %s tier, which reads the container where "
                         "it lies, and its stored form is not the container's (%s)", r->index,
                         w.name.c_str(), tier_name(w.tier),
@@ -4506,15 +4595,17 @@ int Engine::load_weights() {
              * Publish through the residency table too, not only WeightInfo::ptr, because
              * Ctx::resolve_weight reads the table whenever a mover exists. */
             if (w.tier == Tier::Mapped) {
-                const RadFilePlane& p0 = file_->plane(*e, w.sel[0]);
+                const RadFile* mf = draft_mapped ? sf : file_.get();
+                const RadFileEntry* me = draft_mapped ? se : e;
+                const RadFilePlane& p0 = mf->plane(*me, w.sel[0]);
                 const int64_t n = (int64_t)p0.bytes;
                 if (n != w.stored_bytes) {
                     RAD_ERR("'%s': the container's '%s' plane has %lld bytes, the declaration "
-                            "wants %lld", w.name.c_str(), file_->encoding(*e).plane[w.sel[0]].role,
+                            "wants %lld", w.name.c_str(), mf->encoding(*me).plane[w.sel[0]].role,
                             (long long)n, (long long)w.stored_bytes);
                     return RAD_E_FORMAT;
                 }
-                w.ptr = (void*)file_->data(p0);
+                w.ptr = (void*)mf->data(p0);
                 w.host_ptr = w.ptr;
                 /* --ngram-placement ram: the gather reads a copy instead of the mapping: pinned
                  * memory for a device kernel on the zero-copy site, or locked memory for the host
@@ -4642,7 +4733,6 @@ int Engine::load_weights() {
                 std::vector<int64_t> offs(sw.plane_off, sw.plane_off + w.n_sel);
                 const std::string name = w.name;
                 if (se) {
-                    const RadFile* sf = side_.get();
                     sw.fill = [sf, se, shares, sel, offs, name](uint8_t* in) -> int {
                         return fill_from_sidecar(*sf, *se, shares, sel, offs, name, in);
                     };
@@ -4720,10 +4810,10 @@ int Engine::load_weights() {
     RAD_INFO("load: %lld weights, %s placed from %s of %s read", (long long)n_loaded,
              humanb(total).c_str(), humanb(read_bytes).c_str(),
              file_ ? "container" : "checkpoint");
-    if (side_)
-        RAD_INFO("load: %lld weight share(s), %s, read from the weight sidecar %s instead of the container "
-                 "(--weight-sidecar; summed over ranks)", (long long)n_side, humanb(side_bytes).c_str(),
-                 side_->path());
+    if (side_ || draft_file_)
+        RAD_INFO("load: %lld weight share(s), %s, read from sidecar %s (summed over ranks)",
+                 (long long)n_side, humanb(side_bytes).c_str(),
+                 side_ ? side_->path() : draft_file_->path());
     if (n_mapped)
         /* Summed over ranks, which map the same file, so under TP the resident bytes are this
          * divided by --tp; the message says so. */
@@ -4778,8 +4868,11 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
             const uint8_t* at = slot ? (const uint8_t*)slot->ptr : nullptr;
             if (!at || !touches(at, w.stored_bytes)) continue;
-            /* --weight-sidecar: a weight the sidecar stood in for at load is refilled from the sidecar too. */
-            const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
+            /* --weight-sidecar / --draft-model: refill from whichever sidecar served the weight. */
+            const RadFile* sf = nullptr;
+            const RadFileEntry* se = nullptr;
+            if (side_ && (se = side_->find(w.source))) sf = side_.get();
+            else if (draft_file_ && (se = draft_file_->find(w.source))) sf = draft_file_.get();
             const RadFileEntry* e = se ? nullptr : file_->find(w.source);
             if (!e && !se) {
                 RAD_ERR("restore: '%s' is in memory paged back empty and its source '%s' is not in %s",
@@ -4788,7 +4881,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             }
             PlaneShare sh[RAD_ENC_MAX_PLANES];
             std::string why;
-            if (weight_share(w, se ? side_->encoding(*se) : file_->encoding(*e), se ? se->rank : e->rank,
+            if (weight_share(w, se ? sf->encoding(*se) : file_->encoding(*e), se ? se->rank : e->rank,
                              se ? se->shape : e->shape, cfg_.tp, r->index, sh, &why) != RAD_OK) {
                 RAD_ERR("restore: rank %d: '%s' at --tp %d: %s", r->index, w.name.c_str(), cfg_.tp,
                         why.c_str());
@@ -4810,7 +4903,6 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
                 std::vector<int> sel(w.sel, w.sel + w.n_sel);
                 std::vector<int64_t> offs(sw.plane_off, sw.plane_off + w.n_sel);
                 const std::string name = w.name;
-                const RadFile* sf = side_.get();
                 sw.fill = [sf, se, shares, sel, offs, name](uint8_t* in) -> int {
                     return fill_from_sidecar(*sf, *se, shares, sel, offs, name, in);
                 };
@@ -6233,13 +6325,29 @@ int Engine::start() {
      * stream beside it starts every ordered dispatch about 11 us later (Qwen3.8-Flash-Next at
      * --tp 2, one sequence: 724 ordered starts a pass, 20.5 ms a step against 10.1 without it; four
      * and eight sequences 5 % and 1 % slower with it). */
-    if (!cfg_.deterministic && cfg_.tp == 1)
+    if (!cfg_.deterministic && cfg_.tp == 1 && !std::getenv("RADIANCE_XP_DISABLE"))
         for (auto& r : ranks_) {
             RAD_TRY(rad_dev_set(r->device));
             uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
             if (n > 0) r->ctx.xp_open(lo, hi, st, n);
         }
+    if (cfg_.tp == 1 && !ranks_.empty()) {
+        uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+        const int n = ranks_[0]->mover.pool_ranges(lo, hi, st, kXpMaxPools);
+        if (n > 0) {
+            using SetRangesFn = void (*)(const uint64_t*, const uint64_t*, int);
+            for (const Plugin& pl : reg_->plugins()) {
+                if (!pl.handle) continue;
+                auto fn = reinterpret_cast<SetRangesFn>(dlsym(pl.handle, "r4d_set_host_pool_ranges"));
+                if (fn) {
+                    fn(lo, hi, n);
+                    RAD_INFO("r4d hybrid: registered %d host_pool range(s) [0x%llx..0x%llx] in %s",
+                             n, (unsigned long long)lo[0], (unsigned long long)hi[0], pl.name.c_str());
+                }
+            }
+        }
+    }
     (void)rad_dev_set(ranks_[0]->device);
 
     /* The most the cache can hold: the whole carve, including lent blocks (a request reclaims them

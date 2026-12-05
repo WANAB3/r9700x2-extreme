@@ -300,6 +300,8 @@ private:
      * planes. Null when none is given (open_weight_sidecar). */
     std::unique_ptr<RadFile> side_;
     int open_weight_sidecar();
+    std::unique_ptr<RadFile> draft_file_;
+    int open_draft_sidecar();
     /* The source rad_weight_encoding answers from: container entries (or a sidecar's in their
      * place) or checkpoint tensors. */
     WeightSourceFn sources() const;
@@ -1029,6 +1031,9 @@ private:
     int  score_rows(const RadBatch* b, const StepOut& so);
     std::unique_ptr<Kld> kld_;
     std::vector<float*>  kld_host_;
+    rad_buf              kld_taps_buf_ = 0;
+    int64_t              kld_taps_cols_ = 0;
+    uint16_t*            kld_taps_host_ = nullptr;
     std::vector<int64_t> kld_vocab0_, kld_width_;   /* per rank read: its logits columns */
     /* --calib-corpus, replacing run_server: the corpus, loaded before declare so the plugin is told
      * its token count (RadBuildCtx::calib_tokens), submitted as plain prefill requests. */

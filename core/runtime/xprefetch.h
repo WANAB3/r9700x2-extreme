@@ -25,10 +25,12 @@
  * the step that restored its entries. */
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 
 namespace rad {
 
-constexpr int kXpSlots    = 2;    /* copies a layer: the link fits about two units between the marks */
+constexpr int kXpSlots    = 2;    /* default copies a layer */
+constexpr int kXpMaxSlots = 8;    /* runtime ceiling via RADIANCE_XP_SLOTS */
 constexpr int kXpGroups   = 3;
 constexpr int kXpMaxRows  = 16;   /* decode passes; a wider pass makes no prediction */
 constexpr int kXpMaxK     = 16;
@@ -51,7 +53,7 @@ struct XpJob {
 };
 /* A group's mailbox, in pinned host memory: xp_plan writes the jobs, then `seq`. */
 struct XpBox {
-    XpJob             jobs[kXpSlots];
+    XpJob             jobs[kXpMaxSlots];
     int32_t           n;
     volatile uint32_t seq;
 };
@@ -67,11 +69,26 @@ struct XpStats {
 /* Device bytes the prefetch takes for `layers` routed layers with largest expert unit `unit` bytes:
  * the ring and its side buffers (exactly what Ctx::xp_open allocates), each rounded to the card's
  * 2 MiB allocation grain. */
-inline int64_t xp_device_bytes(int64_t unit, int64_t layers) {
+inline int xp_env_slots() {
+    if (const char* e = std::getenv("RADIANCE_XP_SLOTS"); e && *e) {
+        int v = std::atoi(e);
+        if (v >= 1 && v <= kXpMaxSlots) return v;
+    }
+    return kXpSlots;
+}
+inline bool xp_env_single_stream() {
+    const char* e = std::getenv("RADIANCE_XP_SINGLE_STREAM");
+    return e && *e && std::atoi(e) != 0;
+}
+inline bool xp_env_union() {
+    const char* e = std::getenv("RADIANCE_XP_UNION");
+    return e && *e && std::atoi(e) != 0;
+}
+inline int64_t xp_device_bytes(int64_t unit, int64_t layers, int slots = kXpSlots) {
     constexpr int64_t kGrain = (int64_t)2 << 20;
     auto grains = [](int64_t b) { return (b + kGrain - 1) / kGrain * kGrain; };
-    const int64_t ring  = (int64_t)kXpGroups * kXpSlots * unit;
-    const int64_t small = (int64_t)sizeof(XpRec) * kXpGroups * kXpSlots + 4 * kXpGroups + (int64_t)sizeof(XpStats) +
+    const int64_t ring  = (int64_t)kXpGroups * slots * unit;
+    const int64_t small = (int64_t)sizeof(XpRec) * kXpGroups * slots + 4 * kXpGroups + (int64_t)sizeof(XpStats) +
                           4 * (int64_t)kXpGroups * kXpMaxRows * kXpMaxNe + layers * kXpMaxNe * kXpParts * 8 +
                           layers * kXpMaxNe * 4;
     return grains(ring) + grains(small);
@@ -80,11 +97,11 @@ inline int64_t xp_device_bytes(int64_t unit, int64_t layers) {
 }  /* namespace rad */
 
 extern "C" int rad_xp_logits_launch(const uint16_t* h, const uint16_t* w, float* logits, uint32_t rows,
-                                    uint32_t n_embd, uint32_t ne, void* stream);
+                                    uint32_t n_embd, uint32_t ne, int chain, void* stream);
 extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t ne, uint32_t k,
                                   void** const* map, const int32_t* place, const int32_t* cnt,
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                  void* stream);
+                                  uint32_t max_slots, int union_score, int chain, void* stream);
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
-                                  const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream);
+                                  const int32_t* pn, const uint32_t* done, uint32_t seq, int chain, void* stream);

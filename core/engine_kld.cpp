@@ -148,6 +148,26 @@ int Engine::run_kld() {
 
     auto kld = std::make_unique<Kld>();
     RAD_TRY(kld->open(cfg_, vocab_, nv, cfg_.model));
+    if (!cfg_.kld_record.empty()) {
+        const Program& p0 = ranks_[0]->program;
+        for (size_t bi = 0; bi < p0.buffers.size(); ++bi) {
+            const BufferInfo& binfo = p0.buffers[bi];
+            if (binfo.name == "dflash_src" && binfo.decl.dtype == RAD_BF16 && binfo.decl.rank == 2 &&
+                binfo.decl.shape[1] > 0 && (binfo.decl.shape[1] % 128) == 0) {
+                kld_taps_buf_  = (rad_buf)bi;
+                kld_taps_cols_ = binfo.decl.shape[1];
+                kld_taps_host_ = static_cast<uint16_t*>(
+                    rad_dev_alloc(cfg_.max_tok * kld_taps_cols_ * 2, RAD_MEM_HOST_PINNED));
+                if (!kld_taps_host_) {
+                    RAD_ERR("kld: no pinned host memory for taps (%lld MiB)",
+                            (long long)(cfg_.max_tok * kld_taps_cols_ * 2 >> 20));
+                    return RAD_E_NOMEM;
+                }
+                RAD_TRY(kld->enable_taps(kld_taps_cols_));
+                break;
+            }
+        }
+    }
     /* Published before add_all takes the scheduler's lock; the step loop reads it only on steps
      * planned under that lock afterwards. */
     kld_ = std::move(kld);
@@ -309,10 +329,12 @@ int Engine::score_rows(const RadBatch* b, const StepOut& so) {
     if (n <= 0) return RAD_OK;
     const StepPlan& plan = sched_.plan();
     std::vector<KldSpan> spans;
-    int64_t row = 0;
+    int64_t row = 0, tok_row = 0;
     for (const StepEntry& e : plan.e) {
+        const int64_t cur_tok = tok_row;
+        tok_row += e.n_tokens;
         if (!(e.req && e.req->score && e.is_prefill && e.hidden_row < 0)) continue;
-        spans.push_back({ e.req->id, (int64_t)e.ctx_len, (int64_t)e.n_tokens, row });
+        spans.push_back({ e.req->id, (int64_t)e.ctx_len, (int64_t)e.n_tokens, row, cur_tok });
         row += e.n_tokens;
     }
     if (row != n || n > cfg_.max_tok) {
@@ -328,11 +350,21 @@ int Engine::score_rows(const RadBatch* b, const StepOut& so) {
         RAD_TRY(rad_memcpy_async(kld_host_[r], src + (int64_t)so.n_rows * kld_width_[r],
                                  n * kld_width_[r] * (int64_t)sizeof(float), rk.ctx.stream()));
     }
+    if (kld_taps_buf_ && kld_taps_host_ && b->n_tok > 0) {
+        Rank& rk0 = *ranks_[0];
+        RAD_TRY(rad_dev_set(rk0.device));
+        const void* tsrc = rk0.ctx.buf_ptr(kld_taps_buf_);
+        if (!tsrc) return RAD_E_STATE;
+        RAD_TRY(rad_memcpy_async(kld_taps_host_, tsrc,
+                                 (int64_t)b->n_tok * kld_taps_cols_ * 2, rk0.ctx.stream()));
+    }
     for (size_t r = 0; r < kld_width_.size(); ++r) {
         RAD_TRY(rad_dev_set(ranks_[r]->device));
         RAD_TRY(rad_stream_sync(ranks_[r]->ctx.stream()));
     }
     RAD_TRY(rad_dev_set(ranks_[0]->device));
+    if (kld_taps_buf_ && kld_taps_host_)
+        RAD_TRY(kld_->record_taps(spans, kld_taps_host_, kld_taps_cols_));
     std::vector<KldShard> shards(kld_width_.size());
     for (size_t r = 0; r < shards.size(); ++r)
         shards[r] = { kld_host_[r], kld_vocab0_[r], kld_width_[r] };

@@ -113,6 +113,28 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
 
     const size_t np = unit_at_.size();
     heat_.assign(np, 0.0f);
+    if (const char* pe = std::getenv("RADIANCE_HEAT_PROFILE_PRIOR"); pe && *pe) {
+        const float prior = std::strtof(pe, nullptr);
+        if (prior > 0.0f) {
+            float max_sh = 0.0f;
+            for (size_t u = 0; u < n; ++u)
+                if (plan.units[u].movable && plan.units[u].profile_share > max_sh)
+                    max_sh = plan.units[u].profile_share;
+            if (max_sh > 0.0f) {
+                int64_t seeded = 0;
+                for (size_t u = 0; u < n; ++u) {
+                    if (!plan.units[u].movable || plan.units[u].profile_share <= 0.0f) continue;
+                    const int32_t p = pos_[u];
+                    if (p >= 0 && (size_t)p < np) {
+                        heat_[(size_t)p] = prior * (plan.units[u].profile_share / max_sh);
+                        ++seeded;
+                    }
+                }
+                RAD_INFO("heat engine: seeded %lld movable units from profile_share (prior %.2f)",
+                         (long long)seeded, (double)prior);
+            }
+        }
+    }
     rank_as_.assign(np, 0u);
     routed_as_.assign(np, 0u);
     miss_bytes_.assign(np, 0);
@@ -600,6 +622,12 @@ std::string HeatEngine::report() const {
              "something already demoted)\n",
              (unsigned long long)stats_.distinct_promoted, (unsigned long long)stats_.readmits,
              stats_.promotions ? 100.0 * (double)stats_.readmits / (double)stats_.promotions : 0.0);
+    if (stats_.routed > 0) {
+        s += fmt("  routed hits: %llu / %llu (%.2f%% resident), streamed %.2f GiB\n",
+                 (unsigned long long)stats_.routed_resident, (unsigned long long)stats_.routed,
+                 100.0 * (double)stats_.routed_resident / (double)stats_.routed,
+                 (double)stats_.stream_bytes / (1024.0 * 1024.0 * 1024.0));
+    }
 
     /* The per-layer resident distribution: a layer starved of slots misses on nearly every token
      * however good its internal ranking, so the spread matters more than the mean. */

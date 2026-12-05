@@ -2618,6 +2618,9 @@ void Builder::finish_buffer_liveness() {
     prog_.scratch_bytes_lane1 = 0;
     if (prog_.scratch_regions > 1)
         for (size_t o = 1; o < prog_.ops.size() && o < op_bufs_.size(); ++o) {
+            if (lane1_w1_ >= 0 && ((int32_t)o < lane1_w0_ || (int32_t)o > lane1_w1_) &&
+                (!op_bufs_[o].reads.empty() || !op_bufs_[o].writes.empty()))
+                continue;
             bool lane1 = true;
             for (const std::vector<rad_buf>* v : { &op_bufs_[o].reads, &op_bufs_[o].writes })
                 for (rad_buf h : *v)
