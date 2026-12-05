@@ -243,14 +243,15 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
  * tile, a narrow one (down, two or three 128-K blocks a rank) one wave a tile and four tiles a
  * block. MAP: the run-map grid, whose block serves NT token tiles of its run; PK: its entries are
  * packed ones, (expert | rows << 16, first row), from moe_iqr_packmap_kernel. */
-#define R4D_MOEIQR_PARAMS                                                                         \
+#define R4D_MOEIQR_BASE_PARAMS                                                                    \
     const int8_t* __restrict__ X, const float* __restrict__ XS, const IqrCls c_0,                 \
     const IqrCls c_1, const IqrCls c_2, const IqrCls c_3, const int32_t* __restrict__ sorted,     \
     const int32_t* __restrict__ off, uint16_t* __restrict__ Y, const uint32_t* __restrict__ map,  \
     uint32_t T, uint32_t fy, uint32_t n_expert, uint32_t inv_k, uint32_t x_ld, uint32_t xs_ld,    \
-    uint32_t y_ld, uint32_t mode, uint32_t run_tiles, uint32_t inv_ft,                            \
-    const uint32_t* __restrict__ cpu_mask
-template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, bool PK = false>
+    uint32_t y_ld, uint32_t mode, uint32_t run_tiles, uint32_t inv_ft
+#define R4D_MOEIQR_PARAMS R4D_MOEIQR_BASE_PARAMS, const uint32_t* __restrict__ cpu_mask
+template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, bool PK = false,
+          bool HYB = false, bool NS = false>
 __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     using D = Dec<F>;
     static_assert(D::MAD && F::SC == kRowF32 && F::LRB == 0,
@@ -307,11 +308,10 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
          * one's end: an empty run. */
         constexpr uint32_t NPT = kMaxExpert / kWave;
         static_assert(kMaxExpert % kWave == 0 && NPT <= 16, "a lane's experts in one mask");
-        const uint32_t no_straddle = (mode >> 4) & 1u;
-        const uint32_t r0 = no_straddle ? 0u : (blockIdx.x / kRows) * kRows;
-        const uint32_t jrun = no_straddle ? blockIdx.x : (blockIdx.x % kRows);
+        const uint32_t r0 = NS ? 0u : (blockIdx.x / kRows) * kRows;
+        const uint32_t jrun = NS ? blockIdx.x : (blockIdx.x % kRows);
         if (r0 >= T) return;
-        const uint32_t rN = no_straddle ? T : (r0 + kRows < T ? r0 + kRows : T);
+        const uint32_t rN = NS ? T : (r0 + kRows < T ? r0 + kRows : T);
         if (jrun >= rN - r0) return;
         if (wave == 0u) {
             uint32_t cv[NPT + 1];
@@ -359,7 +359,9 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     e = __builtin_amdgcn_readfirstlane(e);
     rs = __builtin_amdgcn_readfirstlane(rs);
     re = __builtin_amdgcn_readfirstlane(re);
-    if (cpu_mask && ((cpu_mask[e >> 5] >> (e & 31u)) & 1u)) return;
+    if constexpr (HYB) {
+        if (cpu_mask && ((cpu_mask[e >> 5] >> (e & 31u)) & 1u)) return;
+    }
     const uint32_t nrows = re - rs;
 
     /* ---- the expert's class and buffers, and this wave's tile of it. */
@@ -580,14 +582,24 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
 template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, class CH,
           bool PK = false>
 __global__ __launch_bounds__(KW * RTB * kWave) R4D_WAVES(NT > 4u ? 6 : 8)
-void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
+void moe_iqr_kernel(R4D_MOEIQR_BASE_PARAMS) {
     if (CH::on) r4d_chain_wait();
-    moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK>(X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy,
-                                           n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles,
-                                           inv_ft, cpu_mask);
+    moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, false, false>(
+        X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy, n_expert, inv_k, x_ld, xs_ld, y_ld,
+        mode, run_tiles, inv_ft, nullptr);
+    if (CH::on) r4d_chain_done();
+}
+template <class F, uint32_t KW, uint32_t RTB, class CH, bool HYB, bool NS>
+__global__ __launch_bounds__(KW * RTB * kWave) R4D_WAVES(8)
+void moe_iqr_hyb_kernel(R4D_MOEIQR_PARAMS) {
+    if (CH::on) r4d_chain_wait();
+    moe_iqr_body<F, KW, RTB, false, 1u, 1u, false, HYB, NS>(
+        X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy, n_expert, inv_k, x_ld, xs_ld, y_ld,
+        mode, run_tiles, inv_ft, cpu_mask);
     if (CH::on) r4d_chain_done();
 }
 #undef R4D_MOEIQR_PARAMS
+#undef R4D_MOEIQR_BASE_PARAMS
 
 /* 1-WG chained dispatch kernel: scans active experts, splits host_pool misses between CPU and GPU
  * according to pcie_frac (smallest nrows first to CPU), copies Aq/As/sorted into the coherent
@@ -1005,10 +1017,19 @@ int launch_form(const Launch& g, RadStream stream) {
                   dim3(g.gx, g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,  \
                   g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map,   \
                   g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, \
-                  g.run_tiles, g.inv_ft, g.cpu_mask)
+                  g.run_tiles, g.inv_ft)
 #define R4D_MOEIQR_GO(kw_, rtb_, map_, nt_, tpw_)                                                 \
     do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, r4dchain);                         \
          else         R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, R4dUnchained); } while (0)
+#define R4D_MOEIQR_HYB_E(kw_, rtb_, ch_, hyb_, ns_)                                               \
+    rc = R4D_EMIT(stream, (moe_iqr_hyb_kernel<F, kw_, rtb_, ch_, hyb_, ns_>),                     \
+                  dim3(g.gx, g.N / (16u * rtb_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,         \
+                  g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map,   \
+                  g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, \
+                  g.run_tiles, g.inv_ft, g.cpu_mask)
+#define R4D_MOEIQR_HYB_GO(kw_, rtb_, hyb_, ns_)                                                   \
+    do { if (g.chain) R4D_MOEIQR_HYB_E(kw_, rtb_, r4dchain, hyb_, ns_);                           \
+         else         R4D_MOEIQR_HYB_E(kw_, rtb_, R4dUnchained, hyb_, ns_); } while (0)
     /* The run map's grid (prefill): a wave a weight tile down all of its K, four tiles a block,
      * kMapTiles token tiles a decode. The decode grid: a wave a tile and a block four, except that
      * a wide K (eight 128-K blocks and up) under kOneWaveMinRows routed rows is shared between
@@ -1017,6 +1038,8 @@ int launch_form(const Launch& g, RadStream stream) {
     const bool wide_k = g.nkb >= 8u && (g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
+    const bool use_hyb = (g.cpu_mask != nullptr);
+    const bool use_ns  = ((g.mode & 16u) != 0u);
     if (g.map && g.packed) {
         /* the packed map's grid, the one form built with it (see moe_iqr_launch) */
         rc = R4D_NO(RAD_E_UNSUPPORTED);
@@ -1025,12 +1048,28 @@ int launch_form(const Launch& g, RadStream stream) {
                           dim3(g.gx, g.N / 64u), dim3(4u * kWave), 0, g.x, g.xs, g.c[0], g.c[1],
                           g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,
                           g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode,
-                          g.run_tiles, g.inv_ft, (const uint32_t*)nullptr);
+                          g.run_tiles, g.inv_ft);
     }
     else if (g.map)                R4D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
+    else if (use_hyb || use_ns) {
+        rc = R4D_NO(RAD_E_UNSUPPORTED);
+        if constexpr (F::B == 4 && F::L == 16) {
+            if (wide_k) {
+                if (use_hyb && use_ns)      R4D_MOEIQR_HYB_GO(4u, 1u, true,  true);
+                else if (use_hyb)           R4D_MOEIQR_HYB_GO(4u, 1u, true,  false);
+                else                        R4D_MOEIQR_HYB_GO(4u, 1u, false, true);
+            } else if (!two) {
+                if (use_hyb && use_ns)      R4D_MOEIQR_HYB_GO(1u, 4u, true,  true);
+                else if (use_hyb)           R4D_MOEIQR_HYB_GO(1u, 4u, true,  false);
+                else                        R4D_MOEIQR_HYB_GO(1u, 4u, false, true);
+            }
+        }
+    }
     else if (wide_k)               R4D_MOEIQR_GO(4u, 1u, false, 1u, 1u);
     else if (!two)                 R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
+#undef R4D_MOEIQR_HYB_GO
+#undef R4D_MOEIQR_HYB_E
 #undef R4D_MOEIQR_GO
 #undef R4D_MOEIQR_E
     return rc;
@@ -1165,7 +1204,11 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         }();
         const long long n_tok = a_sorted ? T : (T + top_k - 1) / top_k;
         const bool want_ns = (env_ns < 0) ? (a->world_size <= 1) : (env_ns != 0);
-        const bool no_straddle = want_ns && !a_sorted && n_tok <= (long long)kRows &&
+        const bool ns_two = !(g.nkb >= 8u && (g.T < kOneWaveMinRows || (g.N / 16u) % 4u)) &&
+                            g.nkb < 8u && g.N % (16u * 8u) == 0u &&
+                            g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
+        const bool no_straddle = want_ns && fm.bits == 4 && fm.L == 16 && !ns_two &&
+                                 !a_sorted && n_tok <= (long long)kRows &&
                                  T > (long long)kRows && n_expert <= (long long)kMaxExpert;
         if (no_straddle) {
             g.mode |= 16u;

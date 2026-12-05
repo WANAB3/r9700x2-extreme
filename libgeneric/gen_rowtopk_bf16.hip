@@ -825,7 +825,7 @@ __device__ __forceinline__ void gen_logit_rerank_body(GEN_LOGIT_RERANK_PARAMS) {
     }
     if (lane == 0) { s_sc[r] = own ? acc : -INFINITY; s_id[r] = own ? gid : -1; }
   }
-  __syncthreads();
+  gen_lds_barrier();
   if (wv != 0) return;
 
   unsigned long long t[GEN_TOPK_PT2];

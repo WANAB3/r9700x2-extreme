@@ -31,7 +31,7 @@ __device__ __forceinline__ void gen_quant_act_i8_body(
   __shared__ float red[THR / 32];
   m = gen_wave_max32(m);
   if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
-  __syncthreads();
+  gen_lds_barrier();
   m = red[0];
 #pragma unroll
   for (int i = 1; i < THR / 32; i++) m = fmaxf(m, red[i]);
@@ -96,7 +96,7 @@ __device__ __forceinline__ void gen_quant_act_i8_asum_body(GEN_QUANT_ACT_I8_ASUM
   __shared__ float red[THR / 32];
   m = gen_wave_max32(m);
   if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
-  __syncthreads();
+  gen_lds_barrier();
   m = red[0];
 #pragma unroll
   for (int i = 1; i < THR / 32; i++) m = fmaxf(m, red[i]);
@@ -112,7 +112,7 @@ __device__ __forceinline__ void gen_quant_act_i8_asum_body(GEN_QUANT_ACT_I8_ASUM
     q[i] = (signed char)c;
     atomicAdd(&gs[src / group], c);
   }
-  __syncthreads();
+  gen_lds_barrier();
   for (int g = threadIdx.x; g < G; g += THR)
     Asum[(size_t)g * Mpad + row] = (float)gs[g];
 }

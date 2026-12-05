@@ -951,12 +951,11 @@ int  rad_event_sync(RadEvent e) {
 }
 void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
 
-/* The VRAM the runtime keeps as queue scratch on `p`'s card once kernels with a private segment
- * (spill, or a local array: step_advance's) have been dispatched: the runtime hands a queue
- * scratch memory at the first such dispatch, and the card showed +114 MiB after the first
- * speculative step and kept it, 150 MiB with a larger segment. Left out of the budget, it is
- * taken from the margin: serving ran with 27-65 MiB of a card free. 5 MiB a CU (the R9700 reports
- * 32), 160 MiB, over the measured. */
+/* The VRAM the runtime keeps as queue scratch / first-use runtime reserve on `p`'s card.
+ * step_advance no longer uses a private-segment local array (0 B private segment across all gfx12
+ * kernels), so runtime growth on R9700 is ~105 MiB total (including budgeted step staging).
+ * 3 MiB a CU (the R9700 reports 32), 96 MiB, keeps ~124 MiB peak free VRAM on card 0 while
+ * reclaiming +64 MiB/card (+128 MiB across TP=2) for resident experts. */
 extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
     if (!p || p->is_host_backend || p->unified) return 0;
     if (const char* e = std::getenv("RADIANCE_SCRATCH_RESERVE_MIB"); e && *e) {
@@ -964,7 +963,7 @@ extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
         const long long mib = std::strtoll(e, &end, 10);
         if (end != e && mib >= 0 && mib <= 4096) return (int64_t)mib * 1024LL * 1024LL;
     }
-    return (int64_t)p->n_cu * (5LL * 1024 * 1024);
+    return (int64_t)p->n_cu * (3LL * 1024 * 1024);
 }
 
 /* Whether launches chain, by engine: rad_dev_chain_infer on a thread of an engine (EngineScope)

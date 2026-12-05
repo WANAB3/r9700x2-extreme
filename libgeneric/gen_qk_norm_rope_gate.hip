@@ -73,7 +73,7 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
   if (t < HD) ss = vt * vt;
   ss = gen_wave_sum32(ss);
   if ((t & 31) == 0) lds[t >> 5] = ss;
-  __syncthreads();
+  gen_lds_barrier();
   float sum = 0.0f;
 #pragma unroll
   for (int wv = 0; wv < THR / 32; ++wv) sum += lds[wv];
@@ -102,7 +102,7 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
           in_h ? __bfloat162float(kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t]) : 0.0f;
       float km = gen_wave_max32(fabsf(kf)), vm = gen_wave_max32(fabsf(vf));
       if ((t & 31) == 0) { s_m[0][t >> 5] = km; s_m[1][t >> 5] = vm; }
-      __syncthreads();
+      gen_lds_barrier();
       km = 0.0f; vm = 0.0f;
 #pragma unroll
       for (int wv = 0; wv < THR / 32; ++wv) {

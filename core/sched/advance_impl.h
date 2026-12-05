@@ -61,8 +61,10 @@ RAD_ADV_FN int32_t adv_slot(const AdvanceArgs& a, const AdvGroup& e, int i, int3
  * K and V instead of its position: a tree verify's rows rotate at their depth but store at their
  * row index, since siblings share a depth (ADV_TRUNK), and a context row the tree rejected stores
  * nowhere (-1, ADV_CTXTREE). */
+enum AdvAtMode { ADV_AT_POS = 0, ADV_AT_LINEAR = 1, ADV_AT_CTXTREE = 2 };
+
 RAD_ADV_FN void adv_groups(const AdvanceArgs& a, int i, int32_t k, int32_t base, int32_t n,
-                           int32_t len = -1, const int32_t* at = nullptr) {
+                           int32_t len = -1, AdvAtMode at_mode = ADV_AT_POS) {
     const AdvGroup* G = reinterpret_cast<const AdvGroup*>(a.slab + a.grp_off);
     const int32_t* pos = adv_i32(a, a.pos_off);
     for (int g = 0; g < a.n_groups; ++g) {
@@ -80,7 +82,14 @@ RAD_ADV_FN void adv_groups(const AdvanceArgs& a, int i, int32_t k, int32_t base,
         if (!e.paged) continue;
         int32_t* slot = adv_i32(a, e.slot_off);
         for (int32_t j = 0; j < n; ++j) {
-            const int32_t p = at ? at[j] : pos[k + j];
+            int32_t p;
+            if (at_mode == ADV_AT_LINEAR) {
+                p = base + j;
+            } else if (at_mode == ADV_AT_CTXTREE) {
+                p = (j == 0) ? base : (pos[k + j] > base ? pos[k + j] : -1);
+            } else {
+                p = pos[k + j];
+            }
             slot[k + j] = p >= 0 ? adv_slot(a, e, i, p) : -1;
         }
     }
@@ -204,18 +213,16 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
                  * position cannot address them) and rotates at base + its depth, the position the
                  * token would have if its path were committed. Attention reads spec_parent to see
                  * only a row's own ancestors inside the block. */
-                int32_t dep[1 + RAD_SCHED_MAX_SPEC], at[1 + RAD_SCHED_MAX_SPEC];
                 for (int32_t j = 0; j < n; ++j) {
                     const int32_t p = j == 0 ? -1 : adv_parent(S, j);
-                    dep[j] = j == 0 ? 0 : dep[p] + 1;
+                    const int32_t dj = j == 0 ? 0 : (pos[k + p] - base) + 1;
                     tok[k + j] = S.tok[j];
                     par[k + j] = p;
-                    adv_pos(a, pos, k + j, base + dep[j]);
-                    at[j] = base + j;
+                    adv_pos(a, pos, k + j, base + dj);
                 }
                 ctx[i] = base;
                 adv_i32(a, a.acc_off)[i] = S.n_acc;
-                adv_groups(a, i, k, base, n, -1, at);
+                adv_groups(a, i, k, base, n, -1, ADV_AT_LINEAR);
                 return;
             }
             for (int32_t j = 0; j < n; ++j) par[k + j] = -2;
@@ -234,18 +241,15 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
          * nowhere. Run after ADV_ACCEPT, which wrote the path, and before ADV_BTAKE. A chain
          * verify's path is its first `acc` rows (npath 0). */
         const int32_t base = S.head - S.acc;
-        int32_t at[1 + RAD_SCHED_MAX_SPEC];
-        at[0] = base;
         adv_pos(a, pos, k, base);
-        for (int32_t j = 1; j < n; ++j) { at[j] = -1; adv_pos(a, pos, k + j, base); }
+        for (int32_t j = 1; j < n; ++j) adv_pos(a, pos, k + j, base);
         for (int32_t t = 0; t < S.acc; ++t) {
             const int32_t r = t < S.npath ? S.path[t] : t + 1;
             if (r < 1 || r >= n) continue;
-            at[r] = base + t + 1;
             adv_pos(a, pos, k + r, base + t + 1);
         }
         ctx[i] = base;
-        adv_groups(a, i, k, base, n, -1, at);
+        adv_groups(a, i, k, base, n, -1, ADV_AT_CTXTREE);
         return;
     }
     case ADV_HIST: {

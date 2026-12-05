@@ -1562,13 +1562,13 @@ void moe_gemm_q_kernel(R4D_MOEGQ_PARAMS) {
  *
  * Sorted operand only: a run's activation rows are [rs, re) of `Aq` with no gather. Every row in a
  * run is a placed slot (the scatter fills exactly [0, off[n_expert])), so `sorted` is not read. */
-#define R4D_MOEDD_PARAMS                                                                        \
-    const uint8_t* __restrict__ Aq, const float* __restrict__ As, const MoeCls c_even,          \
-    const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3, const int32_t* __restrict__ off,    \
-    uint16_t* __restrict__ Y, uint32_t T, uint32_t N, uint32_t n_expert, uint32_t G,            \
-    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab,              \
-    const uint32_t* __restrict__ cpu_mask
-template <int W4, bool I8 = false>
+#define R4D_MOEDD_BASE_PARAMS                                                                    \
+    const uint8_t* __restrict__ Aq, const float* __restrict__ As, const MoeCls c_even,           \
+    const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3, const int32_t* __restrict__ off,     \
+    uint16_t* __restrict__ Y, uint32_t T, uint32_t N, uint32_t n_expert, uint32_t G,             \
+    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab
+#define R4D_MOEDD_PARAMS R4D_MOEDD_BASE_PARAMS, const uint32_t* __restrict__ cpu_mask
+template <int W4, bool I8 = false, bool HYB = false>
 __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
     constexpr bool UW = true;
     constexpr uint32_t FM = 16, FN = 64, FK = kFK, NTHR = 4 * kWave;
@@ -1661,7 +1661,9 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
     const uint32_t rs = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[1]);
     const uint32_t r1 = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[2]);
     const uint32_t re = rs + FM < r1 ? rs + FM : r1;
-    if (cpu_mask && ((cpu_mask[e >> 5] >> (e & 31u)) & 1u)) return;
+    if constexpr (HYB) {
+        if (cpu_mask && ((cpu_mask[e >> 5] >> (e & 31u)) & 1u)) return;
+    }
 
     const uint32_t cls = e & ((1u << cshift) - 1u);
     const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
@@ -1886,13 +1888,22 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
  * form. */
 template <int W4, bool I8, class CH>
 __global__ __launch_bounds__(4 * kWave)
-void moe_down_dec_kernel(R4D_MOEDD_PARAMS) {
+void moe_down_dec_kernel(R4D_MOEDD_BASE_PARAMS) {
     if (CH::on) r4d_chain_wait();
-    moe_down_dec_body<W4, I8>(Aq, As, c_even, c_odd, c_2, c_3, off, Y, T, N, n_expert, G, a_ld,
-                              as_ld, y_ld, mode, tab, cpu_mask);
+    moe_down_dec_body<W4, I8, false>(Aq, As, c_even, c_odd, c_2, c_3, off, Y, T, N, n_expert, G,
+                                     a_ld, as_ld, y_ld, mode, tab, nullptr);
+    if (CH::on) r4d_chain_done();
+}
+template <int W4, bool I8, class CH>
+__global__ __launch_bounds__(4 * kWave)
+void moe_down_dec_hyb_kernel(R4D_MOEDD_PARAMS) {
+    if (CH::on) r4d_chain_wait();
+    moe_down_dec_body<W4, I8, true>(Aq, As, c_even, c_odd, c_2, c_3, off, Y, T, N, n_expert, G,
+                                    a_ld, as_ld, y_ld, mode, tab, cpu_mask);
     if (CH::on) r4d_chain_done();
 }
 #undef R4D_MOEDD_PARAMS
+#undef R4D_MOEDD_BASE_PARAMS
 
 /* Stage B2: 1-WG chained dispatch kernel for sorted-input down projection (w4nl64a8i8h).
  * Splits host_pool misses between CPU and GPU by pcie_frac (smallest nrows first to CPU),
@@ -3346,9 +3357,25 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3, \
                                (const int32_t*)off->data, (uint16_t*)Y->data,                    \
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)g2,       \
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv)
+#define R4D_MOE_DD_HYB(CH_)                                                                      \
+            emit_rc = R4D_EMIT(stream, (moe_down_dec_hyb_kernel<2, true, CH_>),                  \
+                               dim3(slots + 1u, groups), dim3(4 * kWave), 0,                     \
+                               (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3, \
+                               (const int32_t*)off->data, (uint16_t*)Y->data,                    \
+                               (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)g2,       \
                                (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv,      \
                                cpu_mask)
-            if (chain) R4D_MOE_DD(r4dchain); else R4D_MOE_DD(R4dUnchained);
+            if constexpr (W4 == 2 && I8) {
+                if (cpu_mask) {
+                    if (chain) R4D_MOE_DD_HYB(r4dchain); else R4D_MOE_DD_HYB(R4dUnchained);
+                } else {
+                    if (chain) R4D_MOE_DD(r4dchain); else R4D_MOE_DD(R4dUnchained);
+                }
+            } else {
+                if (chain) R4D_MOE_DD(r4dchain); else R4D_MOE_DD(R4dUnchained);
+            }
+#undef R4D_MOE_DD_HYB
 #undef R4D_MOE_DD
             if (emit_rc != RAD_OK) return emit_rc;
             if (mb) {
