@@ -1,0 +1,81 @@
+# Radiance 2.5.0 (mod/r9700-extreme) — Strictly-Lossless 1x Radeon AI PRO R9700 Config (TP=1)
+# Target hardware: 1x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM, GPU 0 only)
+#                  + AVX-512 CPU (e.g. Ryzen 9 9950X3D) + 128 GiB DDR5-5600 RAM (PCIe 5.0 x8)
+# Target model:    StillDeadcode/qwen3.8-next-flash-uncensored-iqr-v4.rad (113.32 GiB)
+#
+# Lossless invariants:
+#   - kv-cache-dtype: bf16      (unquantized BF16 KV cache)
+#   - state-cache-dtype: f32    (default exact FP32 GDN recurrent state)
+#   - draft-coupling: on        (mathematically exact maximal-coupling speculative verification)
+#   - full top-10 MoE, full QSA (qsa=2051), exact verification (no lossy tolerance levers)
+#
+# Verified B=1 throughput (1x R9700 GPU 0 only, GPU 1 idle, 9950X3D AVX-512 hybrid MoE):
+#   - General Greedy (T=0.0):       140.53 tok/s (code 157.4 / prose 136.6 / jp 127.6; fast peak 143.7)
+#   - General Sampled (T=0.6):      145.18 tok/s (code 160.4 / jp 129.9)
+#   - Verbatim Edit Greedy (T=0.0): 172.68 tok/s (py_refactor 138.5 / json_copy 206.9)
+#   - Prefill 4K / 16K:             1,571 / 2,520 tok/s (p16k decode 54.11 tok/s)
+#
+# Usage:
+#   export RADIANCE_API_KEY="your-secret-key"
+#   export HIP_VISIBLE_DEVICES=0
+#   export RADIANCE_HOME="$PWD/build/radiance_home"
+#   export RADIANCE_XP_DISABLE=1
+#   export RADIANCE_CPU_HYBRID_MOE=2
+#   export RADIANCE_CPU_HYBRID_PCIE_FRAC=0.25
+#   export RADIANCE_CPU_HYBRID_DOWN_PCIE_FRAC=0.25
+#   export RADIANCE_HEAT_PROFILE_PRIOR=8
+#   export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=2051"
+#   ./build/bin/radiance --config configs/r9700-x1-flashnext-lossless.yaml
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  api-key-env: RADIANCE_API_KEY
+
+memory:
+  gpu-headroom-mib: 32
+  queue-reserve: 1
+
+models:
+  flashnext-uncensored:
+    aliases:
+      - qwen3.8-flash-next-uncensored
+      - qwen3.8-flash-next
+    model: /path/to/qwen3.8-next-flash-uncensored-iqr-v4.rad
+    tp: 1
+    cards: [0]
+    kv-cache-dtype: bf16
+    placement: expert_tiered
+    host-pool-mib: 42500
+    embedding-placement: ram
+    ngram-placement: ram
+    prefix-cache-mib: 6144
+    expert-profile: /path/to/flashnext-expert-stats.json
+    expert-pin-top: 0.35
+    max-num-seqs: 1
+    max-model-len: 200000
+    max-num-batched-tokens: 4096
+    prefill-span: 2
+    prefill-span-pass: step
+    prefill-span-min: 0
+    num-speculative-tokens: 9
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-min: 1
+    draft-depth-max: 9
+    draft-depth-max-greedy: 9
+    draft-depth-stat: path
+    draft-depth-stop: 0.60
+    draft-depth-stop-greedy: 0.60
+    draft-suffix: on
+    draft-suffix-max: 9
+    draft-suffix-min-match: 12
+    reasoning-effort: medium
+    reasoning-effort-map:
+      high: xhigh
+      max: xhigh
+    thinking-token-budget: 8192
+    temp: 0.6
+    top-p: 0.95
+    top-k: 20
