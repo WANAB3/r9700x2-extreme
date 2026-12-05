@@ -2,7 +2,7 @@
 
 [English](README.md) | 日本語
 
-**2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** 上で **Qwen3.8-Flash-Next IQR-V4（113.32 GiB）** のシングルストリーム投機的デコードを**完全無劣化**のまま極限まで高速化する最適化フォークです。デフォルト（`Lv 0`）は 100% 完全無劣化を維持しつつ、軽微な品質緩和を許容できる用途向けに任意のスピードプリセット（`Lv 1` / `Lv 2`）も備えています。
+**2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** および **1× R9700（`TP=1`）AVX-512 ハイブリッド MoE** 上で **Qwen3.8-Flash-Next IQR-V4（113.32 GiB）** のシングルストリーム投機的デコードを**完全無劣化**のまま極限まで高速化する最適化フォークです。デフォルト（`Lv 0`）は 100% 完全無劣化を維持しつつ、軽微な品質緩和を許容できる用途向けに任意のスピードプリセット（`Lv 1` / `Lv 2`）も備えています。
 
 **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)**（`v2.4.0` + `v2.4.1` kvstream 修正）をベースとしており、**Apache License 2.0**（[`LICENSE`](LICENSE), [`NOTICE`](NOTICE)）の下で配布されています。Radiance の一般的なドキュメントや他モデル・他 GPU 向け情報については、上流リポジトリまたは [`docs/`](docs/) を参照してください。
 
@@ -20,6 +20,20 @@
 | Stock IQR-V4 からの品質劣化 | 基準 | **0.00%**（`5/5` Greedy SHA-256 ビット完全一致） | 完全無劣化 |
 
 ラウンド別の検証ログ・Roofline 物理限界解析・却下した実験の一覧は [`docs/R9700_BENCHMARKS.md`](docs/R9700_BENCHMARKS.md) を参照してください。
+
+### 1× R9700（TP=1）完全無劣化 AVX-512 ハイブリッド MoE
+
+1× Radeon AI PRO R9700（32 GiB VRAM、GPU 0 単体）· Ryzen 9 9950X3D（AVX-512）· 128 GiB DDR5-5600 · PCIe 5.0 x8 · `tp=1`, `kv-cache-dtype=bf16`, `state-cache-dtype=f32`, `placement=expert_tiered`, `host-pool-mib=42500`, `expert-pin-top=0.35`。
+
+| ワークロード | `r9700x2-extreme`（`1× R9700`, `Lv 0` 完全無劣化） |
+|---|---:|
+| 汎用 Greedy 平均（`T=0.0`） | **`142.5 tok/s`**（`v2.5.0`；`140.5` 基準時の内訳 code `157.4` / prose `136.6` / jp `127.6`） |
+| 汎用 Sampled 平均（`T=0.6, p=0.95, k=20`） | **`148.3 tok/s`**（`v2.5.0`；`145.2` 基準時の内訳 code `160.4` / jp `129.9`） |
+| コード／JSON 編集 Greedy（`T=0.0`, `py_refactor / json_copy`） | **`172.7 tok/s`**（`138.5 / 206.9`） |
+| 4K / 16K Prefill | **`1,571 / 2,520 tok/s`** |
+| 標準 IQR-V4 に対する品質劣化 | **完全無劣化**（厳密 BF16 KV・FP32 GDN 状態・全 top-10 MoE・全 QSA `qsa=2051`・厳密 `draft-coupling: on`） |
+
+ホスト RAM 側（PCIe コールド）のルーテッドエキスパートを GPU からの PCIe 読み込み（`25%`）と AVX-512 CPU スレッドプール（`75%`、`libr4d/r4d_moe_cpu_hybrid.cpp`）に並列分割（`RADIANCE_CPU_HYBRID_MOE=2`, `RADIANCE_CPU_HYBRID_PCIE_FRAC=0.25`, `RADIANCE_CPU_HYBRID_DOWN_PCIE_FRAC=0.25`）し、`TP=1` で既定有効の `R4D_MOE_IQR_NOSTRADDLE`（PCIe 越しのエキスパート重複読み込み排除）および `RADIANCE_HEAT_PROFILE_PRIOR=8` と組み合わせて高速化しています。
 
 ### 任意スピードプリセット（軽微な劣化許容: Lv 1 / Lv 2）
 
@@ -112,6 +126,22 @@ export RADIANCE_MTP_MOE_TOPK=6
 export RADIANCE_DRAFT_HEAD_VOCAB="bal:49152"
 export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=1027"
 ./build/bin/radiance --config /path/to/your-lv1.yaml
+```
+
+### 1× R9700（TP=1）での Flash-Next 起動
+
+```bash
+# configs/r9700-x1-flashnext-lossless.yaml 内の model と expert-profile パスを編集して起動（GPU 0 単体）
+export RADIANCE_API_KEY="change-me"
+export HIP_VISIBLE_DEVICES=0
+export RADIANCE_HOME="$PWD/build/radiance_home"
+export RADIANCE_XP_DISABLE=1
+export RADIANCE_CPU_HYBRID_MOE=2
+export RADIANCE_CPU_HYBRID_PCIE_FRAC=0.25
+export RADIANCE_CPU_HYBRID_DOWN_PCIE_FRAC=0.25
+export RADIANCE_HEAT_PROFILE_PRIOR=8
+export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=2051"
+./build/bin/radiance --config configs/r9700-x1-flashnext-lossless.yaml
 ```
 
 ### 2× R9700 での Qwen4-35B-A3B-FP8

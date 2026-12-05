@@ -2,7 +2,7 @@
 
 English | [日本語](README.ja.md)
 
-Strictly-lossless single-stream speculative decode optimizations for **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** — plus optional opt-in speed presets (`Lv 1` / `Lv 2`) when mild quality relaxation is acceptable (default `Lv 0` remains 100% strictly lossless).
+Strictly-lossless single-stream speculative decode optimizations for **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** and **1× R9700 (`TP=1`) AVX-512 hybrid MoE** — plus optional opt-in speed presets (`Lv 1` / `Lv 2`) when mild quality relaxation is acceptable (default `Lv 0` remains 100% strictly lossless).
 
 Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (`v2.5.0`), licensed under **Apache License 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). For general Radiance documentation and other models/GPUs, see upstream or [`docs/`](docs/).
 
@@ -20,6 +20,20 @@ Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)
 | Quality loss vs stock IQR-V4 | baseline | **0.00%** (`5/5` bit-identical greedy SHA-256) | Lossless |
 
 Full round-by-round logs and tested rejections: [`docs/R9700_BENCHMARKS.md`](docs/R9700_BENCHMARKS.md).
+
+### Single-GPU (1× R9700, TP=1) Strictly-Lossless AVX-512 Hybrid MoE
+
+1× Radeon AI PRO R9700 (32 GiB VRAM, GPU 0 only) · Ryzen 9 9950X3D (AVX-512) · 128 GiB DDR5-5600 · PCIe 5.0 x8 · `tp=1`, `kv-cache-dtype=bf16`, `state-cache-dtype=f32`, `placement=expert_tiered`, `host-pool-mib=42500`, `expert-pin-top=0.35`.
+
+| Workload | `r9700x2-extreme` (`1× R9700`, `Lv 0` Lossless) |
+|---|---:|
+| General Greedy (`T=0.0`) | **`142.5 tok/s`** (`v2.5.0`; code `157.4` / prose `136.6` / jp `127.6` at `140.5` baseline) |
+| General Sampled (`T=0.6, p=0.95, k=20`) | **`148.3 tok/s`** (`v2.5.0`; code `160.4` / jp `129.9` at `145.2` baseline) |
+| Verbatim Edit Greedy (`T=0.0`, `py_refactor / json_copy`) | **`172.7 tok/s`** (`138.5 / 206.9`) |
+| 4K / 16K Prefill | **`1,571 / 2,520 tok/s`** |
+| Quality vs stock IQR-V4 | **Strictly lossless** (exact BF16 KV, FP32 GDN state, full top-10 MoE, full QSA `qsa=2051`, exact `draft-coupling: on`) |
+
+Host-resident (PCIe-cold) routed experts are split in parallel between GPU PCIe reads (`25%`) and an AVX-512 CPU thread pool (`75%`, `libr4d/r4d_moe_cpu_hybrid.cpp`) via `RADIANCE_CPU_HYBRID_MOE=2`, `RADIANCE_CPU_HYBRID_PCIE_FRAC=0.25`, and `RADIANCE_CPU_HYBRID_DOWN_PCIE_FRAC=0.25`, combined with `R4D_MOE_IQR_NOSTRADDLE` (default ON for `TP=1`, eliminating duplicate PCIe expert reads) and `RADIANCE_HEAT_PROFILE_PRIOR=8`.
 
 ### Optional Speed Presets (Mild Quality Trade-off: Lv 1 / Lv 2)
 
@@ -112,6 +126,22 @@ export RADIANCE_MTP_MOE_TOPK=6
 export RADIANCE_DRAFT_HEAD_VOCAB="bal:49152"
 export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=1027"
 ./build/bin/radiance --config /path/to/your-lv1.yaml
+```
+
+### Single-GPU (1× R9700, TP=1) Flash-Next
+
+```bash
+# Edit model and expert-profile paths in configs/r9700-x1-flashnext-lossless.yaml, then run (GPU 0 only):
+export RADIANCE_API_KEY="change-me"
+export HIP_VISIBLE_DEVICES=0
+export RADIANCE_HOME="$PWD/build/radiance_home"
+export RADIANCE_XP_DISABLE=1
+export RADIANCE_CPU_HYBRID_MOE=2
+export RADIANCE_CPU_HYBRID_PCIE_FRAC=0.25
+export RADIANCE_CPU_HYBRID_DOWN_PCIE_FRAC=0.25
+export RADIANCE_HEAT_PROFILE_PRIOR=8
+export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=2051"
+./build/bin/radiance --config configs/r9700-x1-flashnext-lossless.yaml
 ```
 
 ### Qwen4-35B-A3B-FP8 on two R9700s
