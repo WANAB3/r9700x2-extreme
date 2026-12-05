@@ -528,7 +528,7 @@ void shortlist_free_locked(R4dDraftShortlist& sl) {
 }
 } // namespace
 
-R4dDraftShortlist* r4d_draft_shortlist_slot(int dev) {
+extern "C" R4dDraftShortlist* r4d_draft_shortlist_slot(int dev) {
   if (dev < 0 || dev >= kR4dShortlistDevs) return nullptr;
   return &g_shortlist[dev];
 }

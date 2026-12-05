@@ -107,6 +107,14 @@ must show a rate. A missing cell means no peer access: check `iommu=pt` and the 
 An idle link reads 2.5 GT/s in `lspci`, and that is normal. If one card measures half the other's rate
 under load, the PCIe power state of its root port is stuck one level down, and a reboot clears it.
 
+With Resizable BAR off (or a slot window too small for VRAM) the backend keeps kernel arguments in
+pinned host memory and turns chained launches off, because a chained kernel's completion counter sits
+in that same host memory, so every block's add and every waiting prologue's spin would cross the
+link. Two variables force each back on for testing, and both cost launch rate, so unset them when
+serving: `RADIANCE_AQL_HOST_KARGS=1` keeps kernel arguments in host memory even where the BAR is
+large (reproducing a small-BAR card on a large-BAR one), and `RADIANCE_AQL_HOST_CHAIN=1` lets
+chained launches run there anyway.
+
 ## 6. Power limit and undervolt
 
 210 W costs under 1% of decode speed against the 300 W default. Use -70 mV: at -75 mV the reference
@@ -182,7 +190,7 @@ Set these in `.env`:
 | `RADIANCE_UID`, `RADIANCE_GID` | `id -u`, `id -g` |
 | `RENDER_GID`, `VIDEO_GID` | `getent group render \| cut -d: -f3`, the same for `video` |
 
-`tp2.yaml` serves eleven models from one container, each under its entry's name in the `models:`
+`tp2.yaml` serves ten models from one container, each under its entry's name in the `models:`
 block of `tp2.radiance.yaml` beside it. With only Flash-Next's container downloaded, delete every entry there but
 `flashnext` (the request below names no model, which a file of one model answers with that one).
 

@@ -22,7 +22,7 @@ struct R4dDraftShortlist {
     int*        hot_lut   = nullptr;
 };
 
-R4dDraftShortlist* r4d_draft_shortlist_slot(int dev);
+extern "C" R4dDraftShortlist* r4d_draft_shortlist_slot(int dev);
 
 extern "C" int  r4d_set_draft_head_shortlist(int dev, const void* wq, const void* ws,
                                              int K, int full_N, int vocab_off,

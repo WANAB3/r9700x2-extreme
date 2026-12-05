@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 Strictly-lossless single-stream speculative decode optimizations for **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** — plus optional opt-in speed presets (`Lv 1` / `Lv 2`) when mild quality relaxation is acceptable (default `Lv 0` remains 100% strictly lossless).
 
-Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (`v2.4.0` + `v2.4.1` kvstream fix), licensed under **Apache License 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). For general Radiance documentation and other models/GPUs, see upstream or [`docs/`](docs/).
+Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (`v2.5.0`), licensed under **Apache License 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). For general Radiance documentation and other models/GPUs, see upstream or [`docs/`](docs/).
 
 ## Benchmarks
 

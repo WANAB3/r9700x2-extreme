@@ -2549,6 +2549,7 @@ int Engine::plan() {
         }
         /* ---- uneven worlds: each rank's own prefill staging ring ------------------------------
          *
+         * Not reached by a world whose lending cache pays for the common ring (vram_budget.cpp).
          * The common split sized none (VramBudget::stage_per_rank): its floor was the dearest
          * rank's against an even share of the host pool, which the block below re-splits by
          * overflow. Here each rank sizes its ring against its own final weights pool. A rank with
@@ -5478,11 +5479,22 @@ void Engine::init_draft_head_shortlist() {
     if (!any_pos) return;
 
     using SetFn = int (*)(int, const void*, const void*, int, int, int, const int*, int);
+    using SlotFn = const void* (*)(int);
+    using BindSlotFn = void (*)(SlotFn);
     SetFn set_fn = nullptr;
+    SlotFn slot_fn = nullptr;
     for (const Plugin& pl : reg_->plugins()) {
         if (!pl.handle) continue;
-        set_fn = reinterpret_cast<SetFn>(dlsym(pl.handle, "r4d_set_draft_head_shortlist"));
-        if (set_fn) break;
+        if (!set_fn) set_fn = reinterpret_cast<SetFn>(dlsym(pl.handle, "r4d_set_draft_head_shortlist"));
+        if (!slot_fn) slot_fn = reinterpret_cast<SlotFn>(dlsym(pl.handle, "r4d_draft_shortlist_slot"));
+        if (set_fn && slot_fn) break;
+    }
+    if (slot_fn) {
+        for (const Plugin& pl : reg_->plugins()) {
+            if (!pl.handle) continue;
+            auto bind_fn = reinterpret_cast<BindSlotFn>(dlsym(pl.handle, "gen_set_draft_shortlist_getter"));
+            if (bind_fn) bind_fn(slot_fn);
+        }
     }
     if (!set_fn) return;
 

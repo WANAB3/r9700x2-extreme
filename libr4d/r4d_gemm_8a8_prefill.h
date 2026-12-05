@@ -91,9 +91,9 @@ struct PrefillPlain {
     __device__ void end(uint32_t) const {}
 };
 
-/* ROWF (RB 32): the weight's scale is one f32 a row times one f32 a 128-K block for all rows (an
- * IQR weight under kRowF32): the block's factor `Cf[kb]` is the fold's wave-uniform scale, as RB
- * 32's, and each row's `Rs[n]` scales its outputs at the store. */
+/* ROWF (RB 0 or RB 32): the weight's scale is one f32 a row times one f32 a 128-K block for all
+ * rows (an IQR weight under kRowF32): the block's factor `Cf[kb]` is the fold's wave-uniform
+ * scale, and each row's `Rs[n]` scales its outputs at the store. */
 /* SB (I8, RB 0): the K extent of one scale on both sides, 128 or IQ8R's 256. A block of SB
  * columns is SB / kPFK staged tiles; the int32 sums run over all of them before the one fold
  * (|sum| <= 256 * 127 * 127 < 2^24, exact in the f32 conversion), so at 256 the tile folds half as
@@ -112,7 +112,8 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     uint32_t w_ld = 0) {
     static_assert(!ROWM || (RB == 0 && !ROWF && SB == kBlock),
                   "the container-form tile is the per-row int8 one");
-    static_assert(!ROWF || RB == 32, "a row's scale and a block's factor fold as RB 32's one scale");
+    static_assert(!ROWF || RB == 0 || RB == 32,
+                  "a row's scale and a block's factor fold as RB 32's one scale or scale directly");
     static_assert(SB == kBlock || (RB == 0 && SB == 256u), "a 256 group is the per-row tile's");
     constexpr uint32_t kTPB = SB / kPFK;   // staged tiles a scale block
     constexpr uint32_t P = lds_pitch<kPFK>();
@@ -235,7 +236,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
         // for the block's 128 rows, or with I8 one per row, a lane's eight rows of a tile adjacent
         // in the tile-major [N/16][K/128][16] plane.
         float ws = 0.0f;
-        uint4 w8[!RB ? kPTW : 1u];
+        uint4 w8[!RB && !ROWF ? kPTW : 1u];
         float wb[RB == 8 ? kPTW : 1u];
         if constexpr (ROWF) {
             ws = Cf[kb];
@@ -300,6 +301,18 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
                         out[i][j][t] = __builtin_fmaf(raw[i][j][t], sb, out[i][j][t]);
+                }
+            }
+        } else if constexpr (ROWF) {
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j) {
+                const float as = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
+                const float sb = ws * as;
+#pragma unroll
+                for (uint32_t i = 0; i < kPTW; ++i) {
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t)
+                        out[i][j][t] = __builtin_fmaf(acc_i32(raw[i][j][t]), sb, out[i][j][t]);
                 }
             }
         } else {

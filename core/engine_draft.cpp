@@ -12,7 +12,7 @@
 #include "sched/scheduler.h"
 #include "device/device.h"
 #include "rad_gdn_anchor.h"
-#include "rad_mtp_rrs.h"
+#include "../plugin/spechub/rad_mtp_rrs.h"
 
 #include <algorithm>
 #include <chrono>

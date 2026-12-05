@@ -1079,6 +1079,9 @@ void r4d_attn_splitkv_combine_vec_gq_kernel(const R4DArgs a, int splits, int til
 {
     splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, GQ, 0, ROT>(a, splits, tile, gq);
 }
+/* The gated merge's chained form (R4D_ATTN_GQ_CHAIN=1, r4d_rows.cpp): the plain body bracketed by
+ * the wait and the completion. The full acquire (scalar data cache included): the gate and the
+ * quantiser's operands are read behind it and no audit has cleared this body of scalar loads. */
 template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int GQ = 1, int ROT = 0>
 __global__ __launch_bounds__(32 * JPB)
 void r4dchain_attn_splitkv_combine_vec_gq(const R4DArgs a, int splits, int tile,
