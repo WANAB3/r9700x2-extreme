@@ -1161,10 +1161,11 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
          * boundaries, eliminating duplicate PCIe expert weight reads on host-tiered models. */
         static const int env_ns = [] {
             const char* e = std::getenv("R4D_MOE_IQR_NOSTRADDLE");
-            return (e && *e) ? std::atoi(e) : 1;
+            return (e && *e) ? std::atoi(e) : -1;
         }();
         const long long n_tok = a_sorted ? T : (T + top_k - 1) / top_k;
-        const bool no_straddle = env_ns != 0 && !a_sorted && n_tok <= (long long)kRows &&
+        const bool want_ns = (env_ns < 0) ? (a->world_size <= 1) : (env_ns != 0);
+        const bool no_straddle = want_ns && !a_sorted && n_tok <= (long long)kRows &&
                                  T > (long long)kRows && n_expert <= (long long)kMaxExpert;
         if (no_straddle) {
             g.mode |= 16u;
