@@ -977,7 +977,7 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row, fl
                 if (verify_entropy) {
                     const float cp1 = (float)T.moff[cur];
                     if (cp1 >= 0.85f)      eff_tol = verify_tol * 0.50f;
-                    else if (cp1 <= 0.60f) eff_tol = fminf(0.88f, verify_tol + (0.60f - cp1) * 0.45f);
+                    else if (cp1 <= 0.60f) eff_tol = fminf(0.96f, verify_tol + (0.60f - cp1) * 0.45f);
                     else {
                         const float a = (cp1 - 0.60f) / 0.25f;
                         eff_tol = verify_tol * (1.0f - 0.50f * a);

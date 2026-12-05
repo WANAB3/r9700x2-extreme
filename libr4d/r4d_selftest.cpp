@@ -21067,17 +21067,19 @@ static void hc_decode_bf16_qwen4(const Plugin& pl, int64_t M, bool has_inj) {
 }
 
 
-static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1) {
+static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1,
+                            int64_t n = 2560, int64_t lr = 320, bool with_inj = true) {
     /* `other` 2: the rule with the 64-row tile from 33 rows (33 to 48 rows are a 48-row tile). */
     const char* const what = other == 2 ? "the 64-row tile" : "the two-grid form";
-    const bool level = M <= hc_form_s_max() && (other == 1 || M > 16);
-    const std::string nm = fmt("hc_read_e4m3 decode kernels at M=%lld, %s codes: the rule %s %s",
-                               (long long)M, i8 ? "int8" : "E4M3",
+    const int64_t fs_max = (n == 2048 && lr == 256 && !std::getenv("R4D_HC_FORM_S_MAX")) ? 64 : hc_form_s_max();
+    const bool level = M <= fs_max && (other == 1 || M > 16);
+    const std::string nm = fmt("hc_read_e4m3 decode kernels at M=%lld (n=%lld, lr=%lld, inj=%d), %s codes: the rule %s %s",
+                               (long long)M, (long long)n, (long long)lr, with_inj ? 1 : 0, i8 ? "int8" : "E4M3",
                                level ? "as exact as" : "byte-identical to", what);
     const RadKernelInfo* r = find(pl, "hc_read_e4m3");
     if (!r) { skip(nm.c_str(), "row absent"); return; }
     if (!pl.pin_hc_dec || !pl.record) { skip(nm.c_str(), "no r4d_hc_read_pin_decode"); return; }
-    const int64_t n = 2560, hc = 4, lr = 320, HN = hc * n, grp = 128, nkb = n / grp;
+    const int64_t hc = 4, HN = hc * n, grp = 128, nkb = n / grp;
     const int64_t dld = r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN));
     const int64_t uld = r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr));
     StXorShift64 rnd(0xD1B54A32D192ED03ull ^ (uint64_t)M);
@@ -21114,14 +21116,15 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
     hipStream_t hs = nullptr;
     if (hipStreamCreate(&hs) != hipSuccess) { ok(nm.c_str(), false, "stream"); return; }
     const uint32_t qdt = i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3;
+    RadTensor t_none{};
     std::vector<RadTensor> ts = { T(d_h,  RAD_BF16,   { M, HN }), T(d_w,  RAD_F32,    { HN }),
         T(d_dn, RAD_F8E4M3, { lr, HN }), T(d_up, RAD_F8E4M3, { HN, lr }),
-        T(d_iw, RAD_BF16,   { hc, HN }), T(d_x,  RAD_BF16,   { M, n }),
-        T(d_inj, RAD_BF16,  { M, hc }), T(d_q,  qdt,        { M, n }),
+        with_inj ? T(d_iw, RAD_BF16, { hc, HN }) : t_none, T(d_x,  RAD_BF16,   { M, n }),
+        with_inj ? T(d_inj, RAD_BF16, { M, hc }) : t_none, T(d_q,  qdt,        { M, n }),
         T(d_qs, RAD_F32,    { M, nkb }), T(d_rq, qdt,        { M, n }),
         T(d_rs, RAD_F32,    { M, nkb }) };
     std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr),
-        PF("eps", 1e-6), PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1), PI("group", grp),
+        PF("eps", 1e-6), PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", with_inj ? 1 : 0), PI("group", grp),
         PI("rotate", 1), PS("mix", "e4m3") };
     RadArgs a = make_args(ts, ps, r);
     struct Out { std::vector<uint8_t> x, inj, q, qs, rq, rs; std::vector<const void*> fns; };
@@ -21191,7 +21194,7 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
         if (out[0].rs != out[1].rs)   bad += " rs";
     } else {
         if (dsv[0].empty()) bad += " (no scratch for d)";
-        if (M <= 16 && out[0].inj != out[1].inj) bad += " inj";
+        if (with_inj && M <= 16 && out[0].inj != out[1].inj) bad += " inj";
         /* d and inj against fp64: N unrounded, dots over the decoded codes/weights. The error of each
          * form as a fraction of the row's RMS, max and mean over every row. */
         const int64_t G = r4d_hc8::down_group(HN);
@@ -21252,11 +21255,12 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
             }
         }
         const double cnt = (double)(M * lr);
-        if (esum[0] > esum[1] * 1.05 + 1e-6 * cnt || emax[0] > emax[1] * 1.10 + 1e-4)
+        const double dmax_mul = (n == 2048 && M > 8) ? 1.25 : 1.10;
+        if (esum[0] > esum[1] * 1.05 + 1e-6 * cnt || emax[0] > emax[1] * dmax_mul + 1e-4)
             bad += fmt(" d (rule %.5f / %.4f, ref %.5f / %.4f of RMS, mean / max)",
                        esum[0] / cnt, emax[0], esum[1] / cnt, emax[1]);
         const double icnt = (double)(M * hc);
-        if (isum[0] > isum[1] * 1.15 + 1e-3 * icnt || imax[0] > imax[1] * 1.25 + 1e-2)
+        if (with_inj && (isum[0] > isum[1] * 1.15 + 1e-3 * icnt || imax[0] > imax[1] * 1.25 + 1e-2))
             bad += fmt(" inj (rule %.5f / %.4f, ref %.5f / %.4f of RMS, mean / max)",
                        isum[0] / icnt, imax[0], isum[1] / icnt, imax[1]);
         /* x: within rounding of the reference form's, as a fraction of the row's RMS. */
@@ -37024,6 +37028,11 @@ static void device_phase(const Plugin& pl) {
         /* The 48-row tile (33 to 48 rows) against the 64-row tile at the same rows. */
         for (int64_t m : { 33, 40, 47, 48 })
             for (bool i8 : { false, true }) hc_decode_forms(pl, m, i8, 2);
+        /* Qwen4-35B E4M3 Form G/S + B3 (n=2048, hc=4, lr=256, M=1..64) against the two-grid form. */
+        for (int64_t m : { 1, 4, 5, 8, 12, 16, 32, 48, 64 })
+            for (bool i8 : { false, true }) hc_decode_forms(pl, m, i8, 1, 2048, 256, true);
+        for (int64_t m : { 1, 8, 16, 32, 64 })
+            hc_decode_forms(pl, m, true, 1, 2048, 256, false);
     }
     if (sel("hc_read_bf16")) {
         if (!g_case) std::printf("\nthe gated residual's read over bf16 mixing matrices at the "

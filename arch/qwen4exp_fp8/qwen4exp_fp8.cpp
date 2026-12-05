@@ -482,7 +482,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
      * the served lm_head is int8 rows in the qwen4-35b-a3b and Flash-Next recipes. */
     {
         const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
+        const bool hd_ok = hd == RAD_F8E4M3 || hd == RAD_I8 ||
+                           hd == RAD_U2 || hd == RAD_U3 || hd == RAD_U4 || hd == RAD_U5 || hd == RAD_U6;
+        if (hd_ok && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
             m.df.w_lm  = m.w_lm_head;
             m.df.top_w = Dflash2::kRerankR;
         }

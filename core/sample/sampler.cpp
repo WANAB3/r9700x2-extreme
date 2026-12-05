@@ -20,9 +20,21 @@ static float verify_tol_env() {
         if (!e || !*e) return 0.0f;
         const double v = std::strtod(e, nullptr);
         if (!(v > 0.0)) return 0.0f;
-        return (float)(v > 0.90 ? 0.90 : v);
+        return (float)(v > 0.98 ? 0.98 : v);
     }();
     return kTol;
+}
+
+static int verify_topk_env() {
+    static const int kTopK = []() {
+        const char* e = std::getenv("RADIANCE_VERIFY_TOPK");
+        if (!e || !*e) return 4;
+        const long v = std::strtol(e, nullptr, 10);
+        if (v < 2) return 2;
+        if (v > 32) return 32;
+        return (int)v;
+    }();
+    return kTopK;
 }
 
 /* ================================================================== grammar triggers
@@ -176,7 +188,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
 
     cfg_ = cfg;
     couple_ = cfg.draft_coupling;
-    trav_ = cfg.draft_coupling && cfg.draft_verify_traversal;
+    trav_ = (cfg.draft_coupling && cfg.draft_verify_traversal) || (verify_tol_env() > 0.0f);
     if (cfg_.n_vocab_local <= 0) cfg_.n_vocab_local = cfg_.n_vocab / cfg_.world_size;
 
     /* The staged mask covers this rank's shard; the grammar's covers the whole vocabulary.
@@ -232,7 +244,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     /* The coupled state plane, one row per sampled position, PERSIST because an upload fills it
      * before the run phase issues anything. A round's state belongs to the verify row that
      * follows it, so it rides the sampler's row array. */
-    if (couple_) {
+    if (couple_ || trav_) {
         buf_couple_ = decl("sampler.mtp_couple", RAD_U32, rows, RAD_MTP_COUPLE_STATE_WORDS,
                            RAD_BUF_PERSIST);
         if (!buf_couple_) return RAD_E_NOMEM;
@@ -315,7 +327,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     op_pick_      = op_cand("sample_pick");
     /* The coupled verify, over the candidate plane the pick read. A row with no bound state keeps
      * the pick's token; a step with no bound row does not issue it. */
-    if (couple_) {
+    if (couple_ || trav_) {
         RadParam pc[3] = {
             RadParam{ "M", RAD_P_RANGE, 1, rows, nullptr },
             RadParam{ "n_cand", RAD_P_INT, (long long)ncand, 0, nullptr },
@@ -410,7 +422,7 @@ int Sampler::stage_alloc() {
     mask_stage_   = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
     /* The coupled rows, pinned: uploaded every coupled step, and a pageable source would turn the
      * async copy into a staged one with a host bounce (spec §8). */
-    if (couple_)
+    if (couple_ || trav_)
         couple_stage_ = (RadMtpCoupleState*)rad_dev_alloc(
             rows * (int64_t)sizeof(RadMtpCoupleState), RAD_MEM_HOST_PINNED);
     if (trav_)
@@ -431,7 +443,7 @@ int Sampler::stage_alloc() {
     }
 
     if (!params_stage_ || !greedy_stage_ || !late_stage_ || !hist_stage_ || !brk_stage_ ||
-        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || (couple_ && !couple_stage_) ||
+        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || ((couple_ || trav_) && !couple_stage_) ||
         (trav_ && !trav_stage_)) {
         RAD_ERR("sampler: could not pin %s of staging",
                 humanb(rows * (3 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 +
@@ -882,8 +894,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             /* Row k verifies draft k against the state its round left. A row with no bound state
              * (the bonus row, a greedy row, an uncoupled step) gets a zeroed one, and the verify
              * leaves the pick's token alone. */
-            if (couple_) {
+            if (couple_ || trav_) {
                 couple_stage_[row] = RadMtpCoupleState{};
+            }
+            if (couple_) {
                 const auto sit = seqs_.find(r->id);
                 /* A suffix chain (Request::draft_suffix) was not drawn from the head's law: no row of
                  * it binds a state, so each is the target's plain draw. */
@@ -989,7 +1003,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                                         verify_tol_env() > 0.0f;
             if (sp.greedy()) {
                 if (relaxed_greedy) {
-                    p.top_k     = 4;
+                    p.top_k     = verify_topk_env();
                     p.top_p     = 1.0f;
                     p.min_p     = 0.0f;
                     p.typical_p = 1.0f;

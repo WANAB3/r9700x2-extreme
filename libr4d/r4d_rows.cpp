@@ -5370,7 +5370,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
         /* the decode tail: the embedding, the sampled rows' gather, the lm_head's WMMA pass (the
          * matvec below three rows stays plain) and the soft-cap */
-        "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_i8",
+        "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_i8", "logits_gemm_iqr",
         "logit_softcap_bf16", "logit_softcap_f32",
         /* the vocab-parallel sampler's candidate chain (temperature, top-k, the gathered sets'
          * merge, the pick) and its all-gather, and DFlash2's draft head, row top-k, merge and
@@ -5421,7 +5421,10 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa4_bs4_bf16kv", "attn_decode_h256_gqa4_bs4_i8",
         "attn_decode_h256_gqa4_bs4_i4r", "attn_decode_h256_gqa4_bs4_i6r",
         "attn_decode_h256_gqa8_bs4_bf16kv", "attn_decode_gq_h256_gqa8_bs4_bf16kv", "attn_decode_ghq_h256_gqa8_bs4_bf16kv", "attn_tree_decode_h256_gqa8_bs4_bf16kv", "attn_tree_decode_ghq_h256_gqa8_bs4_bf16kv", "attn_decode_h256_gqa8_bs4_i8",
-        "attn_decode_h256_gqa8_bs4_i4r", "attn_decode_h256_gqa8_bs4_i6r",
+        "attn_decode_gq_h256_gqa8_bs4_i8", "attn_decode_ghq_h256_gqa8_bs4_i8",
+        "attn_decode_h256_gqa8_bs4_i4r", "attn_decode_gq_h256_gqa8_bs4_i4r", "attn_decode_ghq_h256_gqa8_bs4_i4r",
+        "attn_decode_h256_gqa8_bs4_i6r", "attn_decode_gq_h256_gqa8_bs4_i6r", "attn_decode_ghq_h256_gqa8_bs4_i6r",
+        "gemm_mxfp4a8_gemv", "gemm_mxfp4a8_gemv_wide",
         /* ...and the dense layout's decode attention and merge at six query heads a KV head
          * (Qwen3.8-27B), the int8 and bf16 caches */
         "attn_decode_h256_gqa6_i8", "attn_decode_h256_gqa6_bf16kv",
@@ -5465,6 +5468,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* a DFlash2 drafter's block: its windowed attention and merge at head_dim 128 and four
          * query heads a KV head, and the int8 cache's store */
         "attn_decode_h128_gqa4_i8", "attn_decode_h128_gqa4_bf16kv",
+        "attn_decode_h128_gqa8w_i8", "attn_decode_h128_gqa8w_bf16kv",
         "kv_store_i8",
         "attn_rel_h128_gqa1_bf16kv", "attn_rel_h128_gqa1_i8kv",
         "attn_rel_h128_gqa2_bf16kv", "attn_rel_h128_gqa2_i8kv",

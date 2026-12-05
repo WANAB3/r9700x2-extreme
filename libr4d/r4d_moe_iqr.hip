@@ -982,7 +982,7 @@ constexpr uint32_t kOneWaveMinRows = 20;
 
 /* The forms built: the computed trellis under one f32 scale a row at two to six bits. */
 #define R4D_MOEIQR_FORMS(X)                                                                       \
-    X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
+    X(2, 12) X(3, 12) X(4, 12) X(3, 14) X(4, 14) X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
 
 struct Launch {
     const int8_t* x;

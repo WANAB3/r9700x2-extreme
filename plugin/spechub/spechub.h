@@ -280,7 +280,7 @@ static inline float rad_spechub_verify_tol() {
         if (!e || !*e) return 0.0f;
         const double v = std::strtod(e, nullptr);
         if (!(v > 0.0)) return 0.0f;
-        return (float)(v > 0.90 ? 0.90 : v);
+        return (float)(v > 0.98 ? 0.98 : v);
     }();
     return kTol;
 }
@@ -345,7 +345,7 @@ static inline void rad_mtp_trav_verify_root(const RadMtpTravCall& c, int64_t row
             if (ent) {
                 const float p1 = best_p1[cur];
                 if (p1 >= 0.85f)      eff_tol = tol * 0.50f;
-                else if (p1 <= 0.60f) eff_tol = std::fmin(0.88f, tol + (0.60f - p1) * 0.45f);
+                else if (p1 <= 0.60f) eff_tol = std::fmin(0.96f, tol + (0.60f - p1) * 0.45f);
                 else {
                     const float a = (p1 - 0.60f) / 0.25f;
                     eff_tol = tol * (1.0f - 0.50f * a);

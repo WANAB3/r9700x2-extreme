@@ -191,7 +191,10 @@ R4D_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
     X(kTrellisMad, 2, 0, 16, 0, kRowF32) X(kTrellisMad, 3, 0, 16, 0, kRowF32)                     \
     X(kTrellisMad, 4, 0, 16, 0, kRowF32) X(kTrellisMad, 5, 0, 16, 0, kRowF32)                     \
     X(kTrellisMad, 6, 0, 16, 0, kRowF32) X(kTrellisMad, 7, 0, 16, 0, kRowF32)                     \
-    X(kTrellisMad, 2, 0, 15, 0, kRowF32)
+    X(kTrellisMad, 2, 0, 15, 0, kRowF32)                                                          \
+    X(kTrellisMad, 2, 0, 12, 0, kRowF32) X(kTrellisMad, 3, 0, 12, 0, kRowF32)                     \
+    X(kTrellisMad, 4, 0, 12, 0, kRowF32) X(kTrellisMad, 5, 0, 12, 0, kRowF32)                     \
+    X(kTrellisMad, 3, 0, 14, 0, kRowF32) X(kTrellisMad, 4, 0, 14, 0, kRowF32)
 
 /* The form word without its run, which the kernels take as an argument. */
 R4D_IQR_HD constexpr uint32_t kernel_word(uint32_t w) {
