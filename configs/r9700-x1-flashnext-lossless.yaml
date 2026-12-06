@@ -10,19 +10,19 @@
 #   - full top-10 MoE, full QSA (qsa=2051), exact verification (no lossy tolerance levers)
 #
 # Verified B=1 throughput (1x R9700 GPU 0 only, GPU 1 idle, 9950X3D AVX-512 hybrid MoE):
-#   - General Greedy (T=0.0):       140.53 tok/s (code 157.4 / prose 136.6 / jp 127.6; fast peak 143.7)
-#   - General Sampled (T=0.6):      145.18 tok/s (code 160.4 / jp 129.9)
-#   - Verbatim Edit Greedy (T=0.0): 172.68 tok/s (py_refactor 138.5 / json_copy 206.9)
-#   - Prefill 4K / 16K:             1,571 / 2,520 tok/s (p16k decode 54.11 tok/s)
+#   - General Greedy (T=0.0):       148.21 tok/s 2-run avg (r2 151.15: code 168.4 / prose 149.7 / jp 135.4; fast peak 151.63)
+#   - General Sampled (T=0.6):      154.55 tok/s 2-run avg (peak 156.28: code 171.6 / jp 141.0)
+#   - Verbatim Edit Greedy (T=0.0): 177.63 tok/s 2-run avg (py_refactor 149.1 / json_copy 206.1)
+#   - Prefill 4K / 16K:             1,577 / 2,538 tok/s
 #
 # Usage:
 #   export RADIANCE_API_KEY="your-secret-key"
 #   export HIP_VISIBLE_DEVICES=0
 #   export RADIANCE_HOME="$PWD/build/radiance_home"
 #   export RADIANCE_XP_DISABLE=1
-#   export RADIANCE_CPU_HYBRID_MOE=2
-#   export RADIANCE_CPU_HYBRID_PCIE_FRAC=0.25
-#   export RADIANCE_CPU_HYBRID_DOWN_PCIE_FRAC=0.25
+#   export RADIANCE_CPU_HYBRID_MOE=3
+#   export RADIANCE_CPU_HYBRID_PCIE_FRAC=0.35
+#   export RADIANCE_CPU_HYBRID_DOWN_PCIE_FRAC=0.35
 #   export RADIANCE_HEAT_PROFILE_PRIOR=8
 #   export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=2051"
 #   ./build/bin/radiance --config configs/r9700-x1-flashnext-lossless.yaml
@@ -66,8 +66,8 @@ models:
     draft-depth-max: 9
     draft-depth-max-greedy: 9
     draft-depth-stat: path
-    draft-depth-stop: 0.60
-    draft-depth-stop-greedy: 0.60
+    draft-depth-stop: 0.72
+    draft-depth-stop-greedy: 0.72
     draft-suffix: on
     draft-suffix-max: 9
     draft-suffix-min-match: 12
