@@ -64,15 +64,22 @@ __device__ __forceinline__ int walk_token(unsigned long long k) {
 __device__ __forceinline__ unsigned long long walk_umax(unsigned long long a, unsigned long long b) {
     return a > b ? a : b;
 }
-/* The wave's largest key (wave32), every lane. */
-__device__ __forceinline__ unsigned long long walk_wave_max(unsigned long long k) {
+__device__ __forceinline__ void walk_top2_merge(unsigned long long& k1, unsigned long long& k2,
+                                                unsigned long long c) {
+    if (c > k1) { k2 = k1; k1 = c; }
+    else if (c > k2 && c != k1) { k2 = c; }
+}
+/* The wave's top-2 keys (wave32), every lane. */
+__device__ __forceinline__ void walk_wave_top2(unsigned long long& k1, unsigned long long& k2) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        const unsigned hi = __shfl_xor((unsigned)(k >> 32), o, 32);
-        const unsigned lo = __shfl_xor((unsigned)(k & 0xffffffffull), o, 32);
-        k = walk_umax(k, ((unsigned long long)hi << 32) | lo);
+        const unsigned hi1 = __shfl_xor((unsigned)(k1 >> 32), o, 32);
+        const unsigned lo1 = __shfl_xor((unsigned)(k1 & 0xffffffffull), o, 32);
+        const unsigned hi2 = __shfl_xor((unsigned)(k2 >> 32), o, 32);
+        const unsigned lo2 = __shfl_xor((unsigned)(k2 & 0xffffffffull), o, 32);
+        walk_top2_merge(k1, k2, ((unsigned long long)hi1 << 32) | lo1);
+        walk_top2_merge(k1, k2, ((unsigned long long)hi2 << 32) | lo2);
     }
-    return k;
 }
 
 /* STAGED (form 1): the block's 128 succ rows go through LDS in 64-element chunks, each chunk read from
@@ -96,6 +103,7 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
     __shared__ float su[kWalkSeqs * (STAGED ? kStageMaxRank : kWalkMaxRank)];
     __shared__ int sprev[kWalkSeqs];
     __shared__ unsigned long long sbest[kWalkSeqs * kWalkWaves];
+    __shared__ unsigned long long sbest2[kWalkSeqs * kWalkWaves];
     __shared__ unsigned sw[STAGED ? kWalkThreads * kStagePitch : 1];
     float mr0 = 0, mr1 = 0, mr2 = 0, mr3 = 0, mt0 = 0, mt1 = 0, mt2 = 0, mt3 = 0;
     if constexpr (HAS_MM) {
@@ -220,15 +228,26 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
                     }
                     k = walk_key(v, voff + j);
                 }
-                k = walk_wave_max(k);
-                if (lane == 0) sbest[sl * kWalkWaves + wave] = k;
+                unsigned long long k2 = 0ull;
+                walk_wave_top2(k, k2);
+                if (lane == 0) {
+                    sbest[sl * kWalkWaves + wave] = k;
+                    sbest2[sl * kWalkWaves + wave] = k2;
+                }
             }
         }
         __syncthreads();
         if (tid < ng) {
-            unsigned long long k = 0ull;
-            for (int w = 0; w < kWalkWaves; ++w) k = walk_umax(k, sbest[tid * kWalkWaves + w]);
-            if (k) atomicMax(&keys[(long)(g0 + tid) * kpitch], k);
+            unsigned long long k1 = 0ull, k2 = 0ull;
+            for (int w = 0; w < kWalkWaves; ++w) {
+                walk_top2_merge(k1, k2, sbest[tid * kWalkWaves + w]);
+                walk_top2_merge(k1, k2, sbest2[tid * kWalkWaves + w]);
+            }
+            if (k1) {
+                const unsigned long long old1 = atomicMax(&keys[(long)(g0 + tid) * kpitch], k1);
+                const unsigned long long cand2 = (old1 > k1) ? k1 : walk_umax(old1, k2);
+                if (cand2) atomicMax(&keys[(long)(g0 + tid) * kpitch + 1], cand2);
+            }
         }
         __syncthreads();   // sprev / su / sbest are the next pass's
     }

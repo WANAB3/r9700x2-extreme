@@ -1042,6 +1042,20 @@ private:
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
+    /* DSpark adaptive block-length cutoff (RADIANCE_DSPARK_CUTOFF): reads back the gathered
+     * walk keys [block * wseqs, world * 2] u64 (top-1 and top-2 score per rank) and truncates
+     * the verified prefix K in [min_k..block] while cumulative margin-sigmoid confidence stays
+     * above threshold. Strictly lossless: only shortens the verify batch, never alters target. */
+    double      dspark_cutoff_      = 0.0;
+    double      dspark_temp_        = 1.0;
+    int         dspark_min_k_       = 0;
+    rad_buf     dspark_keys_buf_    = 0;
+    int64_t     dspark_wseqs_       = 0;
+    int64_t     dspark_keys_cols_   = 0;   /* u64 columns per row (= 2 * world) */
+    int64_t     dspark_keys_bytes_  = 0;
+    uint64_t*   dspark_keys_host_   = nullptr;
+    RadEvent    dspark_ev_          = nullptr;
+    uint64_t    dspark_cut_hist_[8] = {};
     /* --draft-depth-lawless N on a coupled block drafter: issue_block_drafter cuts each row's
      * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
      * drafts the block produced. */

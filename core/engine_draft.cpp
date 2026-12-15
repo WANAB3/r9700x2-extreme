@@ -251,6 +251,69 @@ int Engine::step_state_init() {
 
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+        /* DSpark adaptive block-length cutoff (RADIANCE_DSPARK_CUTOFF > 0): strictly lossless
+     * truncation of verified drafts K in [min_k..depth] from dspark_walk_keys_all top-1/top-2
+     * margin-sigmoid confidence product. */
+    dspark_cutoff_ = 0.0;
+    dspark_temp_ = 1.0;
+    dspark_min_k_ = 0;
+    dspark_keys_buf_ = 0;
+    std::memset(dspark_cut_hist_, 0, sizeof dspark_cut_hist_);
+    if (drafter_.kind == RAD_DRAFT_BLOCK && !tree_ && !depth_cfg_.on) {
+        if (const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF"); e && *e) {
+            const double v = std::atof(e);
+            if (v > 0.0 && v <= 1.0) dspark_cutoff_ = v;
+        } else if (!ranks_.empty() && ranks_[0]->plan.dynamic) {
+            /* Default on under dynamic expert tiering where extra verify rows stream experts over PCIe.
+             * Set RADIANCE_DSPARK_CUTOFF=0 to disable. */
+            dspark_cutoff_ = 0.72;
+        }
+        if (const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF_TEMP"); e && *e) {
+            const double v = std::atof(e);
+            if (v > 0.05 && v <= 20.0) dspark_temp_ = v;
+        }
+        if (const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF_MIN"); e && *e) {
+            const int v = std::atoi(e);
+            if (v >= 0 && v <= drafter_.depth) dspark_min_k_ = v;
+        }
+        if (dspark_cutoff_ > 0.0) {
+            const Program& pr = ranks_[0]->program;
+            for (size_t i = 0; i < pr.buffers.size(); ++i) {
+                const std::string& nm = pr.buffers[i].name;
+                const char* suf = "dspark_walk_keys_all";
+                const size_t sn = std::strlen(suf);
+                if (nm.size() >= sn && nm.compare(nm.size() - sn, sn, suf) == 0) {
+                    dspark_keys_buf_ = (rad_buf)i;
+                    break;
+                }
+            }
+            if (dspark_keys_buf_) {
+                const RadBufDecl& kd = pr.buffers[dspark_keys_buf_].decl;
+                const int64_t blk = drafter_.block > 0 ? drafter_.block : drafter_.depth;
+                if (kd.rank == 2 && blk > 0 && kd.shape[0] >= blk && (kd.shape[0] % blk) == 0 &&
+                    kd.shape[1] >= 4 && (kd.shape[1] % 2) == 0) {
+                    dspark_wseqs_ = kd.shape[0] / blk;
+                    dspark_keys_cols_ = kd.shape[1] / 2;   /* 2 f32 per u64 = 2 * world u64s */
+                    dspark_keys_bytes_ = kd.shape[0] * kd.shape[1] * (int64_t)sizeof(float);
+                    dspark_keys_host_ = static_cast<uint64_t*>(
+                        rad_dev_alloc(dspark_keys_bytes_, RAD_MEM_HOST_PINNED));
+                    if (!dspark_keys_host_) return RAD_E_NOMEM;
+                    RAD_TRY(rad_event_create_as(&dspark_ev_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+                    depth_of_.assign((size_t)n_slot, -1);
+                    RAD_INFO("DSpark adaptive cutoff: K=%d..%lld while cum_sigmoid(margin/%.2f) >= %.3f "
+                             "(buffer %lldx%lld f32, %lld B readback)",
+                             dspark_min_k_, (long long)drafter_.depth, dspark_temp_, dspark_cutoff_,
+                             (long long)kd.shape[0], (long long)kd.shape[1], (long long)dspark_keys_bytes_);
+                } else {
+                    dspark_keys_buf_ = 0;
+                    dspark_cutoff_ = 0.0;
+                }
+            } else {
+                RAD_WARN("RADIANCE_DSPARK_CUTOFF set but 'dspark_walk_keys_all' buffer not found (enable dspark-walk: on)");
+                dspark_cutoff_ = 0.0;
+            }
+        }
+    }
     return RAD_OK;
 }
 
@@ -276,6 +339,23 @@ void Engine::step_state_fini() {
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
     if (depth_log_) std::fclose(depth_log_);
     depth_log_ = nullptr;
+    if (dspark_cutoff_ > 0.0) {
+        uint64_t tot = 0;
+        for (int k = 0; k < 8; ++k) tot += dspark_cut_hist_[k];
+        if (tot > 0) {
+            RAD_INFO("DSpark adaptive cutoff stats (%llu steps, tau=%.3f min=%d): "
+                     "K0=%llu K1=%llu K2=%llu K3=%llu K4=%llu K5=%llu",
+                     (unsigned long long)tot, dspark_cutoff_, dspark_min_k_,
+                     (unsigned long long)dspark_cut_hist_[0], (unsigned long long)dspark_cut_hist_[1],
+                     (unsigned long long)dspark_cut_hist_[2], (unsigned long long)dspark_cut_hist_[3],
+                     (unsigned long long)dspark_cut_hist_[4], (unsigned long long)dspark_cut_hist_[5]);
+        }
+    }
+    if (dspark_keys_host_) rad_dev_free(dspark_keys_host_, RAD_MEM_HOST_PINNED);
+    dspark_keys_host_ = nullptr;
+    if (dspark_ev_) rad_event_destroy(dspark_ev_);
+    dspark_ev_ = nullptr;
+    dspark_keys_buf_ = 0;
     if (step_end_) rad_event_destroy(step_end_);
     step_end_ = nullptr;
     if (tok_end_) rad_event_destroy(tok_end_);
@@ -1283,6 +1363,66 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
             }
             depth_of_[(size_t)i] = k_eff;
         }
+    } else if (dspark_cutoff_ > 0.0 && dspark_keys_buf_ && !tree_) {
+        const void* kp = r0.ctx.buf_ptr(dspark_keys_buf_);
+        if (kp) {
+            RAD_TRY(rad_memcpy_async(dspark_keys_host_, kp, dspark_keys_bytes_, r0.ctx.stream()));
+            RAD_TRY(rad_event_record(dspark_ev_, r0.ctx.stream()));
+            const auto t_spin = std::chrono::steady_clock::now();
+            while (!stopping_.load(std::memory_order_relaxed)) {
+                if (rad_event_query(dspark_ev_) != 0) break;
+                if (std::chrono::duration<double, std::micro>(
+                        std::chrono::steady_clock::now() - t_spin).count() > (double)kDepthSpinUs)
+                    break;
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+            }
+            RAD_TRY(rad_event_sync(dspark_ev_));
+            auto key_score = [](uint64_t k) -> float {
+                const uint32_t o = (uint32_t)(k >> 32);
+                const uint32_t b = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
+                float f = 0.0f;
+                std::memcpy(&f, &b, sizeof f);
+                return f;
+            };
+            const int mn = std::min(std::max(dspark_min_k_, 0), steps);
+            for (int i = 0; i < n; ++i) {
+                if (i >= dspark_wseqs_) {
+                    depth_of_[(size_t)i] = steps;
+                    continue;
+                }
+                double cum = 1.0;
+                int k_eff = 0;
+                for (int l = 0; l < steps; ++l) {
+                    const uint64_t* row = dspark_keys_host_ +
+                        (size_t)((int64_t)l * dspark_wseqs_ + i) * (size_t)dspark_keys_cols_;
+                    uint64_t g1 = 0ull, g2 = 0ull;
+                    for (int64_t c = 0; c < dspark_keys_cols_; ++c) {
+                        const uint64_t v = row[c];
+                        if (v > g1) { g2 = g1; g1 = v; }
+                        else if (v > g2 && v != g1) { g2 = v; }
+                    }
+                    double p = 1.0;
+                    if (g1 && g2) {
+                        const double margin = (double)key_score(g1) - (double)key_score(g2);
+                        const double z = margin / dspark_temp_;
+                        p = z >= 0.0 ? 1.0 / (1.0 + std::exp(-z))
+                                     : std::exp(z) / (1.0 + std::exp(z));
+                    }
+                    cum *= p;
+                    if (cum >= dspark_cutoff_) {
+                        k_eff = l + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (k_eff < mn) k_eff = mn;
+                if (k_eff > steps) k_eff = steps;
+                depth_of_[(size_t)i] = k_eff;
+                if (k_eff >= 0 && k_eff < 8) ++dspark_cut_hist_[k_eff];
+            }
+        }
     }
     return RAD_OK;
 }
@@ -1337,8 +1477,10 @@ int Engine::finish_block_drafter(const StepOut& so) {
         if (!r0.sampler.allows_speculation(block_row_[(size_t)i].seq)) continue;
         const uint64_t seq = block_row_[(size_t)i].seq;
         const StepSlot& S = slots_host_[block_row_[(size_t)i].card];
-        const int k_use = (depth_cfg_.on && !tree_ && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0)
-                              ? std::min(depth_of_[(size_t)i], steps)
+        const bool cut_ok = (depth_cfg_.on && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0) ||
+                            (dspark_cutoff_ > 0.0 && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] >= 0);
+        const int k_use = (!tree_ && cut_ok)
+                              ? std::min((int)depth_of_[(size_t)i], steps)
                               : steps;
         const int rc = sched_.set_draft(seq, d, k_use, tree_ ? S.par : nullptr);
         if (mtp_couple_)
