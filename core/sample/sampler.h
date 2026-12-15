@@ -77,6 +77,7 @@
  */
 #pragma once
 #include "rad_sample.h"
+#include "sched/advance.h"
 #include "rad_spechub.h"
 
 #include "../rad_core.h"
@@ -210,6 +211,21 @@ public:
      * parallel the candidate merge (`sample_merge_topk`, or `row_topk_merge` fused with the
      * top-k) runs between the top-k and the cuts; full logits are never gathered. */
     int run(RadCtx* c, rad_buf logits, rad_buf out_tokens);
+
+    /* GPU-autonomous sampler plan: buffers (buf_params_, buf_couple_, buf_trav_) were already
+     * populated on device by ADV_SAMPLE_PREP, so run_burst skips all H2D copies. */
+    using BurstPlan = SamplerBurstPlan;
+    int run_burst(RadCtx* c, rad_buf logits, rad_buf out_tokens, const BurstPlan& bp);
+    /* Run greedy draft pass, optionally skipping buf_params_ H2D when an earlier round already
+     * uploaded greedy_stage_ for the same row count. */
+    int run_greedy(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool skip_params_h2d);
+
+    void*    dev_params(RadCtx* c) const { return rad_buf_ptr(c, buf_params_); }
+    void*    dev_couple(RadCtx* c) const { return buf_couple_ ? rad_buf_ptr(c, buf_couple_) : nullptr; }
+    int32_t* dev_trav(RadCtx* c)   const { return buf_trav_ ? static_cast<int32_t*>(rad_buf_ptr(c, buf_trav_)) : nullptr; }
+    bool     couple_on()           const { return couple_; }
+    bool     trav_on()             const { return trav_; }
+    bool     is_vocab_parallel()   const { return vocab_parallel(); }
 
     /* The emitted token's logprobs, once the step the last build_step staged has completed.
      * `row` must have been staged with SamplingParams::n_probs >= 0 and `token` is what was

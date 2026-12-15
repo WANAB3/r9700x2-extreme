@@ -106,6 +106,15 @@ struct Engine::Rank {
     StepSlot* step_slots = nullptr;
     int32_t*  eog = nullptr;
     int32_t   n_eog = 0;
+    /* GPU-autonomous ADV_SAMPLE_PREP per-sequence template & metadata (double-buffered pinned
+     * staging + device buffer, uploaded only when a request static sampling config changes). */
+    RadSampleParams* ahead_tpl_dev = nullptr;
+    AdvSampleMeta*   ahead_meta_dev = nullptr;
+    RadSampleParams* ahead_tpl_stage[2] = {};
+    AdvSampleMeta*   ahead_meta_stage[2] = {};
+    int              ahead_stage_wr = 0;
+    std::vector<RadSampleParams> ahead_tpl_cache;
+    std::vector<AdvSampleMeta>   ahead_meta_cache;
 
     /* `ctx` is destroyed before `mover`, and when sharing the compute stream the mover issues on
      * the context's stream: detach it while that stream still exists. Engine teardown has already

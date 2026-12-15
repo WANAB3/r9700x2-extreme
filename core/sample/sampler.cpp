@@ -1511,6 +1511,65 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     return RAD_OK;
 }
 
+int Sampler::run_burst(RadCtx* c, rad_buf logits, rad_buf out_tokens, const BurstPlan& bp) {
+    if (!declared_) return RAD_E_STATE;
+    if (!c || !logits || !out_tokens) return RAD_E_INVAL;
+    const int64_t n = bp.n_rows;
+    if (n <= 0) return RAD_OK;
+    if (bp.any_greedy && vocab_parallel()) return RAD_E_STATE;
+
+    const RadOperand o_logits = opd_rows(logits, n);
+    const RadOperand o_params = opd_rows(buf_params_, n);
+    const RadOperand o_ci     = opd_rows(buf_cand_i_, n);
+    const RadOperand o_cv     = opd_rows(buf_cand_v_, n);
+    const RadOperand o_tok    = opd_rows(out_tokens, n);
+
+    auto issue = [&](rad_op op, std::initializer_list<RadOperand> ops) -> int {
+        if (ops.size() > 16) return RAD_E_INVAL;
+        RadOperand v[16];
+        std::memcpy(v, ops.begin(), ops.size() * sizeof(RadOperand));
+        return rad_issue(c, op, v, (int)ops.size(), n);
+    };
+
+    if (bp.any_greedy) RAD_TRY(issue(op_argmax_, { o_logits, o_params, o_tok }));
+    if (!bp.any_chain) return RAD_OK;
+    if (bp.any_temp) RAD_TRY(issue(op_temp_, { o_logits, o_params }));
+    if (vocab_parallel()) {
+        const RadOperand o_p = opd_rows(buf_pairs_, n);
+        const RadOperand o_g = opd_rows(buf_gather_, n);
+        RAD_TRY(issue(op_topk_,      { o_logits, o_params, o_ci, o_cv, o_p }));
+        RAD_TRY(issue(op_allgather_, { o_p, o_g }));
+        RAD_TRY(issue(op_merge_,     { o_g, o_params, o_ci, o_cv }));
+    } else {
+        RAD_TRY(issue(op_topk_, { o_logits, o_params, o_ci, o_cv, opd_none() }));
+    }
+    if (bp.any_topp) RAD_TRY(issue(op_topp_,    { o_ci, o_cv, o_params }));
+    if (bp.any_minp) RAD_TRY(issue(op_minp_,    { o_ci, o_cv, o_params }));
+    if (bp.any_typ)  RAD_TRY(issue(op_typical_, { o_ci, o_cv, o_params }));
+    if (bp.any_xtc)  RAD_TRY(issue(op_xtc_,     { o_ci, o_cv, o_params }));
+    RAD_TRY(issue(op_pick_, { o_ci, o_cv, o_params, o_tok }));
+    if (bp.any_couple) {
+        if (bp.any_trav && trav_)
+            RAD_TRY(issue(op_trav_, { o_ci, o_cv, o_params, opd_rows(buf_couple_, n), o_tok,
+                                      opd_rows(buf_trav_, n) }));
+        else
+            RAD_TRY(issue(op_couple_, { o_ci, o_cv, o_params, opd_rows(buf_couple_, n), o_tok }));
+    }
+    return RAD_OK;
+}
+
+int Sampler::run_greedy(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool skip_params_h2d) {
+    if (!skip_params_h2d) return run(c, logits, out_tokens);
+    if (!declared_) return RAD_E_STATE;
+    if (!c || !logits || !out_tokens) return RAD_E_INVAL;
+    if (n_seq_ == 0) return RAD_OK;
+    BurstPlan bp{};
+    bp.n_rows     = n_seq_;
+    bp.any_greedy = !vocab_parallel();
+    bp.any_chain  = vocab_parallel();
+    return run_burst(c, logits, out_tokens, bp);
+}
+
 /* ================================================================== logprobs */
 
 float Sampler::raw_logit(const LpRow& L, int32_t token, float v) const {

@@ -63,7 +63,67 @@ struct StepSlot {
     int32_t cvec_rc_st;       /* ReasoningCount::State (0=Lead, 1=Think, 2=Done) */
     int32_t cvec_rc_body;     /* ReasoningCount::body */
     int32_t cvec_skip_answer; /* 1: bypass Answer-phase (phase 4) steering (e.g. tools present) */
-    int32_t pad[1];
+    /* GPU-autonomous sampling & multi-step burst state (ADV_SAMPLE_PREP / ADV_ACCEPT). */
+    int32_t prompt_len;       /* prompt length; committed output len = ctx - prompt_len + 1 */
+    int32_t stop_pos;         /* 0 = unbounded; else prompt_len + max_tokens - 1 (latches done) */
+    int32_t done;             /* 1 once EOG or stop_pos latched inside a multi-step GPU burst */
+    int32_t ctx_prev;         /* ctx at the start of the last ADV_ACCEPT step */
+};
+
+/* One step outcome recorded on device during a multi-step GPU burst (ADV_ACCEPT). */
+struct StepBurstRec {
+    int32_t tok[1 + RAD_SCHED_MAX_SPEC]; /* committed tokens of this step (0..n_acc-1) */
+    int32_t n_acc;                       /* committed tokens (0 if slot was already done) */
+    int32_t acc;                         /* accepted drafts (0..n_spec) */
+    int32_t ctx_start;                   /* context length at start of this verify step */
+    int32_t done;                        /* 1 if this step reached EOG/stop_pos or was done */
+};
+
+/* Per-sequence metadata for GPU-side ADV_SAMPLE_PREP (uploaded only when request state changes). */
+/* GPU-autonomous sampler execution plan: buffers (buf_params_, buf_couple_, buf_trav_) were
+ * already populated on device by ADV_SAMPLE_PREP, so Sampler::run_burst skips all H2D copies. */
+struct SamplerBurstPlan {
+    int64_t n_rows     = 0;
+    bool    any_greedy = false;
+    bool    any_chain  = false;
+    bool    any_temp   = false;
+    bool    any_topp   = false;
+    bool    any_minp   = false;
+    bool    any_typ    = false;
+    bool    any_xtc    = false;
+    bool    any_couple = false;
+    bool    any_trav   = false;
+};
+
+struct AdvSampleMeta {
+    int32_t prompt_len;       /* request prompt length */
+    int32_t stop_pos;         /* 0 = unbounded; else prompt_len + max_tokens - 1 */
+    int32_t draft_idx;        /* row index in couple_src / couple_draws, or -1 if uncoupled */
+    int32_t init_slot;        /* 1: clear StepSlot::done = 0 and bind prompt_len/stop_pos */
+};
+
+/* Kernel arguments for rad_step_sample_prep / r4dchain_step_sample_prep: patches Sampler device
+ * buffers (buf_params_, buf_couple_, buf_trav_) and optionally next draft couple_draws::base on
+ * GPU directly from StepSlot + mtp_couple_state, removing CPU staging and H2D uploads. */
+struct SamplePrepArgs {
+    int32_t n_seq = 0;
+    int32_t row_pitch = 0;
+    int32_t couple_stride = 0;   /* couple_rows_ stride between round planes in couple_src */
+    int32_t couple_blk = 0;      /* 1: set couple_state.blk = bound prefix len (draft-verify: block) */
+    int32_t update_draws = 0;    /* 1: update couple_draws[draft_idx].base = n_out */
+    int32_t pad0 = 0;
+    int64_t n_vocab = 0;         /* vocabulary size for rad_mtp_couple_state_valid */
+    const char* slab = nullptr;  /* this rank verify batch device slab */
+    int64_t sid_off = 0;         /* [n_seq] card slot index in slab */
+    int64_t row_off = 0;         /* [4][row_pitch] row descriptors */
+    StepSlot* st = nullptr;      /* [max_seqs] card-side step state */
+    const AdvSampleMeta* meta = nullptr; /* [n_seq] per-sequence metadata */
+    const void* params_tpl = nullptr;    /* [n_seq] DeviceSampleParams template per sequence */
+    void* dst_params = nullptr;          /* [n_out_rows] Sampler::buf_params_ */
+    void* dst_couple = nullptr;          /* [n_out_rows] Sampler::buf_couple_ (or null) */
+    const void* couple_src = nullptr;    /* [rounds][couple_stride] mtp_couple_state (or null) */
+    int32_t* dst_trav = nullptr;         /* [2 * n_out_rows] Sampler::buf_trav_ (or null) */
+    void* couple_draws = nullptr;        /* [n_draft] mtp_couple_draws (or null) */
 };
 
 /* Initial CAST state for host-staged rows (rows[i] == 0), carved into the step slab. */
@@ -218,10 +278,15 @@ struct AdvanceArgs {
     /* CAST card-side projection_on tracking (null / -1 when CAST is inactive). */
     int64_t  cvec_init_off = -1; /* [n_seq] AdvCvecInit in slab */
     int32_t* proj_on = nullptr;  /* [n_tok] rank's projection_on device buffer */
+    /* Multi-step GPU burst recording (ADV_ACCEPT writes burst_rec[burst_step * max_slots + slot]). */
+    StepBurstRec* burst_rec = nullptr;
+    int32_t burst_step = 0;
+    int32_t max_slots  = 0;
 };
 
 /* Issue one advance on `s`. The rows are independent, so the card runs them in parallel. */
 int step_advance(const AdvanceArgs& a, RadStream s);
+int step_sample_prep(const SamplePrepArgs& a, RadStream s);
 
 /* ADV_COMPACT, after ADV_ACCEPT on a tree verify and before anything reads the trunk's cache: for
  * every row whose StepSlot holds an accepted path, move the K and V each path node's verify row
@@ -252,3 +317,4 @@ extern "C" int rad_depth_readback_launch(const rad::DepthReadbackArgs* args, voi
 extern "C" int rad_step_advance_launch(const rad::AdvanceArgs* args, void* stream);
 /* And ADV_COMPACT's. */
 extern "C" int rad_step_compact_launch(const rad::AdvanceArgs* args, void* stream);
+extern "C" int rad_step_sample_prep_launch(const rad::SamplePrepArgs* args, void* stream);

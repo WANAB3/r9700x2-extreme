@@ -621,6 +621,8 @@ public:
     void block_end();
 
     const StepPlan&      plan() const { return plan_; }
+    const StepPlan&      plan_next() const { return plan_next_; }
+    bool                 next_open() const { return next_open_; }
     const ChunkGeometry& geometry() const { return geo_; }
     DraftController&     draft() { return draft_; }
     /* Depth 0 and the hybrid (draft.h; hybrid_ below) are set at load from the configuration

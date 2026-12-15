@@ -1127,4 +1127,178 @@ TEST(adv_cvec_phase_and_reset_exact_across_issue_ahead_and_tree_verify) {
     }
 }
 
+TEST(sample_prep_chain_coupled_and_tree) {
+    /* Chain with 3 drafts (4 verify rows): verify DeviceSampleParams::pos, coupled state binding
+     * (including block length and bonus-row zeroing), traversal links, and couple_draws::base. */
+    Slab tr(ADV_TRUNK);
+    std::memset(tr.st, 0, sizeof tr.st);
+    tr.st[2].ctx   = 13;    /* prompt_len=10 => n_out = 13 - 10 + 1 = 4 */
+    tr.st[2].ntree = 0;
+    tr.st[2].tok[0] = 500;
+    tr.st[2].tok[1] = 101;
+    tr.st[2].tok[2] = 102;
+    tr.st[2].tok[3] = 103;
+    tr.row(0, /*dev=*/true, /*k=*/0, /*n=*/4, /*ctx=*/20, /*card=*/2, /*rtok=*/0, /*rout=*/2, /*aux=*/3);
+
+    AdvSampleMeta meta[1] = {{ /*prompt_len=*/10, /*stop_pos=*/100, /*draft_idx=*/0, /*init_slot=*/1 }};
+    RadSampleParams tpl[1]{};
+    tpl[0].seed  = 0x123456789abcdef0ull;
+    tpl[0].temp  = 0.6f;
+    tpl[0].top_p = 0.95f;
+    tpl[0].top_k = 20;
+    tpl[0].flags = 0;
+
+    RadSampleParams dst_p[8]{};
+    RadMtpCoupleState dst_c[8]{};
+    int32_t dst_trav[16]{};
+    RadMtpCoupleDraw draws[2]{};
+    draws[0] = { tpl[0].seed, 0ull, 77ull, 2, 1u };
+
+    /* 3 rounds x stride 2 of source couple states; round 1 & 2 match, round 3 has wrong x (stale). */
+    RadMtpCoupleState src_c[3 * 2]{};
+    for (int r = 0; r < 3; ++r) {
+        RadMtpCoupleState& s = src_c[r * 2 + 0];
+        s.draw   = draws[0];
+        s.status = 1;
+        s.round  = r + 1;
+        s.x      = (r == 2) ? 999 : (101 + r);
+        s.count  = 2;
+        for (int j = 0; j < 8; ++j) { s.ids[j] = -1; s.q[j] = 0.0; }
+        s.ids[0] = s.x;   s.q[0] = 0.7;
+        s.ids[1] = 200+r; s.q[1] = 0.3;
+    }
+
+    SamplePrepArgs sp{};
+    sp.n_seq         = 1;
+    sp.row_pitch     = Slab::kSeq;
+    sp.couple_stride = 2;
+    sp.couple_blk    = 1;
+    sp.update_draws  = 1;
+    sp.n_vocab       = 10000;
+    sp.slab          = tr.a.slab;
+    sp.sid_off       = tr.a.sid_off;
+    sp.row_off       = tr.a.row_off;
+    sp.st            = tr.st;
+    sp.meta          = meta;
+    sp.params_tpl    = tpl;
+    sp.dst_params    = dst_p;
+    sp.dst_couple    = dst_c;
+    sp.couple_src    = src_c;
+    sp.dst_trav      = dst_trav;
+    sp.couple_draws  = draws;
+
+    adv_sample_prep_row(sp, 0);
+
+    CHECK_EQ(tr.st[2].prompt_len, 10);
+    CHECK_EQ(tr.st[2].stop_pos, 100);
+    CHECK_EQ(tr.st[2].done, 0);
+    CHECK_EQ(draws[0].base, 4ull);
+    for (int k = 0; k < 4; ++k) {
+        CHECK_EQ(dst_p[2 + k].pos, (uint64_t)(4 + k));
+        CHECK_EQ(dst_p[2 + k].seed, tpl[0].seed);
+        CHECK_EQ(dst_trav[2 * (2 + k)],     k == 0 ? -1 : (2 + k - 1));
+        CHECK_EQ(dst_trav[2 * (2 + k) + 1], k == 0 ? 0  : (100 + k));
+    }
+    /* Rounds 0 & 1 bound with blk=2; round 2 rejected (wrong x) -> status=0; bonus row 3 -> status=0. */
+    CHECK_EQ(dst_c[2].status, 1); CHECK_EQ(dst_c[2].pos, 4ull); CHECK_EQ(dst_c[2].blk, 2);
+    CHECK_EQ(dst_c[3].status, 1); CHECK_EQ(dst_c[3].pos, 5ull); CHECK_EQ(dst_c[3].blk, 2);
+    CHECK_EQ(dst_c[4].status, 0); CHECK_EQ(dst_c[4].blk, 0);
+    CHECK_EQ(dst_c[5].status, 0); CHECK_EQ(dst_c[5].blk, 0);
+
+    /* Tree layout: root(0), child1(1->0), child2(2->0), grandchild(3->1) => depths [0,1,1,2]. */
+    tr.st[2].ntree  = 3;
+    tr.st[2].par[0] = 0; tr.st[2].par[1] = 0; tr.st[2].par[2] = 1;
+    sp.dst_couple   = nullptr;
+    adv_sample_prep_row(sp, 0);
+    CHECK_EQ(dst_p[2].pos, 4ull);
+    CHECK_EQ(dst_p[3].pos, 5ull);
+    CHECK_EQ(dst_p[4].pos, 5ull);
+    CHECK_EQ(dst_p[5].pos, 6ull);
+    CHECK_EQ(dst_trav[2 * 2], -1);
+    CHECK_EQ(dst_trav[2 * 3], 2);
+    CHECK_EQ(dst_trav[2 * 4], 2);
+    CHECK_EQ(dst_trav[2 * 5], 3);
+}
+
+TEST(burst_accept_records_steps_eog_and_stop_pos) {
+    /* 1. Multi-step GPU burst recording + EOG latching on sub-step 1 => sub-step 2 stays clamped. */
+    StepBurstRec recs[3 * Slab::kSeq]{};
+    StepSlot st[Slab::kSeq]{};
+    st[0].ctx        = 10;
+    st[0].prompt_len = 10;
+    st[0].stop_pos   = 0;
+    st[0].done       = 0;
+    st[0].tok[0]     = 50;
+    st[0].tok[1]     = 51;
+    st[0].tok[2]     = 52;
+
+    for (int sub = 0; sub < 3; ++sub) {
+        Slab s(ADV_TRUNK);
+        std::memcpy(s.st, st, sizeof st);
+        s.row(0, /*dev=*/true, /*k=*/0, /*n=*/3, /*ctx=*/30, /*card=*/0, /*rtok=*/0, /*rout=*/0, /*aux=*/2);
+        s.run();
+
+        /* Simulate verify outputs:
+         * sub=0: accept 1 draft (51), reject 52 -> bonus 60 (ctx 10 -> 12).
+         * sub=1: accept 1 draft (61), bonus EOG=2 -> latches done=1 (ctx 12 -> 14).
+         * sub=2: already done -> emits n_acc=0, done=1, ctx stays 14. */
+        s.a.mode       = ADV_ACCEPT;
+        s.a.burst_rec  = recs;
+        s.a.burst_step = sub;
+        s.a.max_slots  = Slab::kSeq;
+        s.eog[0]       = 2;
+        s.a.n_eog      = 1;
+        if (sub == 0) { s.src[0] = 51; s.src[1] = 60; s.src[2] = 99; }
+        if (sub == 1) { s.src[0] = 61; s.src[1] = 2;  s.src[2] = 99; }
+        if (sub == 2) { s.src[0] = 71; s.src[1] = 72; s.src[2] = 73; }
+        s.run();
+        std::memcpy(st, s.st, sizeof st);
+        if (sub == 0) { st[0].tok[1] = 61; st[0].tok[2] = 62; }
+    }
+    CHECK_EQ(recs[0 * Slab::kSeq + 0].n_acc, 2);
+    CHECK_EQ(recs[0 * Slab::kSeq + 0].acc,   1);
+    CHECK_EQ(recs[0 * Slab::kSeq + 0].ctx_start, 10);
+    CHECK_EQ(recs[0 * Slab::kSeq + 0].tok[0], 51);
+    CHECK_EQ(recs[0 * Slab::kSeq + 0].tok[1], 60);
+    CHECK_EQ(recs[0 * Slab::kSeq + 0].done,  0);
+
+    CHECK_EQ(recs[1 * Slab::kSeq + 0].n_acc, 2);
+    CHECK_EQ(recs[1 * Slab::kSeq + 0].acc,   1);
+    CHECK_EQ(recs[1 * Slab::kSeq + 0].ctx_start, 12);
+    CHECK_EQ(recs[1 * Slab::kSeq + 0].tok[0], 61);
+    CHECK_EQ(recs[1 * Slab::kSeq + 0].tok[1], 2);
+    CHECK_EQ(recs[1 * Slab::kSeq + 0].done,  1);
+
+    CHECK_EQ(recs[2 * Slab::kSeq + 0].n_acc, 0);
+    CHECK_EQ(recs[2 * Slab::kSeq + 0].done,  1);
+    CHECK_EQ(st[0].ctx, 14);
+    CHECK_EQ(st[0].done, 1);
+
+    /* 2. stop_pos (max_tokens) clamping: prompt_len=10, max_tokens=4 => stop_pos=13.
+     * At ctx=10 (n_out=1), 3 accepted drafts would emit 4 tokens (total 5 > 4); must clamp to
+     * acc=2 (3 tokens -> ctx=13, n_out=4) and latch done=1. */
+    std::memset(recs, 0, sizeof recs);
+    Slab cap(ADV_ACCEPT);
+    std::memset(cap.st, 0, sizeof cap.st);
+    cap.st[0].ctx        = 10;
+    cap.st[0].prompt_len = 10;
+    cap.st[0].stop_pos   = 13;
+    cap.st[0].done       = 0;
+    cap.row(0, /*dev=*/true, /*k=*/0, /*n=*/4, /*ctx=*/10, /*card=*/0, /*rtok=*/0, /*rout=*/0, /*aux=*/3);
+    cap.w[Slab::TOK + 0] = 10;
+    cap.w[Slab::TOK + 1] = 11;
+    cap.w[Slab::TOK + 2] = 12;
+    cap.w[Slab::TOK + 3] = 13;
+    cap.src[0] = 11; cap.src[1] = 12; cap.src[2] = 13; cap.src[3] = 14;
+    cap.a.burst_rec  = recs;
+    cap.a.burst_step = 0;
+    cap.a.max_slots  = Slab::kSeq;
+    cap.run();
+    CHECK_EQ(recs[0].n_acc, 3);
+    CHECK_EQ(recs[0].acc,   2);
+    CHECK_EQ(recs[0].done,  1);
+    CHECK_EQ(cap.st[0].ctx, 13);
+    CHECK_EQ(cap.st[0].done, 1);
+}
+
 RAD_TEST_MAIN()

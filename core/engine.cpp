@@ -1602,7 +1602,8 @@ void Engine::rank_loop(int index) {
                 } else {
                     if (b->n_out > 0) {
                         if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
-                        if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
+                        if (s >= 0) s = r.sampler.run_greedy(&r.ctx, r.program.logits_buf, r.tok_buf,
+                                                             draft_skip_h2d_);
                         if (s < 0) {
                             RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
                             step_status_.store(s, std::memory_order_release);
@@ -1612,6 +1613,18 @@ void Engine::rank_loop(int index) {
                         s = depth_readback_issue(draft_rb_round_, draft_rb_n_);
                         if (s < 0) step_status_.store(s, std::memory_order_release);
                     }
+                }
+            } else if (what == kIssueModelSampleAdv) {
+                s = advance_rank(index, ADV_TRUNK, 0, false, -1);
+                if (s >= 0) s = r.ctx.run_step(b);
+                if (s >= 0) s = advance_sample_prep_rank(index, ahead_draws_prepped_);
+                if (s >= 0) s = r.sampler.run_burst(&r.ctx, r.program.logits_buf, r.tok_buf, ahead_bp_);
+                if (s >= 0 && b->draft_pass == 0) tiering_dispatch(r, b->step);
+                if (s >= 0) s = advance_rank(index, ADV_ACCEPT, 0, false, -1);
+                if (s < 0) {
+                    RAD_ERR("rank %d step %d: ahead sample: %s", index, b->step,
+                            r.ctx.step_error()[0] ? r.ctx.step_error() : rad_strerror(s));
+                    step_status_.store(s, std::memory_order_release);
                 }
             } else {
                 if (what == kIssueModelAdv) {
@@ -1739,7 +1752,47 @@ int Engine::issue_ahead(const RadBatch** out) {
         if (e && *e) return std::max(0, (int)std::strtol(e, nullptr, 10));
         return 400;
     }();
-    issue_what_.store(kIssueModelAdv, std::memory_order_release);
+    ahead_sampled_ = false;
+    int issue_mode = kIssueModelAdv;
+    if (can_ahead_sample(nb)) {
+        const size_t n = (size_t)ahead_n_seq_;
+        for (auto& rk : ranks_) {
+            const bool tpl_dirty =
+                rk->ahead_tpl_cache.size() != n ||
+                std::memcmp(rk->ahead_tpl_cache.data(), ahead_tpl_host_.data(),
+                            n * sizeof(RadSampleParams)) != 0;
+            const bool meta_dirty =
+                rk->ahead_meta_cache.size() != n ||
+                std::memcmp(rk->ahead_meta_cache.data(), ahead_meta_host_.data(),
+                            n * sizeof(AdvSampleMeta)) != 0;
+            if (tpl_dirty || meta_dirty) {
+                RAD_TRY(rad_dev_set(rk->device));
+                const int wr = rk->ahead_stage_wr;
+                rk->ahead_stage_wr ^= 1;
+                if (tpl_dirty) {
+                    std::memcpy(rk->ahead_tpl_stage[wr], ahead_tpl_host_.data(),
+                                n * sizeof(RadSampleParams));
+                    RAD_TRY(rad_memcpy_async(rk->ahead_tpl_dev, rk->ahead_tpl_stage[wr],
+                                             (int64_t)(n * sizeof(RadSampleParams)),
+                                             rk->ctx.stream()));
+                    rk->ahead_tpl_cache = ahead_tpl_host_;
+                }
+                if (meta_dirty) {
+                    std::memcpy(rk->ahead_meta_stage[wr], ahead_meta_host_.data(),
+                                n * sizeof(AdvSampleMeta));
+                    RAD_TRY(rad_memcpy_async(rk->ahead_meta_dev, rk->ahead_meta_stage[wr],
+                                             (int64_t)(n * sizeof(AdvSampleMeta)),
+                                             rk->ctx.stream()));
+                    rk->ahead_meta_cache = ahead_meta_host_;
+                }
+            }
+        }
+        if (ranks_.size() > 1) RAD_TRY(rad_dev_set(ranks_[0]->device));
+        issue_mode = kIssueModelSampleAdv;
+        ahead_sampled_ = true;
+        ++ahead_sample_steps_;
+    }
+    issue_what_.store(issue_mode, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
     barrier_->arrive_and_wait(kMainSpinUs);
     barrier_->arrive_and_wait(kMainSpinUs);
@@ -1863,6 +1916,8 @@ int Engine::step_loop() {
             flex_room_tick(rad_mono_ns());
         }
         const bool issued = ahead != nullptr;
+        const bool issued_sampled = issued && ahead_sampled_;
+        ahead_sampled_ = false;
         const RadBatch* b = ahead;
         ahead = nullptr;
         /* Read before the step looks for work, so a request added after it found none still wakes
@@ -2174,6 +2229,12 @@ int Engine::step_loop() {
                 return 400;
             }();
             barrier_->arrive_and_wait(kStepSpinUs);   /* wait for them */
+        } else if (issued_sampled) {
+            /* Verify, ADV_SAMPLE_PREP, Sampler::run_burst, and ADV_ACCEPT already ran on GPU
+             * inside issue_ahead with zero CPU sampler staging or H2D uploads. */
+            bst = RAD_OK;
+            skip_next_accept_ = true;
+            skip_next_couple_upload_ = ahead_draws_prepped_;
         } else {
             /* The forward pass was issued ahead and the previous step has now committed, so the
              * sampler is staged from the correct state and its chain queued behind the running

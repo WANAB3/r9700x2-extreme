@@ -37,13 +37,34 @@ int Engine::step_state_init() {
     sched_.set_eog(eog);
     const int64_t n_slot = cfg_.max_seqs > 0 ? cfg_.max_seqs : 1;
     const int64_t slot_bytes = n_slot * (int64_t)sizeof(StepSlot);
+    ahead_sample_on_ = false;
+    if (const char* e = std::getenv("RADIANCE_AHEAD_SAMPLE"); e && std::strcmp(e, "1") == 0)
+        ahead_sample_on_ = true;
+    ahead_sampled_ = false;
+    ahead_draws_prepped_ = false;
+    skip_next_accept_ = false;
+    skip_next_couple_upload_ = false;
+    ahead_sample_steps_ = 0;
+    const int64_t tpl_bytes  = n_slot * (int64_t)sizeof(RadSampleParams);
+    const int64_t meta_bytes = n_slot * (int64_t)sizeof(AdvSampleMeta);
     for (auto& rk : ranks_) {
         RAD_TRY(rad_dev_set(rk->device));
         rk->step_slots = static_cast<StepSlot*>(rad_dev_alloc(slot_bytes, RAD_MEM_DEVICE));
         rk->n_eog = (int32_t)eog.size();
         rk->eog = static_cast<int32_t*>(
             rad_dev_alloc(std::max<int64_t>(1, (int64_t)eog.size()) * 4, RAD_MEM_DEVICE));
-        if (!rk->step_slots || !rk->eog) {
+        rk->ahead_tpl_dev  = static_cast<RadSampleParams*>(rad_dev_alloc(tpl_bytes, RAD_MEM_DEVICE));
+        rk->ahead_meta_dev = static_cast<AdvSampleMeta*>(rad_dev_alloc(meta_bytes, RAD_MEM_DEVICE));
+        for (int b = 0; b < 2; ++b) {
+            rk->ahead_tpl_stage[b]  = static_cast<RadSampleParams*>(rad_dev_alloc(tpl_bytes, RAD_MEM_HOST_PINNED));
+            rk->ahead_meta_stage[b] = static_cast<AdvSampleMeta*>(rad_dev_alloc(meta_bytes, RAD_MEM_HOST_PINNED));
+        }
+        rk->ahead_stage_wr = 0;
+        rk->ahead_tpl_cache.clear();
+        rk->ahead_meta_cache.clear();
+        if (!rk->step_slots || !rk->eog || !rk->ahead_tpl_dev || !rk->ahead_meta_dev ||
+            !rk->ahead_tpl_stage[0] || !rk->ahead_tpl_stage[1] ||
+            !rk->ahead_meta_stage[0] || !rk->ahead_meta_stage[1]) {
             RAD_ERR("step state: no device memory for %lld slot(s) on card %d",
                     (long long)n_slot, rk->device);
             return RAD_E_NOMEM;
@@ -84,6 +105,7 @@ int Engine::step_state_init() {
         /* By name in each rank's own program: handles index the program that declared them
          * (advance_all), and the draws are staged on every rank. */
         couple_draws_rank_.assign(ranks_.size(), 0);
+        couple_state_rank_.assign(ranks_.size(), 0);
         for (size_t r = 0; r < ranks_.size(); ++r) {
             const Program& pr = ranks_[r]->program;
             for (size_t i = 0; i < pr.buffers.size(); ++i) {
@@ -93,7 +115,10 @@ int Engine::step_state_init() {
                     return name.size() >= n && name.compare(name.size() - n, n, suffix) == 0;
                 };
                 if (ends("mtp_couple_draws")) couple_draws_rank_[r] = (rad_buf)i;
-                if (r == 0 && ends("mtp_couple_state")) couple_state_buf_ = (rad_buf)i;
+                if (ends("mtp_couple_state")) {
+                    couple_state_rank_[r] = (rad_buf)i;
+                    if (r == 0) couple_state_buf_ = (rad_buf)i;
+                }
             }
         }
         bool all_draws = true;
@@ -353,12 +378,27 @@ int Engine::step_state_init() {
 }
 
 void Engine::step_state_fini() {
+    if (ahead_sample_steps_ > 0)
+        RAD_INFO("ahead GPU sample-prep: %llu pipelined step(s) ran Verify+Sample+Accept on GPU "
+                 "with zero CPU sampler staging", (unsigned long long)ahead_sample_steps_);
     for (auto& rk : ranks_) {
         (void)rad_dev_set(rk->device);
         if (rk->step_slots) rad_dev_free(rk->step_slots, RAD_MEM_DEVICE);
         if (rk->eog) rad_dev_free(rk->eog, RAD_MEM_DEVICE);
+        if (rk->ahead_tpl_dev) rad_dev_free(rk->ahead_tpl_dev, RAD_MEM_DEVICE);
+        if (rk->ahead_meta_dev) rad_dev_free(rk->ahead_meta_dev, RAD_MEM_DEVICE);
+        for (int b = 0; b < 2; ++b) {
+            if (rk->ahead_tpl_stage[b]) rad_dev_free(rk->ahead_tpl_stage[b], RAD_MEM_HOST_PINNED);
+            if (rk->ahead_meta_stage[b]) rad_dev_free(rk->ahead_meta_stage[b], RAD_MEM_HOST_PINNED);
+            rk->ahead_tpl_stage[b] = nullptr;
+            rk->ahead_meta_stage[b] = nullptr;
+        }
         rk->step_slots = nullptr;
         rk->eog = nullptr;
+        rk->ahead_tpl_dev = nullptr;
+        rk->ahead_meta_dev = nullptr;
+        rk->ahead_tpl_cache.clear();
+        rk->ahead_meta_cache.clear();
     }
     if (slots_host_) rad_dev_free(slots_host_, RAD_MEM_HOST_PINNED);
     slots_host_ = nullptr;
@@ -472,6 +512,174 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
     for (size_t i = 0; i < ranks_.size(); ++i)
         RAD_TRY(advance_rank((int)i, mode, round, from_proposal, rows));
     return RAD_OK;
+}
+
+bool Engine::can_ahead_sample(const RadBatch* nb) {
+    if (!ahead_sample_on_ || !nb || !sched_.next_open()) return false;
+    if (embedding_ || cfg_.kld() || cfg_.calib() || !score_rows_.empty() || !think_exit_rows_.empty())
+        return false;
+    if (cvec_.is_cast() || serial_tree_used_) return false;
+    if (block_drafting()) return false;
+    if (serial_drafting() && serial_done_ <= 0) return false;
+    static const bool has_verify_tol = [] {
+        const char* e = std::getenv("RADIANCE_VERIFY_TOL");
+        return e && std::atof(e) > 0.0;
+    }();
+    if (has_verify_tol) return false;
+
+    const StepPlan& pn = sched_.plan_next();
+    if (pn.e.empty() || pn.spec_is_tree) return false;
+    const int n_seq = (int)pn.e.size();
+    if (n_seq > (int)(cfg_.max_seqs > 0 ? cfg_.max_seqs : 1)) return false;
+
+    const Sampler& s0 = ranks_[0]->sampler;
+    const bool vp = s0.is_vocab_parallel();
+    Sampler::BurstPlan bp{};
+    ahead_tpl_host_.resize((size_t)n_seq);
+    ahead_meta_host_.resize((size_t)n_seq);
+    ahead_draws_seq_.clear();
+    ahead_draws_card_.clear();
+
+    bool all_draws_match = mtp_couple_ && serial_rows_ == n_seq && couple_draw_stage_ != nullptr;
+    for (int i = 0; i < n_seq; ++i) {
+        const StepEntry& e = pn.e[(size_t)i];
+        if (!e.produces_token || !e.req || e.card < 0 || e.card >= cfg_.max_seqs) return false;
+        const Request& r = *e.req;
+        const SamplingParams& sp = r.sp;
+        if (!s0.has_request(r.id)) return false;
+        if (!sp.grammar.empty() || sp.grammar_program || sp.n_probs >= 0 || !sp.suppress_tokens.empty()) return false;
+        if (sp.rep_penalty != 1.0f || sp.freq_penalty != 0.0f || sp.pres_penalty != 0.0f) return false;
+        if (sp.dry_multiplier != 0.0f || sp.ngram_ban_n > 0) return false;
+        if (sp.temp_last && !sp.greedy() && sp.temp != 1.0f) return false;
+        if (sp.thinking_min_tokens > 0) return false;
+        if (sp.thinking_budget >= 0) {
+            const int64_t margin = 2 * (1 + std::max<int>(cfg_.n_spec, 1));
+            if ((int64_t)r.output.size() + margin >= sp.thinking_budget) return false;
+        }
+        if (r.draft_suffix || r.draft_ngram) return false;
+
+        int32_t di = -1;
+        if (mtp_couple_ && serial_drafting()) {
+            for (int j = 0; j < serial_rows_; ++j) {
+                if (serial_row_[(size_t)j].seq == e.seq && serial_row_[(size_t)j].card == e.card) {
+                    di = j;
+                    break;
+                }
+            }
+            if (!sp.greedy() && e.n_spec > 0 && di < 0) return false;
+            if (all_draws_match) {
+                if (di != i) {
+                    all_draws_match = false;
+                } else {
+                    const RadMtpCoupleDraw& prev = couple_draw_stage_[i];
+                    const uint32_t want_mode = sp.greedy() ? 0u : 1u;
+                    if (prev.seq != e.seq || prev.card != e.card || prev.seed != sp.seed ||
+                        prev.mode != want_mode)
+                        all_draws_match = false;
+                }
+            }
+        } else {
+            all_draws_match = false;
+        }
+
+        RadSampleParams p{};
+        std::memset(&p, 0, sizeof p);
+        p.seed              = sp.seed;
+        p.temp              = sp.temp;
+        p.top_p             = sp.top_p;
+        p.min_p             = sp.min_p;
+        p.typical_p         = sp.typical_p;
+        p.rep_penalty       = sp.rep_penalty;
+        p.freq_penalty      = sp.freq_penalty;
+        p.pres_penalty      = sp.pres_penalty;
+        p.xtc_probability   = sp.xtc_probability;
+        p.xtc_threshold     = sp.xtc_threshold;
+        p.dry_multiplier    = sp.dry_multiplier;
+        p.dry_base          = sp.dry_base;
+        p.top_k             = sp.top_k;
+        p.penalty_last_n    = sp.penalty_last_n;
+        p.dry_allowed_length = sp.dry_allowed_length;
+        p.dry_penalty_last_n = sp.dry_penalty_last_n;
+        p.mask_row          = -1;
+        if (sp.greedy()) {
+            if (vp) p.top_k = 1;
+            else    p.flags |= RAD_SP_GREEDY;
+        }
+        if (sp.xtc_probability > 0.0f) p.flags |= RAD_SP_XTC;
+        ahead_tpl_host_[(size_t)i] = p;
+
+        AdvSampleMeta m{};
+        m.prompt_len = (int32_t)r.prompt.size();
+        m.stop_pos   = (r.max_tokens > 0) ? (int32_t)(r.prompt.size() + r.max_tokens - 1) : 0;
+        m.draft_idx  = di;
+        m.init_slot  = 0;
+        ahead_meta_host_[(size_t)i] = m;
+
+        bp.n_rows += 1 + e.n_spec;
+        if (p.flags & RAD_SP_GREEDY) {
+            bp.any_greedy = true;
+        } else {
+            bp.any_chain = true;
+            bp.any_temp |= (p.temp > 0.0f && p.temp != 1.0f);
+            if (p.top_k != 1) {
+                bp.any_topp |= (p.top_p > 0.0f && p.top_p < 1.0f);
+                bp.any_minp |= (p.min_p > 0.0f);
+                bp.any_typ  |= (p.typical_p > 0.0f && p.typical_p < 1.0f);
+                bp.any_xtc  |= (p.flags & RAD_SP_XTC) != 0;
+            }
+            if (mtp_couple_ && s0.couple_on() && e.n_spec > 0 && di >= 0) {
+                bp.any_couple = true;
+                bp.any_trav  |= s0.trav_on();
+            }
+        }
+    }
+    if (bp.n_rows <= 0) return false;
+    if (bp.any_couple) {
+        if (!couple_evidence_) return false;
+        if (couple_state_rank_.size() != ranks_.size()) return false;
+        for (size_t r = 0; r < ranks_.size(); ++r)
+            if (!couple_state_rank_[r]) return false;
+    }
+    ahead_bp_ = bp;
+    ahead_n_seq_ = n_seq;
+    ahead_draws_prepped_ = all_draws_match;
+    if (all_draws_match) {
+        ahead_draws_seq_.resize((size_t)n_seq);
+        ahead_draws_card_.resize((size_t)n_seq);
+        for (int i = 0; i < n_seq; ++i) {
+            ahead_draws_seq_[(size_t)i]  = pn.e[(size_t)i].seq;
+            ahead_draws_card_[(size_t)i] = pn.e[(size_t)i].card;
+        }
+    }
+    return true;
+}
+
+int Engine::advance_sample_prep_rank(int rank, bool update_draws) {
+    Rank& rk = *ranks_[(size_t)rank];
+    const AdvanceArgs a = sched_.advance_args(rank);
+    SamplePrepArgs sp{};
+    sp.n_seq         = ahead_n_seq_;
+    sp.row_pitch     = a.row_pitch;
+    sp.couple_stride = (int32_t)couple_rows_;
+    sp.couple_blk    = cfg_.draft_verify_block ? 1 : 0;
+    sp.update_draws  = update_draws ? 1 : 0;
+    sp.n_vocab       = meta_.n_vocab;
+    sp.slab          = a.slab;
+    sp.sid_off       = a.sid_off;
+    sp.row_off       = a.row_off;
+    sp.st            = rk.step_slots;
+    sp.meta          = rk.ahead_meta_dev;
+    sp.params_tpl    = rk.ahead_tpl_dev;
+    sp.dst_params    = rk.sampler.dev_params(&rk.ctx);
+    if (ahead_bp_.any_couple) {
+        sp.dst_couple = rk.sampler.dev_couple(&rk.ctx);
+        sp.couple_src = rk.ctx.buf_ptr(couple_state_rank_[(size_t)rank]);
+        if (ahead_bp_.any_trav) sp.dst_trav = rk.sampler.dev_trav(&rk.ctx);
+    }
+    if (update_draws && (size_t)rank < couple_draws_rank_.size() && couple_draws_rank_[(size_t)rank])
+        sp.couple_draws = rk.ctx.buf_ptr(couple_draws_rank_[(size_t)rank]);
+    if (!sp.dst_params || !sp.st || !sp.slab) return RAD_E_STATE;
+    return step_sample_prep(sp, rk.ctx.stream());
 }
 
 /* ADV_COMPACT on every rank, against the scheduler's latest build (the tree step just accepted):
@@ -896,14 +1104,18 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     serial_graft_base_d_ = 0;
     serial_graft_u_ = -1;
     serial_graft_st_u_ = {};
+    const bool skip_accept = skip_next_accept_;
+    const bool skip_couple_up = skip_next_couple_upload_;
+    skip_next_accept_ = false;
+    skip_next_couple_upload_ = false;
     const bool history_only = drafter_.kind == RAD_DRAFT_HISTORY;
     /* A step issued ahead continues from the card's acceptance, so run it even without drafts. */
     if (!serial_drafting() && !history_only) {
-        if (pipelining_) RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
+        if (pipelining_ && !skip_accept) RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
         return RAD_OK;
     }
 
-    RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
+    if (!skip_accept) RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
     if (tree_ && sched_.plan().spec_is_tree) RAD_TRY(tree_compact(-1));
     RAD_TRY(collect_issue(so, /*fence=*/true));
 
@@ -922,8 +1134,29 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     if (rounds <= 0) return RAD_OK;
     serial_rounds_ = rounds;
     serial_rows_   = n;
-    /* Before any serial pass reads a draw; round 1 is the history pass below. */
-    if (mtp_couple_ && n > 0) RAD_TRY(stage_couple_draws(serial_row_.data(), n));
+    /* Before any serial pass reads a draw; round 1 is the history pass below. When
+     * ADV_SAMPLE_PREP already updated couple_draws[i].base directly on GPU, only refresh the
+     * host-side couple_draw_stage_ / couple_by_card_ mirrors (zero GPU syncs, zero H2D copies). */
+    if (mtp_couple_ && n > 0) {
+        bool draws_prepped = skip_couple_up && n == (int)ahead_draws_seq_.size();
+        for (int i = 0; draws_prepped && i < n; ++i)
+            if (serial_row_[(size_t)i].seq != ahead_draws_seq_[(size_t)i] ||
+                serial_row_[(size_t)i].card != ahead_draws_card_[(size_t)i])
+                draws_prepped = false;
+        if (draws_prepped) {
+            std::string why;
+            const int stg = mtp_couple_plan_stage(sched_.plan(),
+                                                  (int)(cfg_.max_seqs > 0 ? cfg_.max_seqs : 1),
+                                                  serial_row_.data(), n, &couple_by_card_,
+                                                  couple_draw_stage_, &why);
+            if (stg < 0) {
+                RAD_ERR("MTP coupled (prepped): %s", why.c_str());
+                return stg;
+            }
+        } else {
+            RAD_TRY(stage_couple_draws(serial_row_.data(), n));
+        }
+    }
 
     /* RADIANCE_DEBUG_STAGE: running means of a draft pass's host time: batch + advance, greedy
      * sampler chain, barrier release and issue. They cost the step nothing until their sum exceeds
@@ -960,6 +1193,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     draft_burst_.store(n > 0, std::memory_order_release);
 
     /* Pass 0, then rounds 2..rounds: round 1 has no pass of its own. */
+    int prev_greedy_n = -1;
     for (int rd = 0; rd <= rounds; rd += rd == 0 ? 2 : 1) {
         if (rd > 0 && n <= 0) break;
         /* The adaptive chain: round rd runs only for a row whose confidence up to round
@@ -1009,6 +1243,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         draft_from_prop_ = rd > 0;
         draft_adv_rows_  = -1;
         draft_greedy_n_  = drafter_.proposal ? 0 : drafted;
+        draft_skip_h2d_  = (rd >= 2 && draft_greedy_n_ > 0 && draft_greedy_n_ == prev_greedy_n);
+        if (draft_greedy_n_ > 0) prev_greedy_n = draft_greedy_n_;
         draft_rb_round_  = want_rb ? done_this : 0;
         draft_rb_n_      = n;
 

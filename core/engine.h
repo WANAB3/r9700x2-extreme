@@ -722,7 +722,8 @@ private:
      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
      * release must set it; a stale value would make a draft pass issue only its sampler. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueDraftPass = 3, kIssueModelAdv = 4 };
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueDraftPass = 3,
+           kIssueModelAdv = 4, kIssueModelSampleAdv = 5 };
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<bool>             draft_burst_{false};
     int                           draft_adv_mode_ = 0;
@@ -730,8 +731,26 @@ private:
     bool                          draft_from_prop_ = false;
     int                           draft_adv_rows_ = -1;
     int                           draft_greedy_n_ = 0;
+    bool                          draft_skip_h2d_ = false;
     int                           draft_rb_round_ = 0;
     int                           draft_rb_n_ = 0;
+    /* GPU-autonomous ahead sampling (RADIANCE_AHEAD_SAMPLE=1, opt-in): inside issue_ahead,
+     * chains ADV_TRUNK -> Verify -> ADV_SAMPLE_PREP -> Sampler::run_burst -> ADV_ACCEPT on GPU
+     * without CPU sampler staging, kIssueSampler barrier, or sampler/couple H2D uploads. */
+    bool                          ahead_sample_on_ = false;
+    bool                          ahead_sampled_ = false;
+    bool                          ahead_draws_prepped_ = false;
+    bool                          skip_next_accept_ = false;
+    bool                          skip_next_couple_upload_ = false;
+    SamplerBurstPlan              ahead_bp_{};
+    std::vector<RadSampleParams>  ahead_tpl_host_;
+    std::vector<AdvSampleMeta>    ahead_meta_host_;
+    std::vector<uint64_t>         ahead_draws_seq_;
+    std::vector<int32_t>          ahead_draws_card_;
+    int                           ahead_n_seq_ = 0;
+    uint64_t                      ahead_sample_steps_ = 0;
+    bool                          can_ahead_sample(const RadBatch* nb);
+    int                           advance_sample_prep_rank(int rank, bool update_draws);
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
     /* Set only by the stepper thread (after step/gen_loop finishes or in fail_loop) right before
@@ -1035,6 +1054,7 @@ private:
      * reads the states back once, then binds each to the verify row it will be coupled at. */
     bool     mtp_couple_ = false;
     rad_buf  couple_state_buf_ = 0;                    /* rank 0's state plane */
+    std::vector<rad_buf> couple_state_rank_;           /* the state plane, by rank */
     std::vector<rad_buf> couple_draws_rank_;           /* the draws plane, by rank */
     int64_t  couple_rows_ = 0;                       /* the state plane's rows per round */
     RadMtpCoupleDraw*  couple_draw_stage_ = nullptr;   /* pinned [max_seqs] */

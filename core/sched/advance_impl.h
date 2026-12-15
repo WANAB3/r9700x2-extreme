@@ -6,6 +6,8 @@
  */
 #pragma once
 #include "advance.h"
+#include "rad_sample.h"
+#include "rad_spechub.h"
 
 #if defined(__HIPCC__)
 #define RAD_ADV_FN __host__ __device__ inline
@@ -174,6 +176,27 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
     switch (a.mode) {
     case ADV_ACCEPT: {
         const int32_t* y = a.src + rout;
+        const int32_t ctx_start = ctx[i] + (rtok - k);
+        if (!rows[i]) {
+            /* Host-staged step (prefill or fresh decode): clear any latched burst-done flag. */
+            S.done = 0;
+        }
+        if (a.burst_rec && S.done) {
+            /* Already latched done on an earlier sub-step of this GPU burst: emit an empty
+             * record and keep S.ctx / S.head clamped so remaining sub-steps stay in-bounds. */
+            if (slot >= 0 && slot < a.max_slots) {
+                StepBurstRec& rec = a.burst_rec[(int64_t)a.burst_step * a.max_slots + slot];
+                rec.n_acc     = 0;
+                rec.acc       = 0;
+                rec.ctx_start = S.ctx;
+                rec.done      = 1;
+            }
+            S.acc   = 0;
+            S.n_acc = 1;
+            S.npath = 0;
+            return;
+        }
+        S.ctx_prev = ctx_start;
         /* A tree verify, which the trunk's spec_parent row says (its first entry is -1, the root,
          * whoever staged it: ADV_TRUNK for a card row, the builder for a host row): accept_tree's
          * rule. From the bonus token, follow the first child (lowest node index) whose token is
@@ -181,6 +204,7 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
          * end-of-generation cut over the tokens that walk emits. */
         const int32_t* tp = a.parent_off >= 0 ? adv_i32(a, a.parent_off) + rtok : nullptr;
         const bool is_tree = (tp && aux > 0 && tp[0] == -1);
+        bool hit_done = false;
         if (is_tree) {
             const int32_t* d = tok + rtok;          /* node j's token is d[j], 1 <= j <= aux */
             const int32_t a0 = rtok - k;            /* parents count rows from the sequence's first */
@@ -194,8 +218,13 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
                 cur = nxt;
             }
             for (int32_t t = 0; t <= acc; ++t)
-                if (adv_is_eog(a, y[t == 0 ? 0 : S.path[t - 1]])) { acc = t; break; }
-            const int32_t head = ctx[i] + (rtok - k) + acc;
+                if (adv_is_eog(a, y[t == 0 ? 0 : S.path[t - 1]])) { acc = t; hit_done = true; break; }
+            if (a.burst_rec && S.stop_pos > 0 && ctx_start + 1 + acc >= S.stop_pos) {
+                const int32_t lim = S.stop_pos - ctx_start - 1;
+                if (lim < acc) acc = lim < 0 ? 0 : lim;
+                hit_done = true;
+            }
+            const int32_t head = ctx_start + acc;
             S.acc = acc;
             S.head = head;
             S.ctx = head + 1;
@@ -203,6 +232,18 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
             S.tok[0] = y[acc == 0 ? 0 : S.path[acc - 1]];
             S.hrow = rtok + (acc == 0 ? 0 : S.path[acc - 1]);   /* rows are nodes, in order */
             S.npath = acc;
+            if (a.burst_rec) {
+                if (hit_done) S.done = 1;
+                if (slot >= 0 && slot < a.max_slots) {
+                    StepBurstRec& rec = a.burst_rec[(int64_t)a.burst_step * a.max_slots + slot];
+                    for (int32_t t = 0; t <= acc && t <= RAD_SCHED_MAX_SPEC; ++t)
+                        rec.tok[t] = y[t == 0 ? 0 : S.path[t - 1]];
+                    rec.n_acc     = acc + 1;
+                    rec.acc       = acc;
+                    rec.ctx_start = ctx_start;
+                    rec.done      = S.done;
+                }
+            }
         } else {
             /* accept_greedy's rule, then collect_step's end-of-generation cut: a draft is accepted
              * while it equals the target's pick at its position, and the run stops at an
@@ -211,8 +252,13 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
             int32_t acc = 0;
             while (acc < aux && d[acc] == y[acc]) ++acc;
             for (int32_t j = 0; j <= acc; ++j)
-                if (adv_is_eog(a, y[j])) { acc = j; break; }
-            const int32_t head = ctx[i] + (rtok - k) + acc;
+                if (adv_is_eog(a, y[j])) { acc = j; hit_done = true; break; }
+            if (a.burst_rec && S.stop_pos > 0 && ctx_start + 1 + acc >= S.stop_pos) {
+                const int32_t lim = S.stop_pos - ctx_start - 1;
+                if (lim < acc) acc = lim < 0 ? 0 : lim;
+                hit_done = true;
+            }
+            const int32_t head = ctx_start + acc;
             S.acc = acc;
             S.head = head;
             S.hrow = rtok + acc;
@@ -220,6 +266,18 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
             S.n_acc = acc + 1;
             S.tok[0] = y[acc];
             S.npath = 0;
+            if (a.burst_rec) {
+                if (hit_done) S.done = 1;
+                if (slot >= 0 && slot < a.max_slots) {
+                    StepBurstRec& rec = a.burst_rec[(int64_t)a.burst_step * a.max_slots + slot];
+                    for (int32_t j = 0; j <= acc && j <= RAD_SCHED_MAX_SPEC; ++j)
+                        rec.tok[j] = y[j];
+                    rec.n_acc     = acc + 1;
+                    rec.acc       = acc;
+                    rec.ctx_start = ctx_start;
+                    rec.done      = S.done;
+                }
+            }
         }
         if (a.cvec_init_off >= 0) {
             if (!rows[i]) {
@@ -561,6 +619,98 @@ RAD_ADV_FN int adv_compact_items(const AdvanceArgs& a) {
     int n = 0;
     for (int q = 0; q < a.n_pool; ++q) n += a.pool[q].n_layers * a.pool[q].n_head;
     return n;
+}
+
+/* GPU-side sampler & coupled-draw preparation (ADV_SAMPLE_PREP): writes DeviceSampleParams,
+ * RadMtpCoupleState, traversal links, and optionally the next draft's RadMtpCoupleDraw::base
+ * directly from StepSlot + mtp_couple_state with zero CPU involvement and zero H2D uploads. */
+RAD_ADV_FN void adv_sample_prep_row(const SamplePrepArgs& a, int i) {
+    if (!a.slab || !a.st || !a.meta || !a.params_tpl || !a.dst_params) return;
+    const int32_t* rows = reinterpret_cast<const int32_t*>(a.slab + a.row_off);
+    const int32_t  rout = rows[2 * a.row_pitch + i];
+    const int32_t  aux  = rows[3 * a.row_pitch + i];
+    if (rout < 0) return;
+
+    const int32_t slot = reinterpret_cast<const int32_t*>(a.slab + a.sid_off)[i];
+    StepSlot& S = a.st[slot];
+    const AdvSampleMeta& m = a.meta[i];
+    S.prompt_len = m.prompt_len;
+    S.stop_pos   = m.stop_pos;
+    if (m.init_slot) S.done = 0;
+
+    int64_t n_out = (int64_t)S.ctx - (int64_t)m.prompt_len + 1;
+    if (n_out < 0) n_out = 0;
+
+    const int32_t n_spec = aux < 0 ? 0 : (aux > RAD_SCHED_MAX_SPEC ? RAD_SCHED_MAX_SPEC : aux);
+    const bool is_tree = (n_spec > 0 && S.ntree >= n_spec);
+    int32_t depth[1 + RAD_SCHED_MAX_SPEC];
+    depth[0] = 0;
+    for (int32_t k = 1; k <= n_spec; ++k) {
+        int32_t pk = k - 1;
+        if (is_tree) {
+            const int32_t pj = S.par[k - 1];
+            pk = (pj >= 0 && pj < k) ? pj : 0;
+        }
+        depth[k] = depth[pk] + 1;
+    }
+
+    const RadSampleParams tpl = reinterpret_cast<const RadSampleParams*>(a.params_tpl)[i];
+    RadSampleParams* dst_p = reinterpret_cast<RadSampleParams*>(a.dst_params);
+    RadMtpCoupleState* dst_c = reinterpret_cast<RadMtpCoupleState*>(a.dst_couple);
+    const RadMtpCoupleState* src_c = reinterpret_cast<const RadMtpCoupleState*>(a.couple_src);
+
+    int32_t blk_len = 0;
+    bool blk_open = (a.couple_blk != 0 && !is_tree);
+    for (int32_t k = 0; k <= n_spec; ++k) {
+        const int32_t row = rout + k;
+        RadSampleParams p = tpl;
+        p.pos = (uint64_t)(n_out + depth[k]);
+        dst_p[row] = p;
+
+        if (a.dst_trav) {
+            int32_t pk = -1;
+            if (k > 0) {
+                pk = k - 1;
+                if (is_tree) {
+                    const int32_t pj = S.par[k - 1];
+                    if (pj >= 0 && pj < k) pk = pj;
+                }
+            }
+            a.dst_trav[2 * row]     = pk < 0 ? -1 : (rout + pk);
+            a.dst_trav[2 * row + 1] = k > 0 ? S.tok[k] : 0;
+        }
+
+        if (dst_c) {
+            RadMtpCoupleState zero{};
+            dst_c[row] = zero;
+            bool bound = false;
+            if (src_c && m.draft_idx >= 0 && k < n_spec && !is_tree && !S.done &&
+                !(tpl.flags & RAD_SP_GREEDY)) {
+                const RadMtpCoupleState& c = src_c[(int64_t)k * a.couple_stride + m.draft_idx];
+                if (c.status == 1 && c.draw.seed == tpl.seed && c.draw.card == slot &&
+                    c.round == k + 1 && c.x == S.tok[1 + k] &&
+                    rad_mtp_couple_state_valid(c, a.n_vocab)) {
+                    dst_c[row] = c;
+                    dst_c[row].pos  = rad_mtp_couple_verify_pos((uint64_t)n_out, k + 1);
+                    dst_c[row].blk  = 0;
+                    dst_c[row].pad_ = 0;
+                    bound = true;
+                }
+            }
+            if (blk_open) {
+                if (bound && k == blk_len) ++blk_len;
+                else blk_open = false;
+            }
+        }
+    }
+    if (dst_c && a.couple_blk && !is_tree && blk_len > 0) {
+        for (int32_t k = 0; k < blk_len; ++k) dst_c[rout + k].blk = blk_len;
+    }
+
+    if (a.update_draws && a.couple_draws && m.draft_idx >= 0) {
+        RadMtpCoupleDraw* draws = reinterpret_cast<RadMtpCoupleDraw*>(a.couple_draws);
+        draws[m.draft_idx].base = (uint64_t)n_out;
+    }
 }
 
 }  /* namespace rad */

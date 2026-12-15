@@ -16,6 +16,10 @@ extern "C" int rad_dev_chain_enabled(void);   /* core/device/device.h */
 namespace {
 
 constexpr int kThreads = 64;
+static_assert(sizeof(rad::AdvanceArgs) <= 768,
+              "AdvanceArgs must fit inside AQL kKargMax (768 B) for chained launches");
+static_assert(sizeof(rad::SamplePrepArgs) <= 768,
+              "SamplePrepArgs must fit inside AQL kKargMax (768 B) for chained launches");
 
 __global__ __launch_bounds__(kThreads) void rad_step_advance(rad::AdvanceArgs a) {
     const int i = (int)(blockIdx.x * kThreads + threadIdx.x);
@@ -27,6 +31,18 @@ __global__ __launch_bounds__(kThreads) void r4dchain_step_advance(rad::AdvanceAr
     rad_chain_wait();
     const int i = (int)(blockIdx.x * kThreads + threadIdx.x);
     if (i < a.n_seq) rad::adv_row(a, i);
+    rad_chain_done();
+}
+
+__global__ __launch_bounds__(kThreads) void rad_step_sample_prep(rad::SamplePrepArgs a) {
+    const int i = (int)(blockIdx.x * kThreads + threadIdx.x);
+    if (i < a.n_seq) rad::adv_sample_prep_row(a, i);
+}
+
+__global__ __launch_bounds__(kThreads) void r4dchain_step_sample_prep(rad::SamplePrepArgs a) {
+    rad_chain_wait();
+    const int i = (int)(blockIdx.x * kThreads + threadIdx.x);
+    if (i < a.n_seq) rad::adv_sample_prep_row(a, i);
     rad_chain_done();
 }
 
@@ -171,6 +187,18 @@ extern "C" int rad_step_advance_launch(const rad::AdvanceArgs* args, void* strea
                            *args);
     else
         hipLaunchKernelGGL(r4dchain_step_advance, dim3(blocks), dim3(kThreads), 0,
+                           (hipStream_t)stream, *args);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_step_sample_prep_launch(const rad::SamplePrepArgs* args, void* stream) {
+    if (!args || args->n_seq <= 0) return 0;
+    const unsigned blocks = (unsigned)((args->n_seq + kThreads - 1) / kThreads);
+    if (!rad_dev_chain_enabled())
+        hipLaunchKernelGGL(rad_step_sample_prep, dim3(blocks), dim3(kThreads), 0,
+                           (hipStream_t)stream, *args);
+    else
+        hipLaunchKernelGGL(r4dchain_step_sample_prep, dim3(blocks), dim3(kThreads), 0,
                            (hipStream_t)stream, *args);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
