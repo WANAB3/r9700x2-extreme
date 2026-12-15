@@ -180,12 +180,11 @@ __device__ __forceinline__ v8f iq2w_tile(const uint8_t* __restrict__ row,
         for (int i = 0; i < 4; ++i) own[i] = wv[i];
         const float d = h2f(dv);
         if (b + kw < nb) load(b + kw);
-        u2 rcv[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) { rcv[i].x = swap16(own[i].x); rcv[i].y = swap16(own[i].y); }
-#pragma unroll
+#pragma unroll 2
         for (int u = 0; u < 8; ++u) {
-            const u2 au = ((u >> 2) == h) ? own[u & 3] : rcv[u & 3];
+            const u2 ow = own[u & 3];
+            const u2 sw = { swap16(ow.x), swap16(ow.y) };
+            const u2 au = ((u >> 2) == h) ? ow : sw;
             const float db = d * (0.5f + (float)(au.y >> 28)) * 0.25f;
             v8f dd;
 #pragma unroll
@@ -222,14 +221,21 @@ __device__ __forceinline__ int iq2w_kw(int K) {
     return nb >= 8 ? 8 : nb >= 4 ? 4 : nb >= 2 ? 2 : 1;
 }
 /* The tile's kw partials summed in a fixed order, row r < M written to yrow(r)[n0 + column]. */
-template <typename OT, typename F>
-__device__ __forceinline__ void tile_out(float (*sP)[16][16], const v8f& acc, int wave, int kw, int c, int h,
+template <typename OT, int SR = 16, typename F>
+__device__ __forceinline__ void tile_out(float (*sP)[SR][16], const v8f& acc, int wave, int kw, int c, int h,
                                          int M, F&& yrow, int n0, bool live) {
+    if constexpr (SR == 8) {
+        if (h == 0) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[j];
+            for (int j = 0; j < 8; ++j) sP[wave][j][c] = acc[j];
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[j];
+    }
     __syncthreads();
     const int w0 = wave - wave % kw, ln = (int)threadIdx.x - w0 * 32;   /* this tile's waves, my index */
-    for (int e = ln; e < 256 && live; e += kw * 32) {
+    for (int e = ln; e < SR * 16 && live; e += kw * 32) {
         const int r = e >> 4, cc = e & 15;
         if (r >= M) continue;
         float sum = 0.f;
@@ -347,13 +353,14 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_kernel(const uint8_t* __rest
  * sign words (iq2w_tile's SA). The host keeps the walking kernel when a block's passes could
  * outgrow the list. */
 constexpr int kGwListMax = 320;
-template <class CH>
+template <class CH, bool M8 = false>
 __global__ __launch_bounds__(KW * 32) void iq2w_moe_sa_kernel(const uint8_t* __restrict__ W,
         const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
         long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
         int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
     if (CH::on) r4d_chain_wait();
-    __shared__ float sP[2][KW][16][16];
+    constexpr int SR = M8 ? 8 : 16;
+    __shared__ float sP[2][KW][SR][16];
     __shared__ unsigned s_has[kGwNe / 32];
     __shared__ int s_pass[kGwListMax];
     __shared__ int s_np;
@@ -388,8 +395,8 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_sa_kernel(const uint8_t* __r
                 int r0 = off[e], r1 = off[e + 1];
                 r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
                 r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
-                for (int p0 = r0; p0 < r1 && np < kGwListMax; p0 += 16)
-                    s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < 16 ? r1 - p0 : 16) - 1) << 20);
+                for (int p0 = r0; p0 < r1 && np < kGwListMax; p0 += SR)
+                    s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < SR ? r1 - p0 : SR) - 1) << 20);
             }
         s_np = np;
     }
@@ -409,8 +416,8 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_sa_kernel(const uint8_t* __r
             else dead = true;
         }
         const v8f acc = iq2w_tile<8, true, true>(row, xr, K, wave % kw, kw, h, dead);
-        tile_out<__hip_bfloat16>(sP[q & 1], acc, wave, kw, c, h, Mp,
-                                 [&](int r) { return y + (size_t)(p0 + r) * y_ld; }, n0, live);
+        tile_out<__hip_bfloat16, SR>(sP[q & 1], acc, wave, kw, c, h, Mp,
+                                     [&](int r) { return y + (size_t)(p0 + r) * y_ld; }, n0, live);
     }
     /* Zero dropped / remote-EP slots outside [off[0], off[ne]) so stale arena values never leak. */
     if (blockIdx.y == 0 && live && (wave % kw) == 0 && h == 0) {
@@ -693,7 +700,8 @@ __global__ __launch_bounds__(KW * 32) void q6w_kernel(const uint8_t* __restrict_
         const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
     static_assert(MT == 1, "one 16-row token tile a launch");
     if (CH::on) r4d_chain_wait();
-    __shared__ float sP[KW][16][16];
+    constexpr int SR = (MR <= 6) ? 8 : 16;
+    __shared__ float sP[KW][SR][16];
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
     const int c = lane & 15, h = lane >> 4;
@@ -723,7 +731,7 @@ __global__ __launch_bounds__(KW * 32) void q6w_kernel(const uint8_t* __restrict_
         const u2 c_qh0 = qh0, c_qh1 = qh1, c_sc = scv;
         const float d = h2f(dv);
         if (q + KW < nh) Q6W_LOAD(q + KW);
-#pragma unroll
+#pragma unroll 2
         for (int g = 0; g < 4; ++g) {
             const unsigned scw = (g < 2) ? c_sc.x : c_sc.y;
 #pragma unroll
@@ -747,10 +755,17 @@ __global__ __launch_bounds__(KW * 32) void q6w_kernel(const uint8_t* __restrict_
         }
     }
 #undef Q6W_LOAD
+    if constexpr (SR == 8) {
+        if (h == 0) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[j];
+            for (int j = 0; j < MR; ++j) sP[wave][j][c] = acc[j];
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[j];
+    }
     __syncthreads();
-    for (int e = threadIdx.x; e < 256; e += KW * 32) {
+    for (int e = threadIdx.x; e < SR * 16; e += KW * 32) {
         const int r = (e >> 4) & 15, cc = e & 15;
         if (r >= M) continue;
         float sum = 0.f;
@@ -770,7 +785,8 @@ __global__ __launch_bounds__(KW * 32) void q5w_kernel(const uint8_t* __restrict_
         const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
     static_assert(MT == 1, "one 16-row token tile a launch");
     if (CH::on) r4d_chain_wait();
-    __shared__ float sP[KW][16][16];
+    constexpr int SR = (MR <= 6) ? 8 : 16;
+    __shared__ float sP[KW][SR][16];
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
     const int c = lane & 15, h = lane >> 4;
@@ -802,7 +818,7 @@ __global__ __launch_bounds__(KW * 32) void q5w_kernel(const uint8_t* __restrict_
         const int H = q & 1;
         const float d = h2f(c_hd.x & 0xffffu), dmin = h2f(c_hd.x >> 16);
         if (q + KW < nh) Q5W_LOAD(q + KW);
-#pragma unroll
+#pragma unroll 2
         for (int G = 0; G < 4; ++G) {
             const int JL = G >> 1, HI = G & 1;
             const unsigned qa = (c_hd.y >> (8 * G)) & 0xffu;
@@ -832,10 +848,17 @@ __global__ __launch_bounds__(KW * 32) void q5w_kernel(const uint8_t* __restrict_
         }
     }
 #undef Q5W_LOAD
+    if constexpr (SR == 8) {
+        if (h == 0) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[j];
+            for (int j = 0; j < MR; ++j) sP[wave][j][c] = acc[j];
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[j];
+    }
     __syncthreads();
-    for (int e = threadIdx.x; e < 256; e += KW * 32) {
+    for (int e = threadIdx.x; e < SR * 16; e += KW * 32) {
         const int r = (e >> 4) & 15, cc = e & 15;
         if (r >= M) continue;
         float sum = 0.f;
@@ -862,8 +885,8 @@ int launch(int ty, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y, 
         int rc;
 #define GW_L(KER, MR) R4D_EMIT(s, (KER<1, MR, OT, CH>), g, b, 0, w, xp, x_ld, yp, y_ld, Mp, N, K)
         if (ty == 1)      rc = Mp == 1 ? GW_L(iq2w_kernel, 1) : Mp <= 2 ? GW_L(iq2w_kernel, 2) : Mp <= 4 ? GW_L(iq2w_kernel, 4) : GW_L(iq2w_kernel, 8);
-        else if (ty == 2) rc = Mp <= 2 ? GW_L(q5w_kernel, 2)  : Mp <= 4 ? GW_L(q5w_kernel, 4)  : GW_L(q5w_kernel, 8);
-        else if (ty == 3) rc = Mp <= 2 ? GW_L(q6w_kernel, 2)  : Mp <= 4 ? GW_L(q6w_kernel, 4)  : GW_L(q6w_kernel, 8);
+        else if (ty == 2) rc = Mp <= 2 ? GW_L(q5w_kernel, 2)  : Mp <= 4 ? GW_L(q5w_kernel, 4)  : Mp <= 6 ? GW_L(q5w_kernel, 6) : GW_L(q5w_kernel, 8);
+        else if (ty == 3) rc = Mp <= 2 ? GW_L(q6w_kernel, 2)  : Mp <= 4 ? GW_L(q6w_kernel, 4)  : Mp <= 6 ? GW_L(q6w_kernel, 6) : GW_L(q6w_kernel, 8);
         else              rc = Mp == 1 ? GW_L(q8w_kernel, 1)  : Mp <= 2 ? GW_L(q8w_kernel, 2)  : Mp <= 4 ? GW_L(q8w_kernel, 4)  : GW_L(q8w_kernel, 8);
 #undef GW_L
         if (rc != RAD_OK) return rc;
@@ -1161,18 +1184,16 @@ __device__ __forceinline__ v8f iq3w_tile(const uint8_t* __restrict__ row,
         const u2 own_a0 = av[0], own_a1 = av[1];
         const float d = h2f(dv);
         if (b + kw < nb) load(b + kw);
-        u2 rcv_c[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) { rcv_c[i].x = swap16(own_c[i].x); rcv_c[i].y = swap16(own_c[i].y); }
-        const u2 rcv_a0 = { swap16(own_a0.x), swap16(own_a0.y) };
-        const u2 rcv_a1 = { swap16(own_a1.x), swap16(own_a1.y) };
         const uint32_t a_lo[4] = { own_a0.x, own_a0.y, own_a1.x, own_a1.y };
-        const uint32_t a_hi[4] = { rcv_a0.x, rcv_a0.y, rcv_a1.x, rcv_a1.y };
-#pragma unroll
+#pragma unroll 2
         for (int u = 0; u < 8; ++u) {
             const bool mine = (u >> 2) == h;
-            const u2 cw = mine ? own_c[u & 3] : rcv_c[u & 3];
-            const uint32_t aux = mine ? a_lo[u & 3] : a_hi[u & 3];
+            const u2 oc = own_c[u & 3];
+            const u2 sc = { swap16(oc.x), swap16(oc.y) };
+            const u2 cw = mine ? oc : sc;
+            const uint32_t oa = a_lo[u & 3];
+            const uint32_t sa = swap16(oa);
+            const uint32_t aux = mine ? oa : sa;
             const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
             v8f dd;
 #pragma unroll
@@ -1392,14 +1413,15 @@ __global__ __launch_bounds__(KW * 32) void iqw_moe_kernel(const uint8_t* __restr
     if (CH::on) r4d_chain_done();
 }
 
-template <int TY, class CH>
+template <int TY, class CH, bool M8 = false>
 __global__ __launch_bounds__(KW * 32) void iqw_moe_sa_kernel(const uint8_t* __restrict__ W,
         const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
         long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
         int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
     if (CH::on) r4d_chain_wait();
     constexpr int BB = (TY == 4) ? 50 : 98;
-    __shared__ float sP[2][KW][16][16];
+    constexpr int SR = M8 ? 8 : 16;
+    __shared__ float sP[2][KW][SR][16];
     __shared__ unsigned s_has[kGwNe / 32];
     __shared__ int s_pass[kGwListMax];
     __shared__ int s_np;
@@ -1439,8 +1461,8 @@ __global__ __launch_bounds__(KW * 32) void iqw_moe_sa_kernel(const uint8_t* __re
                 int r0 = off[e], r1 = off[e + 1];
                 r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
                 r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
-                for (int p0 = r0; p0 < r1 && np < kGwListMax; p0 += 16)
-                    s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < 16 ? r1 - p0 : 16) - 1) << 20);
+                for (int p0 = r0; p0 < r1 && np < kGwListMax; p0 += SR)
+                    s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < SR ? r1 - p0 : SR) - 1) << 20);
             }
         s_np = np;
     }
@@ -1462,8 +1484,8 @@ __global__ __launch_bounds__(KW * 32) void iqw_moe_sa_kernel(const uint8_t* __re
         const v8f acc = (TY == 4)
             ? iq1w_tile<8, true>(row, xr, K, wave % kw, kw, h, s_iq1, s_pair, dead)
             : iq3w_tile<8, true>(row, xr, K, wave % kw, kw, h, s_iq3, dead);
-        tile_out<__hip_bfloat16>(sP[q & 1], acc, wave, kw, c, h, Mp,
-                                 [&](int r) { return y + (size_t)(p0 + r) * y_ld; }, n0, live);
+        tile_out<__hip_bfloat16, SR>(sP[q & 1], acc, wave, kw, c, h, Mp,
+                                     [&](int r) { return y + (size_t)(p0 + r) * y_ld; }, n0, live);
     }
     if (blockIdx.y == 0 && live && (wave % kw) == 0 && h == 0) {
         int lo0 = __builtin_amdgcn_readfirstlane(off[0]);
@@ -1576,8 +1598,14 @@ extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab,
     }
     const dim3 g(gx, gy), b(KW * 32);
     if (ty == 4 || ty == 5) {
+        if (nb >= 4 && T <= 64 && L + (T + 7) / 8 + 1 <= kGwListMax) {
+#define GW_IQW_SA8(TVAL, CH) R4D_EMIT(s, (iqw_moe_sa_kernel<TVAL, CH, true>), g, b, 0, (const uint8_t*)W,             (const uint8_t* const*)Wtab, w_es, (const __hip_bfloat16*)x, (long)x_ld, sorted, off,             T, ne, top_k, a_sorted, AR, (__hip_bfloat16*)y, (long)y_ld, N, K)
+            if (ty == 4) return chain ? GW_IQW_SA8(4, r4dchain) : GW_IQW_SA8(4, R4dUnchained);
+            return chain ? GW_IQW_SA8(5, r4dchain) : GW_IQW_SA8(5, R4dUnchained);
+#undef GW_IQW_SA8
+        }
         if (nb >= 4 && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
-#define GW_IQW_SA(TVAL, CH) R4D_EMIT(s, (iqw_moe_sa_kernel<TVAL, CH>), g, b, 0, (const uint8_t*)W,             (const uint8_t* const*)Wtab, w_es, (const __hip_bfloat16*)x, (long)x_ld, sorted, off,             T, ne, top_k, a_sorted, AR, (__hip_bfloat16*)y, (long)y_ld, N, K)
+#define GW_IQW_SA(TVAL, CH) R4D_EMIT(s, (iqw_moe_sa_kernel<TVAL, CH, false>), g, b, 0, (const uint8_t*)W,             (const uint8_t* const*)Wtab, w_es, (const __hip_bfloat16*)x, (long)x_ld, sorted, off,             T, ne, top_k, a_sorted, AR, (__hip_bfloat16*)y, (long)y_ld, N, K)
             if (ty == 4) return chain ? GW_IQW_SA(4, r4dchain) : GW_IQW_SA(4, R4dUnchained);
             return chain ? GW_IQW_SA(5, r4dchain) : GW_IQW_SA(5, R4dUnchained);
 #undef GW_IQW_SA
@@ -1601,8 +1629,15 @@ extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab,
      * grid; under RADIANCE_R4D_MOE_LIVE a block walks several experts and its first thread's list
      * costs more than it saves), its rows hold at least 4 blocks (3 measured slower) and its passes
      * fit the list (a pass's first row takes 10 bits); the walking kernel otherwise. */
+    if (nb >= 4 && T <= 64 && L + (T + 7) / 8 + 1 <= kGwListMax) {
+#define GW_MOE_SA8(CH) R4D_EMIT(s, (iq2w_moe_sa_kernel<CH, true>), g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
+                               (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,      \
+                               (__hip_bfloat16*)y, (long)y_ld, N, K)
+        return chain ? GW_MOE_SA8(r4dchain) : GW_MOE_SA8(R4dUnchained);
+#undef GW_MOE_SA8
+    }
     if (nb >= 4 && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
-#define GW_MOE_SA(CH) R4D_EMIT(s, iq2w_moe_sa_kernel<CH>, g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
+#define GW_MOE_SA(CH) R4D_EMIT(s, (iq2w_moe_sa_kernel<CH, false>), g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
                               (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,      \
                               (__hip_bfloat16*)y, (long)y_ld, N, K)
         return chain ? GW_MOE_SA(r4dchain) : GW_MOE_SA(R4dUnchained);

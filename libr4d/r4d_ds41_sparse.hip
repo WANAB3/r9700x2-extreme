@@ -2029,7 +2029,7 @@ template <bool LF8, class CH>
 int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
     if (s.M > 65535 || (s.H + 0L) > 65535L * 8) return RAD_E_UNSUPPORTED;
     const long hr = (long)s.M * s.H;
-    int c = hr <= 32 ? 0 : (hr <= 64 ? 1 : (hr <= 128 ? 2 : (hr <= 256 ? 3 : 4)));
+    int c = hr <= 32 ? 0 : (hr <= 64 ? 1 : (hr <= 256 ? 2 : (hr <= 512 ? 3 : 4)));
     static const int next[8] = { -1, 0, 1, 2, 5, 6, 1, -1 };
     /* An E4M3 latent takes the 1024-thread tiled PV forms (cases 8-11), each falling back to its
      * 512-thread twin (cases 4-7) on an LDS refusal. Every score is one lane's dot in d order and
