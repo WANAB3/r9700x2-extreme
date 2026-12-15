@@ -1318,23 +1318,35 @@ static int embed_planes_impl(const RadArgs* a) {
     const RadTensor* sc  = &a->t[2];
     const RadTensor* tb  = &a->t[3];
     const RadTensor* x   = &a->t[4];
+    const bool has_sc1 = a->n_t >= 6 && a->t[5].data != nullptr;
+    const RadTensor* sc1 = has_sc1 ? &a->t[5] : nullptr;
     const bool tab = tb->data != nullptr;
     const int64_t E = p_int(a, "n_embd", 0), V = p_int(a, "n_vocab", 0), G = p_int(a, "group", 0);
+    const int64_t G1 = has_sc1 ? p_int(a, "group1", 0) : 0;
     const int64_t voff = p_int(a, "vocab_offset", 0);
     const float mult = p_f32(a, "mult", 1.0f);
     if (E <= 0 || V <= 0 || G <= 0 || E % G || voff < 0 || cd->rank != 2 || cd->shape[0] < V ||
         cd->shape[1] != E || sc->rank != 2 || sc->shape[0] < V || sc->shape[1] != E / G)
         return RAD_E_SHAPE;
+    if (has_sc1 && (G1 <= 0 || E % G1 || sc1->rank != 2 || sc1->shape[0] < V || sc1->shape[1] != E / G1))
+        return RAD_E_SHAPE;
     const uint32_t cdt = cd->dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8
-        : 0;
-    if (!bits) return RAD_E_DTYPE;
+    int csgn = 0;
+    int bits = rad_dtype_packed_int(cdt, &csgn);
+    if (!bits) {
+        if (cdt == RAD_I8) { bits = 8; csgn = 1; }
+        else if (cdt == RAD_U8) { bits = 8; csgn = 0; }
+    }
+    if (!bits || bits > 8) return RAD_E_DTYPE;
     /* A table is indexed by an unsigned code and must hold every one of them. */
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || numel(tb) < (int64_t)1 << bits))
+    if (tab && (csgn || numel(tb) < (int64_t)1 << bits))
         return RAD_E_DTYPE;
+    int sc_sgn = 0;
+    const int sc_pbits = rad_dtype_packed_int(sc->dtype, &sc_sgn);
     const int64_t rb = rad_dtype_bytes(cdt, E);
+    const int64_t sc_rb = sc_pbits ? rad_dtype_bytes(sc->dtype, E / G) : 0;
     const int64_t M = numel(x) / E;
-    if (rb <= 0 || M <= 0 || numel(tok) < M) return RAD_E_SHAPE;
+    if (rb <= 0 || (sc_pbits && sc_rb <= 0) || M <= 0 || numel(tok) < M) return RAD_E_SHAPE;
     /* Validated before the loop; an OpenMP body cannot return. */
     if (voff == 0 && a->world_size <= 1)
         for (int64_t m = 0; m < M; ++m)
@@ -1344,9 +1356,12 @@ static int embed_planes_impl(const RadArgs* a) {
     float lut[256];
     const int nl = tab ? 1 << bits : 0;
     for (int c = 0; c < nl; ++c) lut[c] = ld_elem(tb->data, tb->dtype, c);
-    const int64_t ss = laststride(sc);
+    const int64_t ss = sc_pbits ? 0 : laststride(sc);
+    const int64_t ss1 = has_sc1 ? laststride(sc1) : 0;
 #if AVX_LEVEL >= 3
-    const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
+    const bool vec = cdt == RAD_U4 && tab && !sc_pbits && !has_sc1 && E % 16 == 0 && G % 16 == 0;
+    const bool vec_q3k = cdt == RAD_I3 && !tab && sc->dtype == RAD_I6 && has_sc1 &&
+                         E % 16 == 0 && G == 16 && G1 % 16 == 0;
 #endif
 
 #ifdef _OPENMP
@@ -1355,11 +1370,17 @@ static int embed_planes_impl(const RadArgs* a) {
 #else
     const int ep_team = 1;
 #endif
-    const bool par_decode = M >= 192 && M * E >= 30720 && ep_team > 1;
+    static const int64_t kParM = []() -> int64_t {
+        if (const char* e = std::getenv("RADIANCE_AVX_EMBED_PAR_M"); e && *e) {
+            int64_t v = std::atoll(e);
+            if (v >= 1) return v;
+        }
+        return 192;
+    }();
+    const bool par_decode = M >= kParM && M * E >= kParM * 160 && ep_team > 1;
 #if AVX_LEVEL >= 1
-    const int64_t sb_bytes = ss > 0
-        ? ((E / G - 1) * ss + 1) * std::max<int64_t>(1, rad_dtype_bits(sc->dtype) / 8)
-        : 0;
+    const int64_t sb_bytes = sc_pbits ? sc_rb
+        : (ss > 0 ? ((E / G - 1) * ss + 1) * std::max<int64_t>(1, rad_dtype_bits(sc->dtype) / 8) : 0);
 #endif
 
 #ifdef _OPENMP
@@ -1375,10 +1396,16 @@ static int embed_planes_impl(const RadArgs* a) {
                 const uint8_t* pf_row = (const uint8_t*)cd->data + pf_id * rb;
                 for (int64_t off = 0; off < rb; off += 64)
                     _mm_prefetch((const char*)(pf_row + off), _MM_HINT_T0);
-                const uint8_t* pf_sc =
-                    (const uint8_t*)byte_at(sc->data, sc->dtype, rowoff(sc, pf_id, E / G));
+                const uint8_t* pf_sc = sc_pbits
+                    ? ((const uint8_t*)sc->data + pf_id * sc_rb)
+                    : (const uint8_t*)byte_at(sc->data, sc->dtype, rowoff(sc, pf_id, E / G));
                 for (int64_t off = 0; off < sb_bytes; off += 64)
                     _mm_prefetch((const char*)(pf_sc + off), _MM_HINT_T0);
+                if (has_sc1) {
+                    const uint8_t* pf_s1 =
+                        (const uint8_t*)byte_at(sc1->data, sc1->dtype, rowoff(sc1, pf_id, E / G1));
+                    _mm_prefetch((const char*)pf_s1, _MM_HINT_T0);
+                }
             }
         }
 #endif
@@ -1391,7 +1418,9 @@ static int embed_planes_impl(const RadArgs* a) {
             continue;
         }
         const uint8_t* row = (const uint8_t*)cd->data + id * rb;
-        const int64_t sb = rowoff(sc, id, E / G);
+        const uint8_t* sc_row = sc_pbits ? (const uint8_t*)sc->data + id * sc_rb : nullptr;
+        const int64_t sb = sc_pbits ? 0 : rowoff(sc, id, E / G);
+        const int64_t sb1 = has_sc1 ? rowoff(sc1, id, E / G1) : 0;
 #if AVX_LEVEL >= 3
         if (vec) {
             const __m512 tv = _mm512_loadu_ps(lut);
@@ -1411,17 +1440,58 @@ static int embed_planes_impl(const RadArgs* a) {
             out_row(x, xb, E, s);
             continue;
         }
+        if (vec_q3k) {
+            const __m512 mv = _mm512_set1_ps(mult);
+            const __m512i sh_lo = _mm512_set_epi32(
+                45, 42, 39, 36, 33, 30, 27, 24, 21, 18, 15, 12, 9, 6, 3, 0);
+            const __m512i m7 = _mm512_set1_epi32(7);
+            const __m512i b4 = _mm512_set1_epi32(4);
+            for (int64_t i = 0; i < E; i += 16) {
+                /* 16 3-bit signed codes = 48 bits (6 bytes) at row + (i/16)*6. */
+                const uint8_t* p6 = row + (i >> 4) * 6;
+                const uint64_t bits48 =
+                    (uint64_t)p6[0] | ((uint64_t)p6[1] << 8) | ((uint64_t)p6[2] << 16) |
+                    ((uint64_t)p6[3] << 24) | ((uint64_t)p6[4] << 32) | ((uint64_t)p6[5] << 40);
+                /* Low 8 codes from bits 0..23, high 8 codes from bits 24..47. */
+                const uint32_t lo24 = (uint32_t)(bits48 & 0xffffffu);
+                const uint32_t hi24 = (uint32_t)((bits48 >> 24) & 0xffffffu);
+                const __m512i raw = _mm512_set_epi32(
+                    (int)((hi24 >> 21) & 7u), (int)((hi24 >> 18) & 7u),
+                    (int)((hi24 >> 15) & 7u), (int)((hi24 >> 12) & 7u),
+                    (int)((hi24 >>  9) & 7u), (int)((hi24 >>  6) & 7u),
+                    (int)((hi24 >>  3) & 7u), (int)((hi24      ) & 7u),
+                    (int)((lo24 >> 21) & 7u), (int)((lo24 >> 18) & 7u),
+                    (int)((lo24 >> 15) & 7u), (int)((lo24 >> 12) & 7u),
+                    (int)((lo24 >>  9) & 7u), (int)((lo24 >>  6) & 7u),
+                    (int)((lo24 >>  3) & 7u), (int)((lo24      ) & 7u));
+                (void)sh_lo; (void)m7;
+                const __m512i sg = _mm512_sub_epi32(_mm512_xor_si512(raw, b4), b4);
+                const __m512 v = _mm512_cvtepi32_ps(sg);
+                const __m512 s0v = _mm512_set1_ps(rad_load_f32(sc_row, RAD_I6, i >> 4));
+                const __m512 s1v = _mm512_set1_ps(ldt(sc1, sb1 + (i / G1) * ss1));
+                _mm512_storeu_ps(s + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(v, s0v), s1v), mv));
+            }
+            out_row(x, xb, E, s);
+            continue;
+        }
 #endif
         for (int64_t i = 0; i < E; ++i) {
             int code;
             if (bits == 8) {
-                code = cdt == RAD_I8 ? (int)(int8_t)row[i] : (int)row[i];
-            } else {
+                code = csgn ? (int)(int8_t)row[i] : (int)row[i];
+            } else if (bits == 4) {
                 const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
-                code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
+                code = csgn ? (u ^ 8) - 8 : u;
+            } else {
+                const uint32_t u = rad_load_bits(row, bits, i);
+                code = csgn ? (int)((int32_t)(u ^ (1u << (bits - 1))) - (int32_t)(1u << (bits - 1))) : (int)u;
             }
             const float v = tab ? lut[code] : (float)code;
-            s[i] = v * ldt(sc, sb + (i / G) * ss) * mult;
+            const float s0 = sc_pbits ? rad_load_f32(sc_row, sc->dtype, i / G)
+                                      : ldt(sc, sb + (i / G) * ss);
+            float y = v * s0;
+            if (has_sc1) y *= ldt(sc1, sb1 + (i / G1) * ss1);
+            s[i] = y * mult;
         }
         out_row(x, xb, E, s);
     }

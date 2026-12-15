@@ -327,6 +327,8 @@ private:
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
     GgufFile    gguf_;
+    std::vector<std::unique_ptr<GgufFile>> gguf_more_;
+    std::vector<std::vector<uint8_t>>      gguf_arrays_;
     MetaOwn     meta_;
     std::vector<std::unique_ptr<SafeTensorsFile>> shards_;
     std::vector<std::unique_ptr<SafeTensorsFile>> lora_files_;

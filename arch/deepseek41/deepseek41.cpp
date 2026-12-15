@@ -465,8 +465,8 @@ struct Model {
     rad_weight token = 0, head = 0, final_gain = 0, tmap = 0, ple_table = 0;
     /* The Engram table stored as affine planes (a GGUF's IQ4_NL): views gathered in place by
      * embed_lookup_planes, `ple_group` values a scale; 0 for a plain bf16 table. */
-    rad_weight ple_codes = 0, ple_scale = 0, ple_tab = 0;
-    int64_t ple_group = 0;
+    rad_weight ple_codes = 0, ple_scale = 0, ple_scale1 = 0, ple_tab = 0;
+    int64_t ple_group = 0, ple_group1 = 0;
     rad_op embed = 0, expand = 0, pre0 = 0, pre1 = 0, rope_a = 0, rope_b_step = 0, tok_map = 0;
     /* The encoder rows overwrite the token lookup before its reduction (MediaRows). */
     MediaRows mrows{};
@@ -1262,18 +1262,18 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                      { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("ngram", c.ngram),
                        RAD_INT("eos", c.pad) },
                      { L.e_mult, L.e_vsz, L.e_off }, { m.ctok }, { L.ids });
-        if (m.ple_group > 0 && m.ple_tab)
-            L.e_emb = op(b, "embed_lookup_planes",
-                         { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
-                           RAD_INT("n_vocab", c.ple_rows), RAD_INT("group", m.ple_group),
-                           RAD_STR("dtype", "bf16") },
-                         { m.ple_codes, m.ple_scale, m.ple_tab }, { L.ids }, { m.emb });
-        else if (m.ple_group > 0)
-            L.e_emb = op(b, "embed_lookup_planes",
-                         { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
-                           RAD_INT("n_vocab", c.ple_rows), RAD_INT("group", m.ple_group),
-                           RAD_STR("dtype", "bf16") },
-                         { m.ple_codes, m.ple_scale }, { L.ids }, { m.emb });
+        if (m.ple_group > 0) {
+            std::vector<RadParam> ep = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
+                                         RAD_INT("n_vocab", c.ple_rows), RAD_INT("group", m.ple_group),
+                                         RAD_STR("dtype", "bf16") };
+            std::vector<rad_weight> ew = { m.ple_codes, m.ple_scale };
+            if (m.ple_tab) ew.push_back(m.ple_tab);
+            if (m.ple_scale1) {
+                ep.push_back(RAD_INT("group1", m.ple_group1));
+                ew.push_back(m.ple_scale1);
+            }
+            L.e_emb = op(b, "embed_lookup_planes", ep, ew, { L.ids }, { m.emb });
+        }
         else
             L.e_emb = op(b, "embed_lookup",
                          { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
@@ -2299,29 +2299,36 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             const RadEncPlane* cp = rad_enc_plane(&te, "codes");
             const RadEncPlane* sp = rad_enc_plane(&te, "scale");
+            const RadEncPlane* s1p = rad_enc_plane(&te, "scale.1");
             const RadEncPlane* tp = rad_enc_plane(&te, "table");
             const int64_t G = sp ? sp->block[1] : 0;
+            const int64_t G1 = s1p ? s1p->block[1] : 0;
+            const bool s1_ok = !s1p || (s1p->block[0] == 1 && G1 > 0 && c.ple_dim % G1 == 0);
             if (!rad_enc_is(&te, "affine") || te.transform[0] || !cp || !sp || cp->block[0] != 1 ||
-                cp->block[1] != 1 || sp->block[0] != 1 || G <= 0 || c.ple_dim % G ||
-                te.n_planes != 2 + (tp ? 1 : 0)) {
+                cp->block[1] != 1 || sp->block[0] != 1 || G <= 0 || c.ple_dim % G || !s1_ok ||
+                te.n_planes != 2 + (tp ? 1 : 0) + (s1p ? 1 : 0)) {
                 char en[256];
                 rad_enc_format(&te, en, sizeof en);
                 fprintf(stderr, "radiance: deepseek41: the Engram table is %s; it is read as bf16 or "
-                                "as codes with one scale per group of a row and an optional "
-                                "codebook\n", en);
+                                "as 1- or 2-level affine planes (Q3_K/Q4_0/Q6_K/Q8_0/IQ4_NL/IQ4_XS)\n", en);
                 return RAD_E_DTYPE;
             }
             m.ple_group = G;
+            m.ple_group1 = G1;
             m.ple_codes = decl_view(b, tn, nullptr, "codes", cp->dtype, { c.ple_rows, c.ple_dim },
                                     RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
             m.ple_scale = decl_view(b, nm.f("per_layer_token_embd.scale"), tn, "scale", sp->dtype,
                                     { c.ple_rows, c.ple_dim / G }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
                                     grp_model());
+            if (s1p)
+                m.ple_scale1 = decl_view(b, nm.f("per_layer_token_embd.scale1"), tn, "scale.1", s1p->dtype,
+                                         { c.ple_rows, c.ple_dim / G1 }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
+                                         grp_model());
             if (tp)
                 m.ple_tab = decl_view(b, nm.f("per_layer_token_embd.table"), tn, "table", tp->dtype,
                                       { tp->extent[0], tp->extent[1] }, RAD_ACCESS_PER_TOKEN,
                                       RAD_SHARD_NONE, grp_model());
-            if (!m.ple_codes || !m.ple_scale || (tp && !m.ple_tab)) return RAD_E_INVAL;
+            if (!m.ple_codes || !m.ple_scale || (s1p && !m.ple_scale1) || (tp && !m.ple_tab)) return RAD_E_INVAL;
         }
         m.tok_map = op(b, "token_map", { RAD_RANGE("M", 1, T), RAD_INT("n_vocab", c.n_vocab) },
                        { m.tmap }, {}, { m.ctok });
@@ -2632,7 +2639,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
             const int64_t H = c.ple_heads;
             /* T rows of operands; the gather's band is T * H, one table row per head per token,
              * read through the ids and rows as flat (rad_block_ple.h does the same). */
-            if (m.ple_group > 0)
+            if (m.ple_group > 0 && m.ple_scale1)
+                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
+                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(m.emb, T), RAD_W(m.ple_scale1));
+            else if (m.ple_group > 0)
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
                             m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(m.emb, T));
             else

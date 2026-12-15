@@ -2644,7 +2644,7 @@ SHAPE_FN(embed_lookup_planes) {
     if (M <= 0 || ne <= 0 || nv <= 0 || G <= 0 || ne % G || vo < 0) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     return Opd().idx({ M }, vo + nv).i8({ nv, ne }).t(D, { nv, ne / G })
-        .skip().t(D, { M, ne }).finish("embed_lookup_planes", operand, out);
+        .skip().t(D, { M, ne }).skip().finish("embed_lookup_planes", operand, out);
 }
 
 SHAPE_FN(logits_gemm) {

@@ -1455,6 +1455,29 @@ void planes_gather_cases(std::vector<Hand>& hs) {
           .pi("vocab_offset", f.voff).pf("mult", f.mult);
         hs.push_back(std::move(hd));
     }
+    /* Q3_K 2-level affine planes: i3 codes, i6 sub-scale (group 16), f16 super-scale (group1 256). */
+    {
+        const int64_t V = 61, M = 37, E = 256, G = 16, G1 = 256;
+        std::vector<uint8_t> codes((size_t)(V * rad_dtype_bytes(RAD_I3, E)));
+        std::vector<uint8_t> sc0((size_t)(V * rad_dtype_bytes(RAD_I6, E / G)));
+        uint32_t st = 0x517cc1b7u;
+        for (auto& c : codes) { st = st * 1664525u + 1013904223u; c = (uint8_t)(st >> 24); }
+        for (auto& c : sc0)   { st = st * 1664525u + 1013904223u; c = (uint8_t)(st >> 24); }
+        std::vector<int64_t> ids((size_t)M);
+        for (int64_t m = 0; m < M; ++m) ids[(size_t)m] = (m * 13 + 7) % V;
+        ids[5] = -1;
+        Hand hd("embed_lookup_planes: Q3_K 2-level (i3 + i6 g16 + f16 g256)", "embed_lookup_planes", 0.0);
+        hd.idx(ids).raw(RAD_I3, { V, E }, codes.data())
+          .raw(RAD_I6, { V, E / G }, sc0.data())
+          .none()
+          .z(RAD_BF16, { M, E })
+          .dense(RAD_F16, { V, E / G1 }, [](int64_t i) {
+              return 0.00048828125f * (float)((i * 5) % 19 + 1) * ((i & 1) ? -1.0f : 1.0f);
+          })
+          .pi("M", M).pi("n_embd", E).pi("n_vocab", V).pi("group", G).pi("group1", G1)
+          .ps("dtype", "bf16").pi("vocab_offset", 0).pf("mult", 1.0f);
+        hs.push_back(std::move(hd));
+    }
 }
 
 void packed_cases(std::vector<Hand>& hs) {

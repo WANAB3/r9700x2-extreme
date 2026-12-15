@@ -714,7 +714,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         if (kv.is_array) {
             v = fmt("[%zu values]", kv.type == GGUF_STR ? kv.s.size()
                                   : !kv.i.empty()       ? kv.i.size() : kv.f.size());
-            if (kv.type != GGUF_STR && kv.i.size() <= 8 && !kv.i.empty()) {
+            if (kv.type != GGUF_STR && kv.i.size() <= 64 && !kv.i.empty()) {
                 v.clear();
                 for (size_t j = 0; j < kv.i.size(); ++j)
                     v += fmt("%s%lld", j ? "," : "", (long long)kv.i[j]);
@@ -723,7 +723,8 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         else if (!kv.f.empty() && kv.type == GGUF_F32) v = fmt("%g", kv.f.front());
         else if (!kv.f.empty() && kv.type == GGUF_F64) v = fmt("%g", kv.f.front());
         else if (!kv.i.empty()) v = fmt("%lld", (long long)kv.i.front());
-        if (v.size() > 240) v.resize(240);
+        const size_t cap = (kv.is_array && kv.type != GGUF_STR && kv.i.size() <= 64) ? 4096 : 240;
+        if (v.size() > cap) v.resize(cap);
         out->kv(kv.key, v);
     }
 
@@ -743,22 +744,90 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
 int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(gguf_.open(path.c_str()));
     kind_ = Gguf;
-    for (const GgufTensor& t : gguf_.tensors()) {
-        SrcTensor s;
-        s.name  = t.name;
-        s.ggml  = t.ggml_type;
-        s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
-        /* GGUF is fastest-first; everything from here on is row-major. */
-        for (int d = (int)t.n_dims - 1; d >= 0; --d) s.shape.push_back(t.ne[d]);
-        s.data  = gguf_.tensor_data(t);
-        s.bytes = (int64_t)t.bytes;
-        if (!s.data) {
-            RAD_ERR("%s: '%s' has no readable extent", path.c_str(), t.name.c_str());
+    auto ingest_gguf = [&](const GgufFile& gf, const std::string& spath) -> int {
+        for (const GgufTensor& t : gf.tensors()) {
+            SrcTensor s;
+            s.name  = t.name;
+            s.ggml  = t.ggml_type;
+            s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
+            /* GGUF is fastest-first; everything from here on is row-major. */
+            for (int d = (int)t.n_dims - 1; d >= 0; --d) s.shape.push_back(t.ne[d]);
+            s.data  = gf.tensor_data(t);
+            s.bytes = (int64_t)t.bytes;
+            if (!s.data) {
+                RAD_ERR("%s: '%s' has no readable extent", spath.c_str(), t.name.c_str());
+                return RAD_E_FORMAT;
+            }
+            if (index_.count(s.name)) {
+                RAD_ERR("%s: duplicate tensor '%s' across split GGUF shards", spath.c_str(), s.name.c_str());
+                return RAD_E_FORMAT;
+            }
+            index_.emplace(s.name, tensors_.size());
+            tensors_.push_back(std::move(s));
+        }
+        return RAD_OK;
+    };
+    RAD_TRY(ingest_gguf(gguf_, path));
+
+    /* Split GGUF (llama.cpp gguf-split): -00001-of-NNNNN.gguf with split.count > 1. */
+    int64_t split_count = 0, split_no = 0;
+    if (gguf_.get_i64("split.count", &split_count) && split_count > 1 &&
+        (!gguf_.get_i64("split.no", &split_no) || split_no == 0)) {
+        const std::string needle = "-00001-of-";
+        const size_t pos = path.rfind(needle);
+        if (pos == std::string::npos || path.size() < 5 || path.compare(path.size() - 5, 5, ".gguf") != 0) {
+            RAD_ERR("%s: split.count=%lld but filename does not end in -00001-of-NNNNN.gguf",
+                    path.c_str(), (long long)split_count);
             return RAD_E_FORMAT;
         }
+        const std::string prefix = path.substr(0, pos);
+        for (int64_t k = 2; k <= split_count; ++k) {
+            const std::string spath = fmt("%s-%05lld-of-%05lld.gguf", prefix.c_str(),
+                                          (long long)k, (long long)split_count);
+            auto gf = std::make_unique<GgufFile>();
+            RAD_TRY(gf->open(spath.c_str()));
+            RAD_TRY(ingest_gguf(*gf, spath));
+            gguf_more_.push_back(std::move(gf));
+        }
+    }
+
+    /* Expose DeepSeek-V4.1 GGUF metadata integer arrays as tensor bytes (gguf_arrays_). */
+    auto add_i32_arr = [&](const char* key) {
+        const GgufKV* kv = gguf_.find(key);
+        if (!kv || !kv->is_array || kv->i.empty() || index_.count(key)) return;
+        std::vector<uint8_t> buf(kv->i.size() * sizeof(int32_t));
+        int32_t* dst = reinterpret_cast<int32_t*>(buf.data());
+        for (size_t i = 0; i < kv->i.size(); ++i) dst[i] = (int32_t)kv->i[i];
+        gguf_arrays_.push_back(std::move(buf));
+        SrcTensor s;
+        s.name = key;
+        s.rad_dtype = RAD_I32;
+        s.shape = { (int64_t)kv->i.size() };
+        s.data = gguf_arrays_.back().data();
+        s.bytes = (int64_t)gguf_arrays_.back().size();
         index_.emplace(s.name, tensors_.size());
         tensors_.push_back(std::move(s));
-    }
+    };
+    auto add_i64_arr = [&](const char* key) {
+        const GgufKV* kv = gguf_.find(key);
+        if (!kv || !kv->is_array || kv->i.empty() || index_.count(key)) return;
+        std::vector<uint8_t> buf(kv->i.size() * sizeof(int64_t));
+        std::memcpy(buf.data(), kv->i.data(), buf.size());
+        gguf_arrays_.push_back(std::move(buf));
+        SrcTensor s;
+        s.name = key;
+        s.rad_dtype = RAD_I64;
+        s.shape = { (int64_t)kv->i.size() };
+        s.data = gguf_arrays_.back().data();
+        s.bytes = (int64_t)gguf_arrays_.back().size();
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    };
+    add_i32_arr("deepseek41.engram.token_map");
+    add_i64_arr("deepseek41.ple.layer_multipliers");
+    add_i64_arr("deepseek41.ple.head_vocab_sizes");
+    add_i64_arr("deepseek41.ple.head_offsets");
+
     RAD_TRY(meta_from_gguf(gguf_, &meta_));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
@@ -3949,8 +4018,8 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
 }
 
 const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, const char* declared) {
-    if (st.shape.empty() || st.rad_dtype == RAD_DT_INVALID || st.gptq_bits || st.ct_group ||
-        st.pbits) {
+    if (st.shape.empty() || (st.rad_dtype == RAD_DT_INVALID && !gguf_dtype(st.ggml)) ||
+        st.gptq_bits || st.ct_group || st.pbits) {
         RAD_ERR("'%s' asks for rows of '%s', which is not a plainly stored tensor of rows",
                 declared, st.name.c_str());
         return nullptr;
@@ -4358,9 +4427,11 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
 }
 
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
-    if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
-        ggml_type != lq::ggml::GGML_TYPE_Q6_K && ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS &&
-        ggml_type != lq::ggml::GGML_TYPE_Q5_1)
+    if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q3_K &&
+        ggml_type != lq::ggml::GGML_TYPE_Q4_K && ggml_type != lq::ggml::GGML_TYPE_Q5_K &&
+        ggml_type != lq::ggml::GGML_TYPE_Q6_K && ggml_type != lq::ggml::GGML_TYPE_IQ4_NL &&
+        ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS && ggml_type != lq::ggml::GGML_TYPE_IQ3_XXS &&
+        ggml_type != lq::ggml::GGML_TYPE_IQ1_S && ggml_type != lq::ggml::GGML_TYPE_Q5_1)
         return false;
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
     if (!pk) return false;

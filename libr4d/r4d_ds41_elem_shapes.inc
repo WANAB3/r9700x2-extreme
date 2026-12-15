@@ -129,6 +129,7 @@ extern "C" int r4d_shape_embed_lookup_planes(const RadParam* p, int n_p, int ope
         opd(D, nv, ne / G),                /* scale */
         opd_none(),                        /* table: optional */
         opd(D, M, ne),                     /* x */
+        opd_none(),                        /* scale1: optional */
     };
     R4D_PICK(l);
 }

@@ -2700,8 +2700,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "joined along a column"));
         REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q5_k", false, &w, &why), RAD_OK);
-        CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
-        CHECK(has(w.why, "GGUF"));
+        CHECK(w.imported && w.ggml_blocks && !w.trivial);
     }
 }
 
