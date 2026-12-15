@@ -96,5 +96,5 @@ __device__ __forceinline__ void gen_chain_done() {
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
-constexpr long long kGenChainMaxRows = 32;
+constexpr long long kGenChainMaxRows = 48;
 inline bool gen_chain_rows_ok(long long rows) { return rows <= kGenChainMaxRows; }

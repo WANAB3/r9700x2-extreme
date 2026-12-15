@@ -271,6 +271,7 @@ int Engine::step_state_init() {
         if (const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF"); e && *e) {
             const double v = std::atof(e);
             if (v > 0.0 && v <= 1.0) dspark_cutoff_ = v;
+            else dspark_cutoff_ = 0.0;
         } else if (!ranks_.empty() && ranks_[0]->plan.dynamic) {
             /* Default on under dynamic expert tiering where extra verify rows stream experts over PCIe.
              * Set RADIANCE_DSPARK_CUTOFF=0 to disable. */

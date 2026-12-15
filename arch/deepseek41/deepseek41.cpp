@@ -3194,8 +3194,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* Chained launches: the decode step's kernels have chained forms, but the gain is measured on
      * one box only so far (3x R9700, tp 3), so it is opt-in.
      * shortcut: an environment variable, set chain_pays outright once more boxes confirm it. */
-    if (const char* s = std::getenv("RADIANCE_DS41_CHAIN"))
-        if (!std::strcmp(s, "1")) out->chain_pays = RAD_CHAIN_ALWAYS;
+    const char* ds41_ch = std::getenv("RADIANCE_DS41_CHAIN");
+    if (!ds41_ch || std::strcmp(ds41_ch, "0") != 0) out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
 }
 

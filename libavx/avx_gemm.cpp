@@ -1375,7 +1375,7 @@ static int embed_planes_impl(const RadArgs* a) {
             int64_t v = std::atoll(e);
             if (v >= 1) return v;
         }
-        return 192;
+        return 16;
     }();
     const bool par_decode = M >= kParM && M * E >= kParM * 160 && ep_team > 1;
 #if AVX_LEVEL >= 1

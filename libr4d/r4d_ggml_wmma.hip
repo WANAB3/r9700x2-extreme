@@ -862,8 +862,8 @@ int launch(int ty, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y, 
         int rc;
 #define GW_L(KER, MR) R4D_EMIT(s, (KER<1, MR, OT, CH>), g, b, 0, w, xp, x_ld, yp, y_ld, Mp, N, K)
         if (ty == 1)      rc = Mp == 1 ? GW_L(iq2w_kernel, 1) : Mp <= 2 ? GW_L(iq2w_kernel, 2) : Mp <= 4 ? GW_L(iq2w_kernel, 4) : GW_L(iq2w_kernel, 8);
-        else if (ty == 2) rc = Mp == 1 ? GW_L(q5w_kernel, 1)  : Mp <= 2 ? GW_L(q5w_kernel, 2)  : Mp <= 4 ? GW_L(q5w_kernel, 4)  : GW_L(q5w_kernel, 8);
-        else if (ty == 3) rc = Mp == 1 ? GW_L(q6w_kernel, 1)  : Mp <= 2 ? GW_L(q6w_kernel, 2)  : Mp <= 4 ? GW_L(q6w_kernel, 4)  : GW_L(q6w_kernel, 8);
+        else if (ty == 2) rc = Mp <= 2 ? GW_L(q5w_kernel, 2)  : Mp <= 4 ? GW_L(q5w_kernel, 4)  : GW_L(q5w_kernel, 8);
+        else if (ty == 3) rc = Mp <= 2 ? GW_L(q6w_kernel, 2)  : Mp <= 4 ? GW_L(q6w_kernel, 4)  : GW_L(q6w_kernel, 8);
         else              rc = Mp == 1 ? GW_L(q8w_kernel, 1)  : Mp <= 2 ? GW_L(q8w_kernel, 2)  : Mp <= 4 ? GW_L(q8w_kernel, 4)  : GW_L(q8w_kernel, 8);
 #undef GW_L
         if (rc != RAD_OK) return rc;

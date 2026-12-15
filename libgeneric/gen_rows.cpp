@@ -2327,7 +2327,7 @@ extern "C" int rad_kernel_chain(int i) {
      * shortcut: an environment gate, move the rows into kChained once every plugin issuing them is measured. */
     static const bool ds41 = [] {
         const char* s = std::getenv("RADIANCE_DS41_CHAIN");
-        return s && !strcmp(s, "1");
+        return !(s && !strcmp(s, "0"));
     }();
     if (ds41 && (!strcmp(n, "mhc_contract_bf16") || !strcmp(n, "swiglu_clamped_bf16"))) return 2;
     return 0;

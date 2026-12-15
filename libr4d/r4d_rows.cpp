@@ -6221,7 +6221,7 @@ extern "C" int rad_kernel_chain(int i) {
      * shortcut: an environment gate, move a row into kChained once every plugin issuing it is measured. */
     static const bool ds41 = [] {
         const char* s = std::getenv("RADIANCE_DS41_CHAIN");
-        return s && !std::strcmp(s, "1");
+        return !(s && !std::strcmp(s, "0"));
     }();
     static const char* const kChainedDs41[] = {
         /* the GGML-coded weights: linears, lm_head, embedding, and routed experts (the launcher
