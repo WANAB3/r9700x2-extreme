@@ -6241,7 +6241,7 @@ extern "C" int rad_kernel_chain(int i) {
         "mhc_post_collapse_rmsnorm_bf16",
         /* the sparse attention and its indexer (ar_oneshot_3rank_exact is already in kChained) */
         "ds41_attn_sparse_sink_d512_bf16", "ds41_index_score_d128_bf16", "ds41_index_candidates",
-        "ds41_index_topk",
+        "ds41_index_topk", "dspark_walk_step_f32",
     };
     if (ds41)
         for (const char* p : kChainedDs41)
