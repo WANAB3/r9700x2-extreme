@@ -94,7 +94,7 @@ constexpr int kStagePitch = kStageElems / 2 + 1;      // dwords a row in LDS (33
 constexpr int kStagePieces = kWalkThreads * kStageElems / 8 / kWalkThreads;   // 16-byte pieces a thread a chunk (8)
 constexpr int kStageMaxRank = 256;                    // form 1's predecessor rows in LDS (8 KB): more LDS, fewer waves
 
-template <bool STAGED, bool HAS_MM, class CH = R4dUnchained>
+template <bool STAGED, bool HAS_MM, bool SINGLE_SEQ, class CH = R4dUnchained>
 __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
     const float* __restrict__ logits, long lpitch, const int* __restrict__ anchor, long astride,
     const unsigned long long* __restrict__ prev, long ppitch, int world,
@@ -102,10 +102,11 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
     unsigned long long* __restrict__ keys, long kpitch, int* __restrict__ tokens, long tpitch,
     int S, int step, int steps, int R, int V, int N, int voff, int succ_voff,
     const void* __restrict__ mm_r, unsigned mm_r_dt, const void* __restrict__ mm_t, unsigned mm_t_dt) {
-    __shared__ float su[kWalkSeqs * (STAGED ? kStageMaxRank : kWalkMaxRank)];
-    __shared__ int sprev[kWalkSeqs];
-    __shared__ unsigned long long sbest[kWalkSeqs * kWalkWaves];
-    __shared__ unsigned long long sbest2[kWalkSeqs * kWalkWaves];
+    constexpr int kSq = SINGLE_SEQ ? 1 : kWalkSeqs;
+    __shared__ float su[kSq * (STAGED ? kStageMaxRank : kWalkMaxRank)];
+    __shared__ int sprev[kSq];
+    __shared__ unsigned long long sbest[kSq * kWalkWaves];
+    __shared__ unsigned long long sbest2[kSq * kWalkWaves];
     __shared__ unsigned sw[STAGED ? kWalkThreads * kStagePitch : 1];
     float mr0 = 0, mr1 = 0, mr2 = 0, mr3 = 0, mt0 = 0, mt1 = 0, mt2 = 0, mt3 = 0;
     if constexpr (HAS_MM) {
@@ -123,8 +124,8 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
     const int j = blockIdx.x * kWalkThreads + tid;
     const bool live = step < steps && j < N;
 
-    for (int g0 = 0; g0 < S; g0 += kWalkSeqs) {
-        const int ng = S - g0 < kWalkSeqs ? S - g0 : kWalkSeqs;
+    for (int g0 = 0; g0 < S; g0 += kSq) {
+        const int ng = SINGLE_SEQ ? 1 : (S - g0 < kSq ? S - g0 : kSq);
         if (tid < ng) {
             const int s = g0 + tid;
             int p;
@@ -147,9 +148,9 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
         }
         __syncthreads();
 
-        float acc[kWalkSeqs];
+        float acc[kSq];
 #pragma unroll
-        for (int sl = 0; sl < kWalkSeqs; ++sl) acc[sl] = 0.0f;
+        for (int sl = 0; sl < kSq; ++sl) acc[sl] = 0.0f;
         if constexpr (STAGED) {
             const int base = blockIdx.x * kWalkThreads;
             const int nrows = N - base < kWalkThreads ? N - base : kWalkThreads;
@@ -187,8 +188,8 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
                         const float w0 = r4d_bf2f((r4d_u16)(w2 & 0xffffu)), w1 = r4d_bf2f((r4d_u16)(w2 >> 16));
                         const int r = c * kStageElems + 2 * dd;
 #pragma unroll
-                        for (int sl = 0; sl < kWalkSeqs; ++sl) {
-                            if (sl < ng) {
+                        for (int sl = 0; sl < kSq; ++sl) {
+                            if (SINGLE_SEQ || sl < ng) {
                                 acc[sl] = __fmaf_rn(su[sl * R + r], w0, acc[sl]);
                                 acc[sl] = __fmaf_rn(su[sl * R + r + 1], w1, acc[sl]);
                             }
@@ -207,8 +208,8 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
 #pragma unroll
                 for (int q = 0; q < 8; ++q) wf[q] = r4d_bf2f(v.h[q]);
 #pragma unroll
-                for (int sl = 0; sl < kWalkSeqs; ++sl) {
-                    if (sl < ng) {
+                for (int sl = 0; sl < kSq; ++sl) {
+                    if (SINGLE_SEQ || sl < ng) {
                         const float* u = su + sl * R + r0;
 #pragma unroll
                         for (int q = 0; q < 8; ++q) acc[sl] = __fmaf_rn(u[q], wf[q], acc[sl]);
@@ -217,8 +218,8 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
             }
         }
 #pragma unroll
-        for (int sl = 0; sl < kWalkSeqs; ++sl) {
-            if (sl < ng) {
+        for (int sl = 0; sl < kSq; ++sl) {
+            if (SINGLE_SEQ || sl < ng) {
                 unsigned long long k = 0ull;
                 if (live) {
                     float v = logits[(long)((g0 + sl) * steps + step) * lpitch + j] + acc[sl];
@@ -331,11 +332,19 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
     const bool staged = form == 1 && R <= kStageMaxRank;
     const bool has_mm = mm_r != nullptr && step < steps;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(S);
+    const bool s1 = (S == 1);
     auto launch = [&](auto st_tag, auto mm_tag, auto ch_tag) -> int {
         constexpr bool ST = decltype(st_tag)::value;
         constexpr bool MM = decltype(mm_tag)::value;
         using CH = decltype(ch_tag);
-        return R4D_EMIT(stream, (dspark_walk_step_kernel<ST, MM, CH>), dim3(blocks), dim3(kWalkThreads), 0,
+        if (s1)
+            return R4D_EMIT(stream, (dspark_walk_step_kernel<ST, MM, true, CH>), dim3(blocks), dim3(kWalkThreads), 0,
+                            lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world,
+                            (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, ks, (long)kpitch,
+                            (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)R, (int)V, (int)N,
+                            (int)voff, succ_voff, mm_r ? mm_r->data : nullptr, mm_r ? mm_r->dtype : 0u,
+                            mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u);
+        return R4D_EMIT(stream, (dspark_walk_step_kernel<ST, MM, false, CH>), dim3(blocks), dim3(kWalkThreads), 0,
                         lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world,
                         (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, ks, (long)kpitch,
                         (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)R, (int)V, (int)N,

@@ -373,7 +373,9 @@ struct Dsp {
     rad_kvgroup kv = 0;
     int64_t kv_bs = 0;
     /* the trunk's taps and the context pass, max_tok rows */
-    rad_buf src = 0, c = 0, cn = 0, ckv = 0, ckvn = 0;
+    rad_buf src = 0, c = 0, c_p = 0, cn = 0, ckv = 0, ckvn = 0;
+    int64_t fc_n_r = 0;
+    bool mk2_sharded = false;
     /* the query pass, Q rows */
     rad_buf x = 0, xn = 0, h0 = 0, h1 = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv_ = 0, kvn = 0, o = 0, oa = 0, attn_out = 0, poff = 0, apos = 0;
@@ -381,7 +383,7 @@ struct Dsp {
     ActQ act{};
     MoeQ::Wire mw{};
     rad_weight fc = 0, main_norm = 0, norm = 0, mk1 = 0, mk2 = 0;
-    rad_op c_tab = 0, c_fc = 0, c_norm = 0, sizing = 0;
+    rad_op c_tab = 0, c_fc = 0, c_ag = 0, c_norm = 0, sizing = 0;
     rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, q_tab = 0, poff_op = 0, apos_op = 0;
     rad_op contract = 0, fnorm = 0, pcn_fin = 0, ar_pcn_fin = 0, shared_one = 0;
     rad_op gather = 0, head = 0, topk = 0, pgather = 0, merge = 0, select = 0;
@@ -1127,14 +1129,15 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.ids = decl_b(b, nm.f("expert_ids"), RAD_I32, { T, c.top_k });
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, c.top_k });
     mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { c.n_expert + 1 });
-    if ((m.trim & kTrimRouteTable) && !m.dsp.on) {
-        /* The model's routing table (rad_route_table): each layer's router writes its own row at
-         * the model's expert count, so its report copies nothing. Not with the drafter, whose
-         * stages report as layers past the trunk from a wire of their own. */
-        mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_layer, c.n_expert },
+    if (m.trim & kTrimRouteTable) {
+        /* The model's routing table (rad_route_table): each trunk layer and (when active) each
+         * DSpark stage writes its own row directly, so its route_report copies nothing. */
+        const int64_t rt_layers = c.n_layer + (m.dsp.on ? m.dsp.n_stage : 0);
+        const int64_t rt_exp = std::max<int64_t>(c.n_expert, m.dsp.on ? m.dsp.n_expert : 0);
+        mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { rt_layers, rt_exp },
                          RAD_BUF_PERSIST);
         DS_TRY(rad_route_table(b, mw.ecnt));
-        mw.ecnt_pitch = c.n_expert;
+        mw.ecnt_pitch = rt_exp;
     } else {
         /* Persistent, not transient: the routing counts are what the file stager reads at each routed
          * layer's first expert op (Ctx::route_counts_device), and a transient buffer moves with the
@@ -1951,7 +1954,7 @@ static int dsp_walk_form(const RadBuildCtx* ctx) {
     if (!ctx->dspark_walk) return -1;
     if (const char* e = std::getenv("RADIANCE_DSPARK_WALK_FORM"); e && *e)
         return std::atoi(e) == 1 ? 1 : 0;
-    return 0;
+    return ctx->world_size > 1 ? 1 : 0;
 }
 
 static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
@@ -1964,7 +1967,14 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     auto bf = [&](const char* n, std::initializer_list<int64_t> s) { return decl_b(b, nm.f("%s", n), RAD_BF16, s); };
 
     /* ---- buffers: the context pass (a trunk step's rows), the query pass (Q rows), the head */
+    const char* dsp_tp_env = std::getenv("RADIANCE_DS41_DSPARK_TP");
+    const bool dsp_tp_on = !dsp_tp_env || std::strcmp(dsp_tp_env, "0") != 0;
     d.c = bf("dspark_main", { T, D });
+    if (dsp_tp_on && g.world == 2 && !m.zero && !m.release && D >= 512 &&
+        (D % (g.world * 16) == 0) && (T * (D / g.world) * 2 <= (16LL << 20))) {
+        d.fc_n_r = D / g.world;
+        d.c_p = bf("dspark_main_part", { T, d.fc_n_r });
+    }
     d.cn = bf("dspark_main_normed", { T, D });
     d.ckv = bf("dspark_ctx_kv", { T, hd });
     d.ckvn = bf("dspark_ctx_kv_normed", { T, hd });
@@ -1994,8 +2004,13 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     mw.ids = decl_b(b, nm.f("dspark_expert_ids"), RAD_I32, { Q, d.top_k });
     mw.ew = decl_b(b, nm.f("dspark_expert_weights"), RAD_F32, { Q, d.top_k });
     mw.eoff = decl_b(b, nm.f("dspark_expert_offsets"), RAD_I32, { d.n_expert + 1 });
-    /* Persistent for the same reason as the trunk's (expert_counts above). */
-    mw.ecnt = decl_b(b, nm.f("dspark_expert_counts"), RAD_I32, { d.n_expert }, RAD_BUF_PERSIST);
+    /* Persistent for the same reason as the trunk's (expert_counts above). Share rad_route_table when enabled. */
+    if (m.mw.ecnt_pitch > 0) {
+        mw.ecnt = m.mw.ecnt;
+        mw.ecnt_pitch = m.mw.ecnt_pitch;
+    } else {
+        mw.ecnt = decl_b(b, nm.f("dspark_expert_counts"), RAD_I32, { d.n_expert }, RAD_BUF_PERSIST);
+    }
     mw.sorted = decl_b(b, nm.f("dspark_expert_sorted"), RAD_I32, { Q * d.top_k });
     const int64_t d_n_ff = (m.moe_tp >= 2) ? m.n_ff_exp : c.n_ff;
     mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * d_n_ff });
@@ -2026,14 +2041,26 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     const int64_t nt = (int64_t)d.taps.size();
     /* The context pass runs on the attention ranks only (an attention-zero rank keeps no keys). */
     if (!m.zero) {
-        d.fc = lw(b, m, nm.f("dspark.fc.weight"), D, nt * D, grp_model());
+        if (d.fc_n_r > 0)
+            d.fc = lw(b, m, nm.f("dspark.fc.weight"), d.fc_n_r, nt * D, grp_model(),
+                      RAD_SHARD_ROW, g.rank * d.fc_n_r, (g.rank + 1) * d.fc_n_r);
+        else
+            d.fc = lw(b, m, nm.f("dspark.fc.weight"), D, nt * D, grp_model());
         d.main_norm = wt(b, nm.f("dspark.enc.output_norm.weight"), RAD_F32, { D }, grp_model());
         if (!d.fc || !d.main_norm) return RAD_E_INVAL;
     }
     d.norm = wt(b, nm.f("dspark.output_norm.weight"), RAD_F32, { D }, grp_model());
-    /* The Markov head's tables, [vocab, rank] each and replicated: the walk gathers rows by global id. */
+    /* The Markov head's tables: mk1 (pred) is looked up 1 row/step; mk2 (succ) is vocab-sharded
+     * when dspark-walk covers every sequence in the batch (succ_sharded=1 in dspark_walk_step). */
+    const int pre_wform = dsp_walk_form(ctx);
+    d.mk2_sharded = dsp_tp_on && !m.release && pre_wform >= 0 && g.world > 1 &&
+                    rad_op_declared(b, "dspark_walk_step") && (Q / d.block) >= g.max_seqs;
     d.mk1 = wt(b, nm.f("dspark.markov_w1.weight"), RAD_BF16, { c.n_vocab, d.rank }, grp_model(), RAD_ACCESS_VOCAB);
-    d.mk2 = wt(b, nm.f("dspark.markov_w2.weight"), RAD_BF16, { c.n_vocab, d.rank }, grp_model(), RAD_ACCESS_VOCAB);
+    if (d.mk2_sharded)
+        d.mk2 = wts(b, g, nm.f("dspark.markov_w2.weight"), RAD_BF16, { g.n_vocab, d.rank }, grp_model(),
+                    RAD_SHARD_ROW, g.vocab_off, g.vocab_off + g.n_vocab, RAD_ACCESS_VOCAB);
+    else
+        d.mk2 = wt(b, nm.f("dspark.markov_w2.weight"), RAD_BF16, { c.n_vocab, d.rank }, grp_model(), RAD_ACCESS_VOCAB);
     if (!d.norm || !d.mk1 || !d.mk2) return RAD_E_INVAL;
 
     /* ---- the context pass, and the drafter's window cache: the context keys of every committed
@@ -2055,7 +2082,16 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                      { RAD_RANGE("M", 1, T), RAD_INT("rot", c.rope), RAD_F64("theta", c.theta),
                        RAD_F64("scale", 1.0), RAD_STR("dtype", "f32") },
                      {}, {}, { m.cs_a });
-        d.c_fc = linear(b, m, T, d.fc, D, nt * D, d.src, d.c);
+        if (d.fc_n_r > 0) {
+            d.c_fc = linear(b, m, T, d.fc, d.fc_n_r, nt * D, d.src, d.c_p);
+            d.c_ag = op(b, "all_gather",
+                        { RAD_INT("world_size", g.world), RAD_INT("numel", T * d.fc_n_r),
+                          RAD_STR("dtype", "bf16"), RAD_INT("row", d.fc_n_r) },
+                        {}, { d.c_p }, { d.c });
+            if (!d.c_ag) return RAD_E_INVAL;
+        } else {
+            d.c_fc = linear(b, m, T, d.fc, D, nt * D, d.src, d.c);
+        }
         d.c_norm = rmsnorm(b, m, T, d.main_norm, D, d.c, d.cn);
         for (auto& L : d.st) {
             L.d_kv = linear(b, m, T, L.wkv, hd, D, d.cn, d.ckv);
@@ -2172,12 +2208,14 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     }
     /* The Markov walk: logits[i] + W2 . W1[prev(i)], prev(0) the anchor, greedily (dflash_select with no
      * hidden projection is exactly that bigram over the candidates). */
-    d.select = op(b, "dflash_select",
-                  { RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", d.block), RAD_INT("top_k", R),
-                    RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("anchor_stride", d.block),
-                    RAD_STR("dtype", "bf16") },
-                  { d.mk1, d.mk2 }, { d.cand_, d.unary }, { d.tokens });
-    if ((!d.pcn_fin && (!d.contract || !d.fnorm)) || !d.gather || !d.head || !d.topk || !d.select) return RAD_E_INVAL;
+    if (!d.mk2_sharded)
+        d.select = op(b, "dflash_select",
+                      { RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", d.block), RAD_INT("top_k", R),
+                        RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("anchor_stride", d.block),
+                        RAD_STR("dtype", "bf16") },
+                      { d.mk1, d.mk2 }, { d.cand_, d.unary }, { d.tokens });
+    if ((!d.pcn_fin && (!d.contract || !d.fnorm)) || !d.gather || !d.head || !d.topk ||
+        (!d.mk2_sharded && !d.select)) return RAD_E_INVAL;
     /* The full-vocabulary walk beside it, under dspark-walk (dsp_walk_form). Every
      * rank scores its own vocabulary shard (the head's logits are vocab-sharded) and the ranks agree on each
      * step's token through one all_gather of a u64 key (in a 16-byte slot) a sequence: the score's ordered bits
@@ -2209,7 +2247,8 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                                       RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("N", g.n_vocab),
                                       RAD_INT("vocab_off", g.vocab_off), RAD_INT("world", g.world),
                                       RAD_INT("anchor_stride", d.block), RAD_STR("dtype", "f32"),
-                                      RAD_INT("form", wform) },
+                                      RAD_INT("form", wform),
+                                      RAD_INT("succ_sharded", d.mk2_sharded ? 1 : 0) },
                                     { d.mk1, d.mk2 }, { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens });
                 wok = wok && w && rad_op_resolved(b, w);   /* declared, and a kernel serves it on this device */
                 d.wstep.push_back(w);
@@ -2236,6 +2275,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                         d.wfill ? "dspark_walk_step a step + all_gather" : "dflash_markov_greedy_f32", g.world, wform,
                         (long long)d.wseqs);
         } else {
+            if (d.mk2_sharded) return RAD_E_INVAL;
             /* Anything declared stays unissued: the top-K walk runs. */
             d.wfill = d.wag = d.wmarkov = 0;
             d.wstep.clear();
@@ -2556,7 +2596,12 @@ static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
     }
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
     RAD_ISSUE_N(x, d.c_tab, T, pos, brows(m.cs_a, g.max_ctx));
-    lin_issue(x, m, d.c_fc, T, brows(d.src, T), d.fc, brows(d.c, T));
+    if (d.c_ag) {
+        lin_issue(x, m, d.c_fc, T, brows(d.src, T), d.fc, brows(d.c_p, T));
+        RAD_ISSUE(x, d.c_ag, brows(d.c_p, T), brows(d.c, T));
+    } else {
+        lin_issue(x, m, d.c_fc, T, brows(d.src, T), d.fc, brows(d.c, T));
+    }
     RAD_ISSUE_N(x, d.c_norm, T, brows(d.c, T), RAD_W(d.main_norm), brows(d.cn, T));
     for (const auto& L : d.st) {
         lin_issue(x, m, L.d_kv, T, brows(d.cn, T), L.wkv, brows(d.ckv, T));
@@ -2737,8 +2782,9 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     } else {
         RAD_ISSUE_N(x, d.topk, N, brows(d.logits, N), brows(d.cand_, N), brows(d.unary, N), RAD_NONE);
     }
-    RAD_ISSUE_N(x, d.select, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE, praw(batch->token_ids, RAD_I32, T),
-                RAD_W(d.mk1), RAD_W(d.mk2), brows(d.tokens, S));
+    if (d.select)
+        RAD_ISSUE_N(x, d.select, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE, praw(batch->token_ids, RAD_I32, T),
+                    RAD_W(d.mk1), RAD_W(d.mk2), brows(d.tokens, S));
 }
 
 /* The ffn connection's mix, issued by the MoE block behind its routed gate_up (MoeQ::Beside). */

@@ -1,6 +1,6 @@
 # Radiance 2.9.0 — Strictly-Lossless 2x Radeon AI PRO R9700 (`gfx1201`) Optimizations
 
-Branch: `mod/r9700-extreme` (rebased onto upstream Radiance `v2.9.0`; preserves all Round 1–15 Flash-Next optimizations plus Wave 1–4 DeepSeek-V4.1-Flash-1214 RDNA4 acceleration and `advance.hip` GPU sample-prep)
+Branch: `mod/r9700-extreme` (rebased onto upstream Radiance `v2.9.0`; preserves all Round 1–15 Flash-Next optimizations plus Wave 1–5 DeepSeek-V4.1-Flash-1214 RDNA4 acceleration and `advance.hip` GPU sample-prep)
 
 This branch optimizes single-stream speculative decode throughput of **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** with **zero quality degradation** (`tp-wire: exact`, `kv-cache-dtype: bf16`, `state-cache-dtype: f32`, `--draft-coupling on`, `--draft-verify traversal`).
 
@@ -186,7 +186,7 @@ Measured back-to-back on the same host state (`max-num-seqs=2`, `gpu-headroom-mi
 | + Paged attn `streamV` (48→0 VGPR spills) | `338.36 tok/s` (`471.6/287.7/255.8`) | `304.46 tok/s` | `17,703 µs` (`-13 µs`) | — |
 | **+ `router_gemm_topk_scatter` 32-WGP spread** | **`339.95 tok/s`** (`474.2/288.9/256.8`) | **`305.68 tok/s`** | **`17,438 µs` (`-1,216 µs`)** | **`248.97 tok/s` (`+19.7`)** |
 
-## Radiance v2.9.0 Rebase: DeepSeek-V4.1-Flash-1214 (Waves 1–4) & GPU `advance.hip` Sample-Prep
+## Radiance v2.9.0 Rebase: DeepSeek-V4.1-Flash-1214 (Waves 1–5) & GPU `advance.hip` Sample-Prep
 
 ### DeepSeek-V4.1-Flash-1214 Uncensored Progression (2× R9700, TP=2, 100% Lossless)
 
@@ -199,11 +199,17 @@ Target model: `ds41-1214-iq1s-uncensored-dspark-iq3.rad` (Unsloth `UD-IQ1_S` + P
 | Wave 1 (`CHAIN_MAX_TOK=8`) | `74.40 tok/s` | `68.99 tok/s` | — | Raise GGML AQL chaining token limit to 8 |
 | Wave 2A (`43410911`) | `78.45 tok/s` (`code 98.32`) | `72.48 tok/s` | `35.5 ms` | Exact-integer BF16 WMMA `q5w_kernel` / `q6w_kernel` + `r4d_ggml_wmma_moe` hooks |
 | Wave 2B (`2a51f7e0`) + Wave 3A/3B (`291aeace`) | `90.32 tok/s` (`code 112.64`) | `83.27 tok/s` (`88.64` w/ `TRIM=5, kParM=16`) | `33.5 ms` (`30.4 ms`) | TP=2 `gg_split` expert sharding, exact BF16 WMMA `iq1w`/`iq3w` (LDS LUTs), 5-wave single-pass `K=1280` `iqw_moe_k5_kernel`, `embed_replicated`, fused DSpark & final mHC/AR, `RADIANCE_R4D_MOE_LIVE=1` |
-| **Wave 4 Final (`cc252b4a`) + Calm Mover** | **`96.83 tok/s`** (`E2E 90.65`; `code 115.96`, `edit 94.71`, `math 87.72`, `jp 85.92`, `prose 68.97`) | **`93.53 tok/s`** (`E2E 85.39`; `edit 93.25`, `code 90.85`, `jp 88.07`, `math 85.97`, `prose 68.82`) | **`27.6 ms` Prod / `30.3 ms` Greedy** | Default-ON `RADIANCE_DS41_CHAIN` (`97.6%` chained, `5/5` bit-identical SHA-256 vs `=0`), `kGenChainMaxRows=48`, `q56w Mp<=2 -> MR=2`, AVX-512 `kParM=16` Engram gather, calm mover (`MOVES=4, HYST=2.20, MIN_GAIN=4.00, DECAY=0.992, SHADOW=4, PRIOR=32, TRIM=5`) |
+| Wave 4 Final (`cc252b4a` / `d5533bf7`) + Calm Mover | `96.83 tok/s` (Prod20 `99.33`, `seed=101` `103.83`) | `93.53 tok/s` (`95.83` w/ profile) | `27.6 / 30.3 ms` | Default-ON `RADIANCE_DS41_CHAIN` (`97.6%` chained, `5/5` SHA-256), `kGenChainMaxRows=48`, `q56w Mp<=2 -> MR=2`, AVX-512 `kParM=16` Engram, calm mover (`SHADOW=4, TRIM=5`) |
+| Wave 5A (`febc1078`) | `seed=101` `109.42 tok/s` (`E2E 95.59`) | `98.65 tok/s` (`E2E 86.26`, `5/5` SHA) | `23.8 ms` trunk / `2.54 ms` DSpark | TP=2 `engram_kv` shard, `q5w`/`q6w` `MR=6`, `iq2w`/`iq3w` VGPR cuts, `iqw_moe_sa`/`iq2w_moe_sa` `M8` half-LDS |
+| **Wave 5 Final (Pure-GPU Bit-Exact + Calm-DMA Mover)** | **Prod20 `106.11 tok/s`** (`E2E 93.66`, med **`100.32`**, `seed=101` **`111.98`** [peak `112.93`]) | **`100.40 tok/s`** (`E2E 87.49`; **`102.32`** w/ `MOVES=4`, **`5/5` SHA-256**) | **`23.9 ms` mean (`32.3 ms` M=5..6) / `2.26 ms` DSpark / `0.14 ms` ctx** | `dspark.markov_w1` RAM (`-63.1 MiB/card`), `d.fc` & `d.mk2` TP=2 shard (`-57.3 MiB/card`, static VRAM `3.95 -> 3.83 GiB`), `kTrimRouteTable` (`STEP_TRIM=7`) w/ DSpark, `dspark_walk_step` `SINGLE_SEQ` + `form=1`, `iqw_moe_k5` `M8` half-LDS + tight `s_pass[64]`, `ds41_attn_dec` `hr<=128`, `dspark_min_k=1` default, `SHADOW=2`, `SCRATCH_RESERVE_MIB=16`, calm-DMA mover (`MOVES=3, HYST=2.60, MIN_GAIN=5.00, DECAY=0.994, PRIOR=48`) |
 
-- **Prod20 multi-seed verification** (`5` tasks × `4` seeds = `20` runs, `T=0.6, top_p=0.95`, 256 tok): **MEAN DEC `99.33 tok/s`** (`E2E 87.37`, median `94.70`; **`seed=101` avg `103.83 tok/s`**, `seed=202` `99.40`, `seed=303` `97.47`, `seed=404` `96.60`; per-task 4-seed mean: `edit 121.57`, `math 112.04` [peak `128.3`], `jp 95.22`, `code 86.86`, `prose 80.94`).
-- **16K Prefill** (`18,578 tok`, `max-num-batched-tokens=128`): **`1,296.5 tok/s`** (`14.33 s`). Sanity: `17*23 -> '391'`, `capital of France -> 'Paris'`, `日本の首都 -> '東京です。'`.
-- **DS41 Hardware Roofline (`RADIANCE_AQL_STAMP`)**: `97.6%` of dispatches AQL-chained (`0.38 ms` idle gap on `27.54 ms` M=3..4 pass); DSpark median `2.10 ms`; Verify `M=1..2` `19.37 ms` (`15.39 ms` min), `M=3..4` `27.54 ms`, `M=5..6` `36.86 ms`. With `87.71%–87.85%` routed hits, the remaining `12.2%` host-streamed misses saturate PCIe Gen5 x8 bandwidth — directly on the hardware roofline.
+- **Wave 5 Final Prod20 multi-seed verification** (`5` tasks × `4` seeds = `20` runs, `T=0.6, top_p=0.95`, 256 tok): **MEAN DEC `106.11 tok/s`** (`E2E 93.66`, median **`100.32`**; **`seed=101` avg `111.98 tok/s`**, `seed=202` `105.12`, `seed=303` `103.95`, `seed=404` `103.39`; per-task 4-seed mean: `edit 132.78`, `math 116.67` [peak `135.2`], `jp 100.76`, `code 93.55`, `prose 86.80`). **`+6.78 tok/s` (`+6.8%`) over Wave 4 Prod20 (`99.33`)**.
+- **Wave 5 Final Greedy verification** (`T=0.0`, 256 tok, 5 tasks): **`100.40 tok/s`** (`E2E 87.49`; `edit 106.77`, `math 102.78`, `jp 101.33`, `code 99.18`, `prose 91.92`) with **`5/5` bit-identical SHA-256** against Wave 4 golden outputs (`+49.2%` vs `v2.9.0` baseline `67.29`). With fast-adapt `MOVES=4, HYST=2.20, MIN_GAIN=4.00, PRIOR=32`, cold Greedy reaches **`102.32 tok/s`** (`E2E 89.28`, `5/5` SHA-256) and `seed=101` reaches `111.89 tok/s`.
+- **Verification & Non-Regression**:
+  - Sanity (`T=0.0`): `17 * 23 -> '391'`, `capital of France -> 'Paris'`, `日本の首都 -> '東京です。'`.
+  - Unit & GPU tests: `deepseek41_test` (`3,115/3,115` PASS), `r4d_ggml_wmma_device_test` (`742,590/742,590` PASS at `MOE_LIVE=1` and `0`), `r4d_selftest` (`dspark_walk_step_f32` and `ds41_attn_sparse_sink_d512_bf16` all PASS), `ctest` (`place_test`, `place_test_card`, `config_test`, `advance_test`, `sched_test`, `engine_*` 12/12 PASS).
+  - Non-DS41 non-regression (`Qwen4-35B-A3B-FP8` + DFlash2, TP=2): `code 218.1 tok/s`, `math 235.5 tok/s` (`391`).
+- **Wave 5 Critical-Path Profile (`RADIANCE_AQL_STAMP=30`, true `end_ns` frontier)**: DSpark draft pass `2.54 -> 2.26 ms` (`min 1.85 ms`); DSpark context pass `0.17 -> 0.14 ms` (`q5w` `0.123 -> 0.075 ms`); Trunk slow (`M=5..6`) `34.36 -> 32.34 ms` (`iqw_moe_k5` `6.02 -> 5.26 ms`, `ds41_attn_dec` `2.37 -> 2.04 ms`, `iq2w_moe_sa` `3.02 -> 2.70 ms`, `iqw_moe_sa` `11.12 -> 10.83 ms`). Calm-DMA mover (`MOVES=3, HYST=2.60, MIN_GAIN=5.00`) cuts H2D DMA `-31%` (`18.5 -> 12.6 GiB` on quick) with `0` move-record starvations (`185 -> 0`), lifting Prod `+1.3 tok/s` at identical `88.45%` routed hits.
 
 #### DS41 Tested & Rejected (Reverted)
 - `mhc_mix` `kMixCols = 256`: identical `ms/step`, `+0.03 ms` on `mix_finish`, altered FP32 reduction order (reverted to upstream `1024`).
@@ -211,6 +217,14 @@ Target model: `ds41-1214-iq1s-uncensored-dspark-iq3.rad` (Unsloth `UD-IQ1_S` + P
 - `RADIANCE_HEAT_MOVES=0`: frozen residency dropped routed hit rate `87.2% -> 76.9%` (`78.74 tok/s`).
 - `expert-pin-top: 0.30`: lowered routed hit rate `87.4% -> 85.5%`.
 - `draft-suffix: on` and `kv-cache-dtype: fp8` on DS41: slight decode regressions.
+- Stage B3 CPU hybrid MoE tail (`rows >= 4` gated): `-5.4 tok/s` Greedy / `-5.0 tok/s` Prod (DDR5-5600 contention with dual PCIe Gen5 x8 host-pool reads + 40 table refreshes/step).
+- Cold-first MoE expert ordering (`hlo0`/`hhi0`): `-1.8` Greedy / `-2.2` Prod (bursts PCIe Gen5 cold reads at `t=0` across all 64 CUs).
+- Alternating `shared_slice` parity (`shared_alt`): altered `(S0+R0)+(S1+R1)` float sum order (`0/5` SHA-256).
+- `swiglu_clamped_v4`, `mix_split` `RS=4/8` (`rows <= 8`), `sh_down_first`: slight regressions (`-0.2` to `-8.0 tok/s`); upstream `RS=1` and scalar `swiglu` remain faster.
+- Sharding `comp_w` + `iq_w` (7 cross-GPU `all_gather`s): `-0.37` Greedy / `-0.18` Prod vs sharding only `d.fc` + `d.mk2` (exact TP=2 break-even is `~20 us/all_gather` vs `~120 us/100 MiB` VRAM freed).
+- `ds41_attn_dec` `hr <= 256` (from Wave 5A): forced `HG=4` instead of `HG=8` at `M=5..6`, doubling KV reads (`+0.33 ms`); reverted to `hr <= 128`.
+- Adaptive `SR=2/4/6` sub-`M8` MoE tiles (`iqw_moe_sa`/`iqw_moe_k5`/`iq2w_moe_sa`): L0/L1 cache & PCIe contention at 64 w/CU lost `-0.28` Greedy / `-0.76` Prod vs `SR=8` (`M8`) + tight `s_pass[64]`.
+- `RADIANCE_R4D_IQ_K5=0` and `RADIANCE_R4D_MOE_LIVE=2`: `-4.07 tok/s` (`0/5` SHA) and `-0.52 tok/s` respectively.
 
 ### GPU `advance.hip` Sample-Prep & Burst Verification (`91fe7626`, Flash-Next `v2.9.0`)
 

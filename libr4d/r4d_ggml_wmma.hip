@@ -360,9 +360,10 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_sa_kernel(const uint8_t* __r
         int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
     if (CH::on) r4d_chain_wait();
     constexpr int SR = M8 ? 8 : 16;
+    constexpr int kPassCap = M8 ? 64 : kGwListMax;
     __shared__ float sP[2][KW][SR][16];
     __shared__ unsigned s_has[kGwNe / 32];
-    __shared__ int s_pass[kGwListMax];
+    __shared__ int s_pass[kPassCap];
     __shared__ int s_np;
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
@@ -395,7 +396,7 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_sa_kernel(const uint8_t* __r
                 int r0 = off[e], r1 = off[e + 1];
                 r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
                 r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
-                for (int p0 = r0; p0 < r1 && np < kGwListMax; p0 += SR)
+                for (int p0 = r0; p0 < r1 && np < kPassCap; p0 += SR)
                     s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < SR ? r1 - p0 : SR) - 1) << 20);
             }
         s_np = np;
@@ -1237,16 +1238,18 @@ __device__ __forceinline__ void iqw_load_lds(uint16_t* s_iq1, uint32_t* s_pair, 
 /* Single-pass 5-wave kernel for nb == 5 (K == 1280, DeepSeek-V4.1 TP=2 even down projection):
  * 5 waves (160 threads) = 1 N-tile/WG, 1 block/wave, zero K-loop, zero double-buffering registers.
  * Works identically for IQ2_XXS (TY=1), IQ1_S (TY=4), and IQ3_XXS (TY=5). */
-template <int TY, class CH>
+template <int TY, class CH, bool M8 = false>
 __global__ __launch_bounds__(5 * 32) void iqw_moe_k5_kernel(const uint8_t* __restrict__ W,
         const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
         long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
         int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
     if (CH::on) r4d_chain_wait();
     constexpr int BB = (TY == 1) ? 66 : (TY == 4) ? 50 : 98;
-    __shared__ float sP[2][5][16][16];
+    constexpr int SR = M8 ? 8 : 16;
+    constexpr int kPassCap = M8 ? 64 : kGwListMax;
+    __shared__ float sP[2][5][SR][16];
     __shared__ unsigned s_has[kGwNe / 32];
-    __shared__ int s_pass[kGwListMax];
+    __shared__ int s_pass[kPassCap];
     __shared__ int s_np;
     __shared__ uint16_t s_iq1[TY == 4 ? 2048 : 1];
     __shared__ uint32_t s_pair[TY == 4 ? 32 : 1];
@@ -1283,8 +1286,8 @@ __global__ __launch_bounds__(5 * 32) void iqw_moe_k5_kernel(const uint8_t* __res
                 int r0 = off[e], r1 = off[e + 1];
                 r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
                 r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
-                for (int p0 = r0; p0 < r1 && np < kGwListMax; p0 += 16)
-                    s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < 16 ? r1 - p0 : 16) - 1) << 20);
+                for (int p0 = r0; p0 < r1 && np < kPassCap; p0 += SR)
+                    s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < SR ? r1 - p0 : SR) - 1) << 20);
             }
         s_np = np;
     }
@@ -1310,11 +1313,13 @@ __global__ __launch_bounds__(5 * 32) void iqw_moe_k5_kernel(const uint8_t* __res
             acc = iq1w_tile<8, true>(row, xr, 1280, wave, 5, h, s_iq1, s_pair, dead);
         else
             acc = iq3w_tile<8, true>(row, xr, 1280, wave, 5, h, s_iq3, dead);
-        float (*sp)[16][16] = sP[q & 1];
+        float (*sp)[SR][16] = sP[q & 1];
+        if (!M8 || h == 0) {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) sp[wave][h * 8 + j][c] = acc[j];
+            for (int j = 0; j < 8; ++j) sp[wave][h * 8 + j][c] = acc[j];
+        }
         __syncthreads();
-        for (int idx = tid; idx < 256 && live; idx += 160) {
+        for (int idx = tid; idx < SR * 16 && live; idx += 160) {
             const int r = idx >> 4, cc = idx & 15;
             if (r >= Mp) continue;
             float sum = sp[0][r][cc] + sp[1][r][cc] + sp[2][r][cc] + sp[3][r][cc] + sp[4][r][cc];
@@ -1421,9 +1426,10 @@ __global__ __launch_bounds__(KW * 32) void iqw_moe_sa_kernel(const uint8_t* __re
     if (CH::on) r4d_chain_wait();
     constexpr int BB = (TY == 4) ? 50 : 98;
     constexpr int SR = M8 ? 8 : 16;
+    constexpr int kPassCap = M8 ? 64 : kGwListMax;
     __shared__ float sP[2][KW][SR][16];
     __shared__ unsigned s_has[kGwNe / 32];
-    __shared__ int s_pass[kGwListMax];
+    __shared__ int s_pass[kPassCap];
     __shared__ int s_np;
     __shared__ uint16_t s_iq1[TY == 4 ? 2048 : 1];
     __shared__ uint32_t s_pair[TY == 4 ? 32 : 1];
@@ -1461,7 +1467,7 @@ __global__ __launch_bounds__(KW * 32) void iqw_moe_sa_kernel(const uint8_t* __re
                 int r0 = off[e], r1 = off[e + 1];
                 r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
                 r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
-                for (int p0 = r0; p0 < r1 && np < kGwListMax; p0 += SR)
+                for (int p0 = r0; p0 < r1 && np < kPassCap; p0 += SR)
                     s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < SR ? r1 - p0 : SR) - 1) << 20);
             }
         s_np = np;
@@ -1590,7 +1596,14 @@ extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab,
             if (gy5 > (unsigned)L) gy5 = (unsigned)L;
         }
         const dim3 g5(gx5, gy5), b5(5 * 32);
-#define GW_K5(TVAL, CH) R4D_EMIT(s, (iqw_moe_k5_kernel<TVAL, CH>), g5, b5, 0, (const uint8_t*)W,             (const uint8_t* const*)Wtab, w_es, (const __hip_bfloat16*)x, (long)x_ld, sorted, off,             T, ne, top_k, a_sorted, AR, (__hip_bfloat16*)y, (long)y_ld, N, K)
+        if (T <= 64) {
+#define GW_K5_8(TVAL, CH) R4D_EMIT(s, (iqw_moe_k5_kernel<TVAL, CH, true>), g5, b5, 0, (const uint8_t*)W,             (const uint8_t* const*)Wtab, w_es, (const __hip_bfloat16*)x, (long)x_ld, sorted, off,             T, ne, top_k, a_sorted, AR, (__hip_bfloat16*)y, (long)y_ld, N, K)
+            if (ty == 1) return chain ? GW_K5_8(1, r4dchain) : GW_K5_8(1, R4dUnchained);
+            if (ty == 4) return chain ? GW_K5_8(4, r4dchain) : GW_K5_8(4, R4dUnchained);
+            return chain ? GW_K5_8(5, r4dchain) : GW_K5_8(5, R4dUnchained);
+#undef GW_K5_8
+        }
+#define GW_K5(TVAL, CH) R4D_EMIT(s, (iqw_moe_k5_kernel<TVAL, CH, false>), g5, b5, 0, (const uint8_t*)W,             (const uint8_t* const*)Wtab, w_es, (const __hip_bfloat16*)x, (long)x_ld, sorted, off,             T, ne, top_k, a_sorted, AR, (__hip_bfloat16*)y, (long)y_ld, N, K)
         if (ty == 1) return chain ? GW_K5(1, r4dchain) : GW_K5(1, R4dUnchained);
         if (ty == 4) return chain ? GW_K5(4, r4dchain) : GW_K5(4, R4dUnchained);
         return chain ? GW_K5(5, r4dchain) : GW_K5(5, R4dUnchained);
@@ -1598,7 +1611,7 @@ extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab,
     }
     const dim3 g(gx, gy), b(KW * 32);
     if (ty == 4 || ty == 5) {
-        if (nb >= 4 && T <= 64 && L + (T + 7) / 8 + 1 <= kGwListMax) {
+        if (nb >= 4 && T <= 64) {
 #define GW_IQW_SA8(TVAL, CH) R4D_EMIT(s, (iqw_moe_sa_kernel<TVAL, CH, true>), g, b, 0, (const uint8_t*)W,             (const uint8_t* const*)Wtab, w_es, (const __hip_bfloat16*)x, (long)x_ld, sorted, off,             T, ne, top_k, a_sorted, AR, (__hip_bfloat16*)y, (long)y_ld, N, K)
             if (ty == 4) return chain ? GW_IQW_SA8(4, r4dchain) : GW_IQW_SA8(4, R4dUnchained);
             return chain ? GW_IQW_SA8(5, r4dchain) : GW_IQW_SA8(5, R4dUnchained);
@@ -1629,7 +1642,7 @@ extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab,
      * grid; under RADIANCE_R4D_MOE_LIVE a block walks several experts and its first thread's list
      * costs more than it saves), its rows hold at least 4 blocks (3 measured slower) and its passes
      * fit the list (a pass's first row takes 10 bits); the walking kernel otherwise. */
-    if (nb >= 4 && T <= 64 && L + (T + 7) / 8 + 1 <= kGwListMax) {
+    if (nb >= 4 && T <= 64) {
 #define GW_MOE_SA8(CH) R4D_EMIT(s, (iq2w_moe_sa_kernel<CH, true>), g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
                                (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,      \
                                (__hip_bfloat16*)y, (long)y_ld, N, K)

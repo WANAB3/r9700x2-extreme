@@ -468,10 +468,24 @@ int plan_check_weights_pool(const Plan& p, int64_t pool_bytes);
  * only by `embed_lookup_planes` (its planes read in place, each plane its own view) is one too.
  * Shared by the budget resolver and the planner. */
 bool read_only_by(const Program& prog, rad_weight w, const char* op);
+inline bool is_walk_pred_table(const Program& prog, rad_weight w) {
+    bool read = false;
+    for (const OpInfo& o : prog.ops) {
+        for (size_t i = 0; i < o.weights.size(); ++i) {
+            if (o.weights[i] != w) continue;
+            if (i != 0 || (o.op != "dspark_walk_step" && o.op != "dflash_markov_greedy_f32" &&
+                           o.op != "dflash_select"))
+                return false;
+            read = true;
+        }
+    }
+    return read;
+}
 inline bool is_embedding_table(const Program& prog, rad_weight w) {
     return read_only_by(prog, w, "embed_lookup") || read_only_by(prog, w, "embed_tq") ||
            read_only_by(prog, w, "embed_exl3i") ||
-           read_only_by(prog, w, "embed_lookup_ggml");
+           read_only_by(prog, w, "embed_lookup_ggml") ||
+           is_walk_pred_table(prog, w);
 }
 inline bool is_ngram_table(const Program& prog, rad_weight w) {
     return read_only_by(prog, w, "embed_lookup_q") || read_only_by(prog, w, "embed_lookup_planes");

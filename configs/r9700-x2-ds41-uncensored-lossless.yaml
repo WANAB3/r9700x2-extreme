@@ -9,28 +9,29 @@
 #   - kv-cache-dtype: bf16      (unquantized BF16 KV cache)
 #   - exact-integer BF16 WMMA   (0.5 BF16 ULP, 742,590/742,590 PASS in r4d_ggml_wmma_device_test)
 #   - RADIANCE_DS41_CHAIN=1     (default ON, 97.6% AQL chained; 5/5 bit-identical SHA-256 vs =0)
-#   - dspark-walk: on           (exact speculative verification + adaptive K=0..5 cutoff tau=0.720;
+#   - dspark-walk: on           (exact speculative verification + adaptive K=1..5 cutoff tau=0.720 min=1;
 #                                set RADIANCE_DSPARK_CUTOFF=0 to disable adaptive cutoff)
 #
-# Verified B=1 throughput (2x R9700, TP=2, Wave 4 final + calm mover):
-#   - Prod20 mean (T=0.6, top_p=0.95, 5 tasks x 4 seeds): 99.33 tok/s DEC (median 94.70, seed=101 avg 103.83;
-#                                                          edit 121.57 / math 112.04 [peak 128.3] / jp 95.22 / code 86.86 / prose 80.94)
-#   - Prod5 (T=0.6, top_p=0.95, 256 tok):                 96.83 tok/s DEC (27.6 ms/step; code 115.96 / edit 94.71 / math 87.72 / jp 85.92 / prose 68.97)
-#   - Greedy (T=0.0, 256 tok):                            93.53 tok/s DEC (30.3 ms/step, +39.0% vs v2.9.0 baseline 67.29)
-#   - Prefill 16K (18,578 tok):                           1,296.5 tok/s (14.33 s)
+# Verified B=1 throughput (2x R9700, TP=2, Wave 5 final + calm-DMA mover):
+#   - Prod20 mean (T=0.6, top_p=0.95, 5 tasks x 4 seeds): 106.11 tok/s DEC (E2E 93.66, median 100.32, seed=101 avg 111.98;
+#                                                          edit 132.78 / math 116.67 [peak 135.2] / jp 100.76 / code 93.55 / prose 86.80)
+#   - Greedy (T=0.0, 256 tok, 5/5 bit-identical SHA-256): 100.40 tok/s DEC (E2E 87.49, +49.2% vs v2.9.0 baseline 67.29;
+#                                                          102.32 tok/s with fast-adapt MOVES=4/HYST=2.20/MIN_GAIN=4.00/PRIOR=32)
+#   - Static VRAM / routed residency:                     3.83 GiB/card static (-120.5 MiB/card vs Wave 4), 88.33-88.45% quick / 87.22-87.36% full 25-req
 #
 # Usage:
 #   export RADIANCE_API_KEY="your-secret-key"
 #   export HIP_VISIBLE_DEVICES=0,1
 #   export RADIANCE_HOME="$PWD/build/radiance_home"
-#   # Calm heat-mover & step-trim tuning (cuts PCIe mover DMA -56%, keeps ~87.8% routed hits):
-#   export RADIANCE_DS41_STEP_TRIM=5
-#   export RADIANCE_HEAT_PROFILE_PRIOR=32
-#   export RADIANCE_PLACE_SHADOW=4
-#   export RADIANCE_HEAT_MOVES=4
-#   export RADIANCE_HEAT_HYST=2.20
-#   export RADIANCE_HEAT_MIN_GAIN=4.00
-#   export RADIANCE_HEAT_DECAY=0.992
+#   # Wave 5 calm-DMA heat-mover & step-trim tuning (0 move-record starvations, -31% mover DMA vs MOVES=4):
+#   export RADIANCE_DS41_STEP_TRIM=7
+#   export RADIANCE_PLACE_SHADOW=2
+#   export RADIANCE_SCRATCH_RESERVE_MIB=16
+#   export RADIANCE_HEAT_PROFILE_PRIOR=48
+#   export RADIANCE_HEAT_MOVES=3
+#   export RADIANCE_HEAT_HYST=2.60
+#   export RADIANCE_HEAT_MIN_GAIN=5.00
+#   export RADIANCE_HEAT_DECAY=0.994
 #   ./build/bin/radiance --config configs/r9700-x2-ds41-uncensored-lossless.yaml
 
 server:

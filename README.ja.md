@@ -27,13 +27,11 @@
 
 2× Radeon AI PRO R9700（`COMPUTE` DPM、無低電圧、VRAM 64 GiB）· Ryzen 9 9950X3D · 128 GiB DDR5-5600 · PCIe Gen5 x8/x8 · Gen5 NVMe（103 GiB ディスク Engram）· `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `placement=expert_tiered`, `copyless-residents=true`, `dspark-walk=on`（`UD-IQ1_S` + Piecrust rank-2 + コンパクト `IQ3_XXS`/`Q5_K` DSpark、計 233 GB）。
 
-| ワークロード | `v2.9.0` クリーン基準（`4a29f624`） | `r9700x2-extreme` Wave 4 最終（`cc252b4a`） | 向上幅 |
+| ワークロード | `v2.9.0` クリーン基準（`4a29f624`） | `r9700x2-extreme` Wave 5 最終 | 向上幅 |
 |---|---:|---:|---:|
-| Prod20 平均（`T=0.6, p=0.95`, 5 タスク × 4 シード） | — | **`99.33 tok/s`**（中央値 `94.70`、`seed=101` 平均 **`103.83`**；edit `121.57` / math `112.04` [最大 `128.3`] / jp `95.22` / code `86.86` / prose `80.94`） | — |
-| Prod5（`T=0.6, p=0.95`, 256 tok） | `72.46 tok/s`（`39.4 ms/step`） | **`96.83 tok/s`**（`27.6 ms/step`；code `115.96` / edit `94.71` / math `87.72` / jp `85.92` / prose `68.97`） | **`+24.37 tok/s` (+33.6%)** |
-| Greedy（`T=0.0`, 256 tok） | `67.29 tok/s`（`42.8 ms/step`） | **`93.53 tok/s`**（`30.3 ms/step`；edit `93.25` / code `90.85` / jp `88.07` / math `85.97` / prose `68.82`） | **`+26.24 tok/s` (+39.0%)** |
-| 16K Prefill（`18,578 tok`, `max-num-batched-tokens=128`） | — | **`1,296.5 tok/s`**（`14.33 s`） | — |
-| 品質・数値整合性 | 基準 | **厳密整数 BF16 WMMA**（`0.5 BF16 ULP`, `742,590/742,590` PASS）· `DS41_CHAIN=0/1` 間で `5/5` SHA-256 ビット完全一致 · ルーテッドヒット率 `87.85%` | 完全無劣化 |
+| Prod20 平均（`T=0.6, p=0.95`, 5 タスク × 4 シード） | — | **`106.11 tok/s`**（`E2E 93.66`、中央値 **`100.32`**、`seed=101` 平均 **`111.98`**；edit `132.78` / math `116.67` [最大 `135.2`] / jp `100.76` / code `93.55` / prose `86.80`） | **Wave 4 (`99.33`) 比 `+6.78 tok/s`** |
+| Greedy（`T=0.0`, 256 tok, 5 タスク） | `67.29 tok/s`（`42.8 ms/step`） | **`100.40 tok/s`**（`E2E 87.49`；edit `106.77` / math `102.78` / jp `101.33` / code `99.18` / prose `91.92`；高速追従 `MOVES=4` 時 **`102.32 tok/s`**） | **`+33.11 tok/s` (+49.2%)** |
+| 品質・数値整合性 | 基準 | **厳密整数 BF16 WMMA**（`0.5 BF16 ULP`, `742,590/742,590` PASS）· Wave 4 と **`5/5` SHA-256 ビット完全一致** · ルーテッドヒット率 `88.45%`（短時間）/ `87.36%`（25 回通算）· 静的 VRAM `3.83 GiB/card` | 完全無劣化 |
 
 ### 1× R9700（TP=1）完全無劣化 AVX-512 ハイブリッド MoE
 
@@ -94,7 +92,7 @@
   - エントロピー連動の検証許容幅（`RADIANCE_VERIFY_TOL` + `RADIANCE_VERIFY_ENTROPY=1`, `abi/rad_mtp_traversal.h`, `plugin/spechub/spechub.{h,hip}`, `core/sample/sampler.cpp`）: 高確信度トークン（`p1 >= 0.85`：コード構文・数値・固有名詞）では許容幅を `0.50×` に厳格化し、迷いやすい箇所（`p1 <= 0.60`）でのみ緩和。あわせて `libr4d/r4d_sample_stages_f32.hip` に 1 パス `k=2..4` レジスタ高速パスを追加。
   - 実行時 QSA top-k 上書き（`RADIANCE_QSA_TOPK`, `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`）および Greedy + Sampled 投機ツリー（`gtree=1`、`core/engine_draft.cpp` の `serial_graft_st_u_` 初期化漏れ修正を含む）。
 - **VRAM & ランタイム**: ホスト RAM 上の `token_embd.weight` 複製（追加 VRAM 0 で `op_embed_ar` を完全削除）、使用頻度プロファイル順の起動時貸出スロット先読み、Prefill 後の高速なアリーナ再貸出、デコード / MTP バッチ転送の圧縮、PLE gather の直接 VRAM 書き出し。
-- **DeepSeek-V4.1-Flash-1214 & `v2.9.0` RDNA4 高速化**: TP=2 GGML エキスパート分割（`gg_split`）、`Q5_K`/`Q6_K`（`Mp <= 2 -> MR = 2` 占有率改善含む）および MoE `IQ1_S`/`IQ3_XXS` 向け厳密整数 BF16 WMMA カーネル（LDS LUT ＋ 5-wave 単一パス `K=1280` `iqw_moe_k5_kernel`）、DSpark・最終 mHC/AR 融合パス、RAM 複製埋め込み（`embed_replicated`）、既定有効の `RADIANCE_DS41_CHAIN`（AQL チェーニング率 `97.6%`, `kGenChainMaxRows = 48`）、AVX-512 並列 Engram ギャザー（`kParM = 16`）、無劣化 DSpark top-2 マージン動的打ち切り（`tau=0.720`, `RADIANCE_DSPARK_CUTOFF=0` で無効化可）、および Calm ヒートムーバー調整（mover DMA `-56%`）。
+- **DeepSeek-V4.1-Flash-1214 & `v2.9.0` RDNA4 高速化（Waves 1–5）**: TP=2 GGML エキスパート分割（`gg_split`）、`Q5_K`/`Q6_K`（`MR=2/4/6/8`）および MoE `IQ1_S`/`IQ2_XXS`/`IQ3_XXS` 向け厳密整数 BF16 WMMA カーネル（`iqw_moe_sa` ＋ 5-wave `K=1280` `iqw_moe_k5` の半 LDS `M8` & `s_pass[64]` 最適化）、`engram_kv` / `dspark.fc` / `dspark.markov_w2` の TP=2 分割と `dspark.markov_w1` の RAM 配置（静的 VRAM `-120.5 MiB/card` 削減でエキスパートスラブ拡張）、DSpark 込みの `kTrimRouteTable`（`STEP_TRIM=7`）、`dspark_walk_step` の `SINGLE_SEQ`＋LDS `form=1` 化、DSpark・最終 mHC/AR 融合パス、既定有効の `RADIANCE_DS41_CHAIN`（AQL チェーニング率 `97.6%`）、AVX-512 並列 Engram ギャザー（`kParM = 16`）、無劣化 DSpark 動的打ち切り（`tau=0.720, min=1`, `RADIANCE_DSPARK_CUTOFF=0` で無効化可）、および低 DMA ヒートムーバー調整（`MOVES=3, HYST=2.60, MIN_GAIN=5.00, SHADOW=2`）。
 - **GPU 側 `advance.hip` サンプル準備 & バースト記録（`91fe7626`）**: AQL チェーン化 `ADV_SAMPLE_PREP` カーネル（`SamplePrepArgs <= 768 B`）、EOG/`stop_pos` ラッチ付き `StepBurstRec` バースト記録、シリアル MTP ドラフト周回 `rd >= 2` 向け標準有効の `Sampler::run_greedy` H2D スキップ、およびオプトインの `RADIANCE_AHEAD_SAMPLE=1`（ゼロ H2D `Sampler::run_burst` 検証チェーニング）。
 - **設定 & OS チューニング補助**: 無劣化設定ファイル [`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml)・[`configs/r9700-x2-flashnext-lossless.yaml`](configs/r9700-x2-flashnext-lossless.yaml) と可逆な Linux OS チューニングスクリプト [`scripts/tune-os-r9700.sh`](scripts/tune-os-r9700.sh) を同梱。
 

@@ -299,13 +299,16 @@ int Engine::step_state_init() {
             else dspark_cutoff_ = 0.0;
         } else if (!ranks_.empty() && ranks_[0]->plan.dynamic) {
             /* Default on under dynamic expert tiering where extra verify rows stream experts over PCIe.
-             * Set RADIANCE_DSPARK_CUTOFF=0 to disable. */
+             * Keep at least K=1 draft (M=2) so DSpark work is never discarded on a K=0 fallback.
+             * Set RADIANCE_DSPARK_CUTOFF=0 to disable or RADIANCE_DSPARK_CUTOFF_MIN=0 to allow K=0. */
             dspark_cutoff_ = 0.72;
+            dspark_min_k_ = 1;
         }
         if (const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF_TEMP"); e && *e) {
             const double v = std::atof(e);
             if (v > 0.05 && v <= 20.0) dspark_temp_ = v;
         }
+        if (dspark_cutoff_ > 0.0 && drafter_.depth >= 1) dspark_min_k_ = 1;
         if (const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF_MIN"); e && *e) {
             const int v = std::atoi(e);
             if (v >= 0 && v <= drafter_.depth) dspark_min_k_ = v;
