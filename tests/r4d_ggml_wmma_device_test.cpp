@@ -106,12 +106,16 @@ double h2d(uint16_t h) {
 
 /* One weight in the stored form, and its values by llama.cpp's dequant. */
 struct Weight {
-    bool iq2;
+    int ty;   /* 0=q8_0, 1=iq2_xxs, 2=q5_K, 3=q6_K */
     int N, K;
     long long rb;   /* row bytes */
     std::vector<uint8_t> w;
-    Weight(bool iq2_, int N_, int K_, unsigned seed) : iq2(iq2_), N(N_), K(K_) {
-        const int bb = iq2 ? 66 : 34, qk = iq2 ? 256 : 32;
+    const char* name() const {
+        return ty == 1 ? "iq2_xxs" : ty == 2 ? "q5_K" : ty == 3 ? "q6_K" : "q8_0";
+    }
+    Weight(int ty_, int N_, int K_, unsigned seed) : ty(ty_), N(N_), K(K_) {
+        const int bb = ty == 1 ? 66 : ty == 2 ? 176 : ty == 3 ? 210 : 34;
+        const int qk = ty == 0 ? 32 : 256;
         rb = (long long)(K / qk) * bb;
         w.resize((size_t)rb * N);
         std::mt19937 g(seed);
@@ -120,15 +124,52 @@ struct Weight {
             for (int b = 0; b < K / qk; ++b) {   /* d: a positive normal f16, 2^-8 .. 2^-7 */
                 uint8_t* p = &w[(size_t)n * rb + (size_t)b * bb];
                 const uint16_t d = (uint16_t)(0x1c00u + g() % 0x0800u);
-                p[0] = (uint8_t)(d & 0xffu);
-                p[1] = (uint8_t)(d >> 8);
+                if (ty == 3) {
+                    p[208] = (uint8_t)(d & 0xffu);
+                    p[209] = (uint8_t)(d >> 8);
+                } else {
+                    p[0] = (uint8_t)(d & 0xffu);
+                    p[1] = (uint8_t)(d >> 8);
+                    if (ty == 2) {
+                        const uint16_t dm = (uint16_t)(0x1c00u + g() % 0x0800u);
+                        p[2] = (uint8_t)(dm & 0xffu);
+                        p[3] = (uint8_t)(dm >> 8);
+                    }
+                }
             }
     }
     double val(int n, int k) const {
         const uint8_t* r = &w[(size_t)n * rb];
-        if (!iq2) {
+        if (ty == 0) {
             const uint8_t* b = r + (size_t)(k / 32) * 34;
             return h2d((uint16_t)(b[0] | (b[1] << 8))) * (double)(int8_t)b[2 + k % 32];
+        }
+        if (ty == 2) {
+            const uint8_t* b = r + (size_t)(k / 256) * 176;
+            const int kk = k % 256, jp = kk / 128, G = (kk % 128) / 32, l = kk % 32;
+            const int JL = G >> 1, HI = G & 1;
+            const double d = h2d((uint16_t)(b[0] | (b[1] << 8)));
+            const double dmin = h2d((uint16_t)(b[2] | (b[3] << 8)));
+            const uint8_t* scb = b + 4;
+            const int is = 4 * jp + G;
+            const uint32_t qa = scb[G], qb = scb[G + 4], qc = scb[G + 8];
+            const uint32_t sc = jp ? ((qc & 0xFu) | ((qa >> 6) << 4)) : (qa & 63u);
+            const uint32_t mn = jp ? ((qc >> 4) | ((qb >> 6) << 4)) : (qb & 63u);
+            const uint8_t qlb = b[48 + 64 * jp + 32 * JL + l];
+            const uint32_t q = HI ? (qlb >> 4) : (qlb & 0xFu);
+            const uint32_t hb = (b[16 + l] >> is) & 1u;
+            return d * (double)sc * (double)(q + (hb << 4)) - dmin * (double)mn;
+        }
+        if (ty == 3) {
+            const uint8_t* b = r + (size_t)(k / 256) * 210;
+            const int kk = k % 256, H = kk / 128, g = (kk % 128) / 32, l = kk % 32;
+            const uint8_t qlb = b[64 * H + 32 * (g & 1) + l];
+            const uint32_t nib = g >= 2 ? (qlb >> 4) : (qlb & 0xFu);
+            const uint32_t hb = (b[128 + 32 * H + l] >> (2 * g)) & 3u;
+            const int q6 = (int)(nib | (hb << 4));
+            const int sc = (int)(int8_t)b[192 + 8 * H + 2 * g + (l >> 4)];
+            const double d = h2d((uint16_t)(b[208] | (b[209] << 8)));
+            return d * (double)sc * (double)(q6 - 32);
         }
         const uint8_t* b = r + (size_t)(k / 256) * 66;
         const int kk = k % 256, u = kk / 32, G = (kk % 32) / 8, t = kk % 8;
@@ -156,7 +197,7 @@ std::vector<uint8_t> gemm(const RadKernelInfo* kg, const Weight& W, const std::v
     void* dy = d.put(nullptr, (size_t)M * N * ob, s);
     RadTensor t[3] = { rad_tensor_2d(dx, RAD_BF16, M, K), rad_tensor_2d(dw, RAD_U8, N, W.rb),
                        rad_tensor_2d(dy, logits ? RAD_F32 : RAD_BF16, M, N) };
-    std::vector<RadParam> p = { RAD_STR("type", W.iq2 ? "iq2_xxs" : "q8_0"), RAD_INT("M", M) };
+    std::vector<RadParam> p = { RAD_STR("type", W.name()), RAD_INT("M", M) };
     if (logits) { p.push_back(RAD_INT("n_vocab", N)); p.push_back(RAD_INT("n_embd", K)); }
     else { p.push_back(RAD_INT("N", N)); p.push_back(RAD_INT("K", K)); }
     p.push_back(RAD_STR("dtype", "bf16"));
@@ -196,7 +237,7 @@ void check(const Weight& W, const std::vector<uint16_t>& x, const std::vector<ui
             CHECK(std::fabs(g - r) <= 2.0 * eps32 * K * l1 + outr * std::fmax(std::fabs(g), std::fabs(r)) + 1e-30);
         }
     fprintf(stderr, "    %s %s N=%d K=%d M=%d worstRel=%.3g\n", logits ? "logits" : "gemm",
-            W.iq2 ? "iq2_xxs" : "q8_0", N, K, M, worst);
+            W.name(), N, K, M, worst);
 }
 
 std::vector<uint16_t> acts(int M, int K, unsigned seed) {
@@ -249,7 +290,7 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
     std::vector<Weight> ex;
     std::vector<uint8_t> all;
     for (int e = 0; e < ne; ++e) {
-        ex.emplace_back(true, N, K, 0x900u + (unsigned)e);
+        ex.emplace_back(1, N, K, 0x900u + (unsigned)e);
         if (bad && off[e] <= dropped && dropped < off[e + 1])
             for (int n = 0; n < N; ++n) {
                 if (n % 3 == 0) continue;
@@ -329,7 +370,7 @@ void moe_rank(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, Ra
     std::vector<Weight> ex;
     std::vector<uint8_t> all;
     for (int e = 0; e < ne; ++e) {
-        ex.emplace_back(true, N, K, 0xa00u + (unsigned)e);
+        ex.emplace_back(1, N, K, 0xa00u + (unsigned)e);
         all.insert(all.end(), ex.back().w.begin(), ex.back().w.end());
     }
     const long long rb = ex[0].rb;
@@ -420,14 +461,22 @@ TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
     RadStreamGuard s;
     /* Nemotron-3.5-Bolt-74B's shapes: the IQ2_XXS shared experts and a short-K expert, the Q8_0
      * latent projections and attention, and a Q8_0 head. */
-    band(g256, Weight(true, 5376, 4096, 1), false, s);
-    band(g256, Weight(true, 4096, 5376, 2), false, s);
-    band(g256, Weight(true, 2560, 1024, 3), false, s);
-    band(g256, Weight(true, 1024, 1536, 4), false, s);
-    band(g32, Weight(false, 1024, 4096, 5), false, s);
-    band(g32, Weight(false, 4096, 1024, 6), false, s);
-    band(g32, Weight(false, 4608, 4096, 7), false, s);
-    band(l32, Weight(false, 8192, 4096, 8), true, s);
+    band(g256, Weight(1, 5376, 4096, 1), false, s);
+    band(g256, Weight(1, 4096, 5376, 2), false, s);
+    band(g256, Weight(1, 2560, 1024, 3), false, s);
+    band(g256, Weight(1, 1024, 1536, 4), false, s);
+    band(g32, Weight(0, 1024, 4096, 5), false, s);
+    band(g32, Weight(0, 4096, 1024, 6), false, s);
+    band(g32, Weight(0, 4608, 4096, 7), false, s);
+    band(l32, Weight(0, 8192, 4096, 8), true, s);
+    auto* l256 = lib.row_or_throw("logits_gemm_ggml_qk256_gemv");
+    band(g256, Weight(2, 1280, 5120, 9), false, s);
+    band(g256, Weight(2, 16384, 1280, 10), false, s);
+    band(g256, Weight(2, 5120, 4096, 11), false, s);
+    band(g256, Weight(3, 1280, 5120, 12), false, s);
+    band(g256, Weight(3, 16384, 1280, 13), false, s);
+    band(g256, Weight(3, 5120, 1024, 14), false, s);
+    band(l256, Weight(3, 8192, 5120, 15), true, s);
     moe(m256, g256, 1024, 2560, s);
     moe(m256, g256, 2560, 1024, s);
     /* DeepSeek-V4.1-Flash's routed gate_up at decode (288 tile blocks: one row of them walks the

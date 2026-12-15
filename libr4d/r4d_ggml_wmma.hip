@@ -31,6 +31,7 @@ typedef float v8f __attribute__((ext_vector_type(8)));
 typedef unsigned u4 __attribute__((ext_vector_type(4)));
 typedef unsigned u2 __attribute__((ext_vector_type(2)));
 typedef unsigned u4a4 __attribute__((ext_vector_type(4), aligned(4)));
+typedef u2 __attribute__((aligned(4))) u2a4;
 typedef u2 __attribute__((aligned(2))) u2a2;
 typedef __attribute__((address_space(1))) const u2a2* gu2a2;
 typedef uint16_t __attribute__((aligned(2))) u16a2;
@@ -673,11 +674,187 @@ __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict_
     if (CH::on) r4d_chain_done();
 }
 
-/* Rows in passes of 16 (one 16-row token tile a launch): the weight is read once a pass. */
+__device__ __forceinline__ unsigned bf_pair_bias(unsigned u, int i, float bias) {
+    const float f0 = __uint_as_float(__builtin_amdgcn_perm(0x4B4B4B4Bu, u, 0x040C0C00u + i)) - bias;
+    const float f1 = __uint_as_float(__builtin_amdgcn_perm(0x4B4B4B4Bu, u, 0x040C0C00u + i + 1)) - bias;
+    return __builtin_amdgcn_perm(__float_as_uint(f1), __float_as_uint(f0), 0x07060302u);
+}
+__device__ __forceinline__ v4f dec8_bias(unsigned lo, unsigned hi, float bias) {
+    u4 o;
+    o.x = bf_pair_bias(lo, 0, bias); o.y = bf_pair_bias(lo, 2, bias);
+    o.z = bf_pair_bias(hi, 0, bias); o.w = bf_pair_bias(hi, 2, bias);
+    return __builtin_bit_cast(v4f, o);
+}
+
+/* Q6_K decode-band BF16 WMMA: w = d * sc * (q6 - 32), q6 - 32 in [-32..+31] (100% exact in BF16).
+ * Waves split K at 128-element half-blocks (nh = K >> 7) so K=1024/1280 still fills all 8 waves.
+ * Every load uses 2-byte aligned types because block_q6_K is 210 bytes (2 mod 4). */
+template <int MT, int MR, typename OT, class CH>
+__global__ __launch_bounds__(KW * 32) void q6w_kernel(const uint8_t* __restrict__ W,
+        const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
+    static_assert(MT == 1, "one 16-row token tile a launch");
+    if (CH::on) r4d_chain_wait();
+    __shared__ float sP[KW][16][16];
+    const int lane = threadIdx.x & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const int c = lane & 15, h = lane >> 4;
+    const int n = blockIdx.x * 16 + c;
+    const int nh = K >> 7;
+    const uint8_t* __restrict__ row = W + (size_t)n * (size_t)(K >> 8) * 210;
+    const __hip_bfloat16* __restrict__ xr = (c < M) ? (x + (size_t)c * x_ld) : nullptr;
+    v8f acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const v8f zero = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    u2 ql0 = {}, ql1 = {}, ql2 = {}, ql3 = {}, qh0 = {}, qh1 = {}, scv = {};
+    uint32_t dv = 0;
+#define Q6W_LOAD(q_) do {                                                                 \
+        const uint8_t* b_ = row + (size_t)((q_) >> 1) * 210;                              \
+        const int H_ = (q_) & 1;                                                          \
+        ql0 = *(gu2a2)(const void*)(b_ + 64 * H_ + 0  + 8 * h);                           \
+        ql1 = *(gu2a2)(const void*)(b_ + 64 * H_ + 16 + 8 * h);                           \
+        ql2 = *(gu2a2)(const void*)(b_ + 64 * H_ + 32 + 8 * h);                           \
+        ql3 = *(gu2a2)(const void*)(b_ + 64 * H_ + 48 + 8 * h);                           \
+        qh0 = *(gu2a2)(const void*)(b_ + 128 + 32 * H_ + 0  + 8 * h);                     \
+        qh1 = *(gu2a2)(const void*)(b_ + 128 + 32 * H_ + 16 + 8 * h);                     \
+        scv = *(gu2a2)(const void*)(b_ + 192 + 8 * H_);                                   \
+        dv  = *(const u16a2*)(b_ + 208);                                                  \
+    } while (0)
+    if (wave < nh) Q6W_LOAD(wave);
+    for (int q = wave; q < nh; q += KW) {
+        const u2 c_ql0 = ql0, c_ql1 = ql1, c_ql2 = ql2, c_ql3 = ql3;
+        const u2 c_qh0 = qh0, c_qh1 = qh1, c_sc = scv;
+        const float d = h2f(dv);
+        if (q + KW < nh) Q6W_LOAD(q + KW);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const unsigned scw = (g < 2) ? c_sc.x : c_sc.y;
+#pragma unroll
+            for (int lh = 0; lh < 2; ++lh) {
+                const u2 qlp = (g & 1) ? (lh ? c_ql3 : c_ql2) : (lh ? c_ql1 : c_ql0);
+                const u2 qhp = lh ? c_qh1 : c_qh0;
+                const unsigned lo = ((g >= 2) ? ((qlp.x >> 4) & 0x0F0F0F0Fu) : (qlp.x & 0x0F0F0F0Fu))
+                                  | (((qhp.x >> (2 * g)) & 0x03030303u) << 4);
+                const unsigned hi = ((g >= 2) ? ((qlp.y >> 4) & 0x0F0F0F0Fu) : (qlp.y & 0x0F0F0F0Fu))
+                                  | (((qhp.y >> (2 * g)) & 0x03030303u) << 4);
+                const v4f bf = dec8_bias(lo, hi, 8388640.0f);
+                const int sc_i = (int)(int8_t)((scw >> (8 * (2 * (g & 1) + lh))) & 0xffu);
+                const float ds = d * (float)sc_i;
+                const int k0 = q * 128 + g * 32 + lh * 16 + h * 8;
+                v4f a = {0.f, 0.f, 0.f, 0.f};
+                if (xr) a = *(const v4f*)(xr + k0);
+                const v8f dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, zero);
+#pragma unroll
+                for (int jj = 0; jj < MR; ++jj) acc[jj] = __builtin_fmaf(dd[jj], ds, acc[jj]);
+            }
+        }
+    }
+#undef Q6W_LOAD
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[j];
+    __syncthreads();
+    for (int e = threadIdx.x; e < 256; e += KW * 32) {
+        const int r = (e >> 4) & 15, cc = e & 15;
+        if (r >= M) continue;
+        float sum = 0.f;
+#pragma unroll
+        for (int w = 0; w < KW; ++w) sum += sP[w][r][cc];
+        if constexpr (sizeof(OT) == 4) y[(size_t)r * y_ld + blockIdx.x * 16 + cc] = sum;
+        else y[(size_t)r * y_ld + blockIdx.x * 16 + cc] = __float2bfloat16(sum);
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+/* Q5_K decode-band BF16 WMMA: w = d*sc*q5 - dmin*mn, q5 in [0..31] (100% exact in BF16).
+ * Group sum sum_{32}(x) is computed directly in the WMMA D-fragment layout via WMMA(a, 1.0bf16).
+ * Waves split K at 128-element half-blocks (nh = K >> 7). block_q5_K is 176 bytes (4-byte aligned). */
+template <int MT, int MR, typename OT, class CH>
+__global__ __launch_bounds__(KW * 32) void q5w_kernel(const uint8_t* __restrict__ W,
+        const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
+    static_assert(MT == 1, "one 16-row token tile a launch");
+    if (CH::on) r4d_chain_wait();
+    __shared__ float sP[KW][16][16];
+    const int lane = threadIdx.x & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const int c = lane & 15, h = lane >> 4;
+    const int n = blockIdx.x * 16 + c;
+    const int nh = K >> 7;
+    const uint8_t* __restrict__ row = W + (size_t)n * (size_t)(K >> 8) * 176;
+    const __hip_bfloat16* __restrict__ xr = (c < M) ? (x + (size_t)c * x_ld) : nullptr;
+    v8f acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const v8f zero = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const v4f ones = __builtin_bit_cast(v4f, u4{0x3F803F80u, 0x3F803F80u, 0x3F803F80u, 0x3F803F80u});
+    u4a4 hdr = {};
+    u2 qh0 = {}, qh1 = {}, ql0 = {}, ql1 = {}, ql2 = {}, ql3 = {};
+#define Q5W_LOAD(q_) do {                                                                 \
+        const uint8_t* b_ = row + (size_t)((q_) >> 1) * 176;                              \
+        const int H_ = (q_) & 1;                                                          \
+        hdr = *(const u4a4*)(b_);                                                         \
+        qh0 = *(const u2a4*)(b_ + 16 + 8 * h);                                            \
+        qh1 = *(const u2a4*)(b_ + 32 + 8 * h);                                            \
+        ql0 = *(const u2a4*)(b_ + 48 + 64 * H_ + 0  + 8 * h);                             \
+        ql1 = *(const u2a4*)(b_ + 48 + 64 * H_ + 16 + 8 * h);                             \
+        ql2 = *(const u2a4*)(b_ + 48 + 64 * H_ + 32 + 8 * h);                             \
+        ql3 = *(const u2a4*)(b_ + 48 + 64 * H_ + 48 + 8 * h);                             \
+    } while (0)
+    if (wave < nh) Q5W_LOAD(wave);
+    for (int q = wave; q < nh; q += KW) {
+        const u4a4 c_hd = hdr;
+        const u2 c_qh0 = qh0, c_qh1 = qh1;
+        const u2 c_ql0 = ql0, c_ql1 = ql1, c_ql2 = ql2, c_ql3 = ql3;
+        const int H = q & 1;
+        const float d = h2f(c_hd.x & 0xffffu), dmin = h2f(c_hd.x >> 16);
+        if (q + KW < nh) Q5W_LOAD(q + KW);
+#pragma unroll
+        for (int G = 0; G < 4; ++G) {
+            const int JL = G >> 1, HI = G & 1;
+            const unsigned qa = (c_hd.y >> (8 * G)) & 0xffu;
+            const unsigned qb = (c_hd.z >> (8 * G)) & 0xffu;
+            const unsigned qc = (c_hd.w >> (8 * G)) & 0xffu;
+            const unsigned sc = H ? ((qc & 0xFu) | ((qa >> 6) << 4)) : (qa & 63u);
+            const unsigned mn = H ? ((qc >> 4) | ((qb >> 6) << 4)) : (qb & 63u);
+            const float d1 = d * (float)sc, m1 = dmin * (float)mn;
+            const int hs = 4 * H + G;
+            v8f dd, xs;
+#pragma unroll
+            for (int lh = 0; lh < 2; ++lh) {
+                const u2 qlp = JL ? (lh ? c_ql3 : c_ql2) : (lh ? c_ql1 : c_ql0);
+                const u2 qhp = lh ? c_qh1 : c_qh0;
+                const unsigned lo = ((qlp.x >> (4 * HI)) & 0x0F0F0F0Fu) | (((qhp.x >> hs) & 0x01010101u) << 4);
+                const unsigned hi = ((qlp.y >> (4 * HI)) & 0x0F0F0F0Fu) | (((qhp.y >> hs) & 0x01010101u) << 4);
+                const v4f bf = dec8_bias(lo, hi, 8388608.0f);
+                const int k0 = q * 128 + G * 32 + lh * 16 + h * 8;
+                v4f a = {0.f, 0.f, 0.f, 0.f};
+                if (xr) a = *(const v4f*)(xr + k0);
+                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, lh ? dd : zero);
+                xs = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, ones, lh ? xs : zero);
+            }
+#pragma unroll
+            for (int jj = 0; jj < MR; ++jj)
+                acc[jj] = __builtin_fmaf(dd[jj], d1, __builtin_fmaf(xs[jj], -m1, acc[jj]));
+        }
+    }
+#undef Q5W_LOAD
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[j];
+    __syncthreads();
+    for (int e = threadIdx.x; e < 256; e += KW * 32) {
+        const int r = (e >> 4) & 15, cc = e & 15;
+        if (r >= M) continue;
+        float sum = 0.f;
+#pragma unroll
+        for (int w = 0; w < KW; ++w) sum += sP[w][r][cc];
+        if constexpr (sizeof(OT) == 4) y[(size_t)r * y_ld + blockIdx.x * 16 + cc] = sum;
+        else y[(size_t)r * y_ld + blockIdx.x * 16 + cc] = __float2bfloat16(sum);
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+
+/* Rows in passes of 16 (one 16-row token tile a launch): the weight is read once a pass.
+ * ty: 0 = Q8_0, 1 = IQ2_XXS, 2 = Q5_K, 3 = Q6_K. */
 template <typename OT, class CH>
-int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y, long y_ld, int M,
+int launch(int ty, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y, long y_ld, int M,
            int N, int K, RadStream s) {
-    const int tpb = iq2 ? 8 / (K / 256 >= 8 ? 8 : K / 256 >= 4 ? 4 : K / 256 >= 2 ? 2 : 1) : 1;
+    const int tpb = (ty == 1) ? 8 / (K / 256 >= 8 ? 8 : K / 256 >= 4 ? 4 : K / 256 >= 2 ? 2 : 1) : 1;
     const dim3 g((unsigned)((N / 16 + tpb - 1) / tpb)), b(KW * 32);
     for (int m0 = 0; m0 < M; m0 += 16) {
         const int Mp = M - m0 < 16 ? M - m0 : 16;
@@ -685,8 +862,10 @@ int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y,
         OT* yp = y + (size_t)m0 * y_ld;
         int rc;
 #define GW_L(KER, MR) R4D_EMIT(s, (KER<1, MR, OT, CH>), g, b, 0, w, xp, x_ld, yp, y_ld, Mp, N, K)
-        if (iq2) rc = Mp == 1 ? GW_L(iq2w_kernel, 1) : Mp <= 2 ? GW_L(iq2w_kernel, 2) : Mp <= 4 ? GW_L(iq2w_kernel, 4) : GW_L(iq2w_kernel, 8);
-        else     rc = Mp == 1 ? GW_L(q8w_kernel, 1) : Mp <= 2 ? GW_L(q8w_kernel, 2) : Mp <= 4 ? GW_L(q8w_kernel, 4) : GW_L(q8w_kernel, 8);
+        if (ty == 1)      rc = Mp == 1 ? GW_L(iq2w_kernel, 1) : Mp <= 2 ? GW_L(iq2w_kernel, 2) : Mp <= 4 ? GW_L(iq2w_kernel, 4) : GW_L(iq2w_kernel, 8);
+        else if (ty == 2) rc = Mp == 1 ? GW_L(q5w_kernel, 1)  : Mp <= 2 ? GW_L(q5w_kernel, 2)  : Mp <= 4 ? GW_L(q5w_kernel, 4)  : GW_L(q5w_kernel, 8);
+        else if (ty == 3) rc = Mp == 1 ? GW_L(q6w_kernel, 1)  : Mp <= 2 ? GW_L(q6w_kernel, 2)  : Mp <= 4 ? GW_L(q6w_kernel, 4)  : GW_L(q6w_kernel, 8);
+        else              rc = Mp == 1 ? GW_L(q8w_kernel, 1)  : Mp <= 2 ? GW_L(q8w_kernel, 2)  : Mp <= 4 ? GW_L(q8w_kernel, 4)  : GW_L(q8w_kernel, 8);
 #undef GW_L
         if (rc != RAD_OK) return rc;
     }
@@ -695,29 +874,52 @@ int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y,
 }  // namespace
 
 /* 1 when the shape is not served here (the caller runs its own kernel), else RAD_OK or an error.
+ * ty: 0 = Q8_0, 1 = IQ2_XXS, 2 = Q5_K, 3 = Q6_K.
  * w_ld: the weight's row bytes, which must be the blocks' (K / qk * block bytes). `chain`: the
  * chained forms (r4d_chain.h). */
-extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
+extern "C" int r4d_ggml_wmma_gemm(int ty, const void* w, long long w_ld, const void* x, long long x_ld,
                                   void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s,
                                   int chain) {
     if (M < 1 || N < 16 || N % 16 || K < 256) return 1;
-    if (iq2 ? (K % 256 || w_ld != (long long)(K / 256) * 66) : (K % 128 || w_ld != (long long)(K / 32) * 34)) return 1;
-    if (((uintptr_t)w & 3u) || ((uintptr_t)x & 15u) || (x_ld & 7)) return 1;
+    if (ty == 2 || ty == 3) {
+        static const int q56_on = [] {
+            const char* e = std::getenv("RADIANCE_R4D_Q56_WMMA");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        static const int q56_min_m = [] {
+            const char* e = std::getenv("RADIANCE_R4D_Q56_MIN_M");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        if (!q56_on || M < q56_min_m) return 1;
+    }
+    if (ty == 0) {
+        if (K % 128 || w_ld != (long long)(K / 32) * 34 || ((uintptr_t)w & 3u)) return 1;
+    } else if (ty == 1) {
+        if (K % 256 || w_ld != (long long)(K / 256) * 66 || ((uintptr_t)w & 3u)) return 1;
+    } else if (ty == 2) {
+        if (K % 256 || w_ld != (long long)(K / 256) * 176 || ((uintptr_t)w & 3u)) return 1;
+    } else if (ty == 3) {
+        if (K % 256 || w_ld != (long long)(K / 256) * 210 || ((uintptr_t)w & 1u)) return 1;
+    } else {
+        return 1;
+    }
+    if (((uintptr_t)x & 15u) || (x_ld & 7)) return 1;
     const uint8_t* wb = (const uint8_t*)w;
     const __hip_bfloat16* xb = (const __hip_bfloat16*)x;
-#define GW_CH(OT) (chain ? launch<OT, r4dchain>(iq2, wb, xb, (long)x_ld, (OT*)y, (long)y_ld, M, N, K, s) \
-                        : launch<OT, R4dUnchained>(iq2, wb, xb, (long)x_ld, (OT*)y, (long)y_ld, M, N, K, s))
+#define GW_CH(OT) (chain ? launch<OT, r4dchain>(ty, wb, xb, (long)x_ld, (OT*)y, (long)y_ld, M, N, K, s) \
+                        : launch<OT, R4dUnchained>(ty, wb, xb, (long)x_ld, (OT*)y, (long)y_ld, M, N, K, s))
     if (f32out) return GW_CH(float);
     return GW_CH(__hip_bfloat16);
 #undef GW_CH
 }
 
-/* moe_gemm_ggml over IQ2_XXS experts in the decode band; 1 = not served. W: experts back to back
- * (w_es bytes apart) or, with Wtab, a table of expert pointers. */
-extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
+/* moe_gemm_ggml over GGML experts in the decode band; 1 = not served. W: experts back to back
+ * (w_es bytes apart) or, with Wtab, a table of expert pointers. ty: 1 = IQ2_XXS. */
+extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab, long long w_ld, long long w_es,
                                  const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
                                  int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
                                  int N, int K, RadStream s, int chain) {
+    if (ty != 1) return 1;
     if (T < 1 || ne < 1 || ne > kGwNe || AR < 1 || N < 16 || N % 16 || K < 256 || K % 256) return 1;
     if (w_ld != (long long)(K / 256) * 66) return 1;
     if (((uintptr_t)x & 15u) || (x_ld & 7)) return 1;

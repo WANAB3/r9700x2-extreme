@@ -4182,18 +4182,34 @@ int Engine::start() {
                 if (n > 0) r->ctx.ct_open(lo, hi, n);
             }
     }
-    if (cfg_.tp == 1 && !ranks_.empty()) {
-        uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
-        const int n = ranks_[0]->mover.pool_ranges(lo, hi, st, kXpMaxPools);
-        if (n > 0) {
+    if (!ranks_.empty()) {
+        std::vector<std::pair<uint64_t, uint64_t>> rngs;
+        for (auto& r : ranks_) {
+            uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+            const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
+            for (int i = 0; i < n; ++i)
+                if (hi[i] > lo[i]) rngs.emplace_back(lo[i], hi[i]);
+        }
+        std::sort(rngs.begin(), rngs.end());
+        std::vector<uint64_t> mlo, mhi;
+        for (const auto& pr : rngs) {
+            if (!mlo.empty() && pr.first <= mhi.back()) {
+                if (pr.second > mhi.back()) mhi.back() = pr.second;
+            } else {
+                mlo.push_back(pr.first);
+                mhi.push_back(pr.second);
+            }
+        }
+        if (!mlo.empty()) {
+            const int n = (int)std::min<size_t>(mlo.size(), kXpMaxPools);
             using SetRangesFn = void (*)(const uint64_t*, const uint64_t*, int);
             for (const Plugin& pl : reg_->plugins()) {
                 if (!pl.handle) continue;
                 auto fn = reinterpret_cast<SetRangesFn>(dlsym(pl.handle, "r4d_set_host_pool_ranges"));
                 if (fn) {
-                    fn(lo, hi, n);
+                    fn(mlo.data(), mhi.data(), n);
                     RAD_INFO("r4d hybrid: registered %d host_pool range(s) [0x%llx..0x%llx] in %s",
-                             n, (unsigned long long)lo[0], (unsigned long long)hi[0], pl.name.c_str());
+                             n, (unsigned long long)mlo[0], (unsigned long long)mhi[0], pl.name.c_str());
                 }
             }
         }

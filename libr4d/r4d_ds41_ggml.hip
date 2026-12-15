@@ -3684,10 +3684,10 @@ int gg_weight2(const RadTensor* w, const GgType* gt, long long N, long long K, i
 }
 
 /* r4d_ggml_wmma.hip: the decode band over IQ2_XXS and Q8_0 with the bf16 WMMA; 1 = not served. */
-extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
+extern "C" int r4d_ggml_wmma_gemm(int ty, const void* w, long long w_ld, const void* x, long long x_ld,
                                   void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s,
                                   int chain);
-extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
+extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab, long long w_ld, long long w_es,
                                  const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
                                  int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
                                  int N, int K, RadStream s, int chain);
@@ -3723,8 +3723,9 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     (void)gemv;
     /* IQ2_XXS and Q8_0 over the whole decode band: the bf16 WMMA of r4d_ggml_wmma.hip (exact
      * products, a sum order that depends on K alone, so a row keeps its bits at every M here). */
-    if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0)) {
-        const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS, w->data, w_ld, x->data, x_ld, y->data, y_ld,
+    if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0 || ty == GG_Q5_K || ty == GG_Q6_K)) {
+        const int wty = (ty == GG_Q8_0) ? 0 : (ty == GG_IQ2_XXS) ? 1 : (ty == GG_Q5_K) ? 2 : 3;
+        const int wr = r4d_ggml_wmma_gemm(wty, w->data, w_ld, x->data, x_ld, y->data, y_ld,
                                           logits ? 1 : 0, (int)M, (int)N, (int)K, s, chain ? 1 : 0);
         if (wr != 1) return wr;
     }
@@ -3823,18 +3824,21 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     const long long tb = gg_r16(gg_tab_bytes(ty));
     const long long tokens = a_sorted ? (T + top_k - 1) / top_k : AR;
     const long long L = ne < T ? ne : T;       /* experts that can have rows */
-    /* Chain routed GGML experts only at low decode heights (<= 4 tokens): at higher concurrency
-     * their launched-ahead blocks hold compute units needed by wider kernels in front of them. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 4 && r4d_chain_rows_ok(tokens);
+    /* Chain routed GGML experts at decode heights (default <= 8 tokens covers M=5 DSpark and M=6 DS41 verify). */
+    static const int chain_max_tok = [] {
+        const char* e = std::getenv("RADIANCE_GG_CHAIN_MAX_TOK");
+        return (e && *e) ? std::atoi(e) : 8;
+    }();
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= chain_max_tok && r4d_chain_rows_ok(tokens);
     /* The decode kernel (gg_md_kernel) when the routing fits its lists and a row fits LDS (64 KiB). */
     /* The I-quants' dot path: bf16 rows, each with its unit sums for IQ1_S. */
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or
      * tiled) the engine picked: a token's outputs are then the same bits whatever else is in the
      * pass (decode, a speculative verify pass and a short prefill agree). */
-    /* IQ2_XXS experts over the decode band: the bf16 WMMA of r4d_ggml_wmma.hip. An expert's row has
-     * the bits of gemm_nt_ggml's for that row (the same tile code), whatever the pass holds. */
-    if (T <= kMdMaxT && ty == GG_IQ2_XXS && gg_al16(A_->data, x_ld)) {
-        const int wr = r4d_ggml_wmma_moe(table ? nullptr : W->data, table ? (const void* const*)W->data : nullptr,
+    /* Decode-band WMMA MoE dispatch (r4d_ggml_wmma.hip): IQ2_XXS (1), plus optional IQ1_S (4) / IQ3_XXS (5). */
+    if (T <= kMdMaxT && (ty == GG_IQ2_XXS || ty == GG_IQ1_S || ty == GG_IQ3_XXS) && gg_al16(A_->data, x_ld)) {
+        const int wty = (ty == GG_IQ2_XXS) ? 1 : (ty == GG_IQ1_S) ? 4 : 5;
+        const int wr = r4d_ggml_wmma_moe(wty, table ? nullptr : W->data, table ? (const void* const*)W->data : nullptr,
                                          w_ld, w_es, A_->data, x_ld, (const int32_t*)so->data,
                                          (const int32_t*)of->data, (int)T, (int)ne, (int)top_k,
                                          a_sorted ? 1 : 0, (int)AR, Y->data, y_ld, (int)N, (int)K, s,
