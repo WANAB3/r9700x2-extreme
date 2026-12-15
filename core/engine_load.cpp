@@ -1748,6 +1748,14 @@ int Engine::load_weights() {
         /* Copyless-resident experts: keep a host copy of every movable expert for life, so a
          * demotion is a copyless drop (no D2H). --copyless-residents. */
         mc.copyless_residents = cfg_.copyless_residents;
+        if (const char* e = std::getenv("RADIANCE_TURNOVER_FLOOR"); e && *e) {
+            int v = std::atoi(e);
+            if (v >= 0 && v <= RAD_PLACE_TURNOVER_SLOTS) mc.turnover_floor = v;
+        }
+        if (const char* e = std::getenv("RADIANCE_TURNOVER_SLOTS"); e && *e) {
+            int v = std::atoi(e);
+            if (v >= 0 && v <= RAD_PLACE_TURNOVER_SLOTS) mc.turnover_slots = v;
+        }
         RAD_TRY(r->mover.init(r->program, r->plan, mc, &r->pools));
         /* What the mover took, before the first copy. Its slabs are allocated in init, so the pool
          * is as full as it will get; a load stopping with zero free is a placement failure, not
@@ -1759,7 +1767,14 @@ int Engine::load_weights() {
 
         /* The heat engine, bound to the same plan. On a static plan (all_vram, --deterministic) it
          * returns RAD_OK with `enabled() == false`. */
-        RAD_TRY(r->heat.init(r->plan, HeatParams{}));
+        HeatParams hp{};
+        if (const char* e = std::getenv("RADIANCE_HEAT_DECAY"); e && *e) hp.decay = (float)std::atof(e);
+        if (const char* e = std::getenv("RADIANCE_HEAT_HYST"); e && *e) hp.hysteresis = (float)std::atof(e);
+        if (const char* e = std::getenv("RADIANCE_HEAT_MIN_GAIN"); e && *e) hp.min_gain = (float)std::atof(e);
+        if (const char* e = std::getenv("RADIANCE_HEAT_MOVES"); e && *e) hp.moves_per_step = std::atoi(e);
+        if (const char* e = std::getenv("RADIANCE_HEAT_LAYER_FLOOR"); e && *e) hp.layer_floor_frac = (float)std::atof(e);
+        if (const char* e = std::getenv("RADIANCE_HEAT_ADMIT"); e && *e) hp.admit_heat = (float)std::atof(e);
+        RAD_TRY(r->heat.init(r->plan, hp));
 
         /* Every destination must lie inside the weights pool. A copy past its end targets memory
          * the process does not own, which on this driver does not fault: the copy never completes

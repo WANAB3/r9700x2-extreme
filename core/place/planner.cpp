@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -782,6 +783,7 @@ int Planner::assign_expert_tiered(Plan* p) {
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
             mu.tier = Tier::VRAM;
             mu.site = Site::Device;
+            mu.copy = false;
             mu.reason = "fits in vram";
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
@@ -793,20 +795,8 @@ int Planner::assign_expert_tiered(Plan* p) {
         for (int32_t ui : order) {
             MoveUnit& mu = p->units[(size_t)ui];
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
-            /* Copyless-resident model (--copyless-residents): a resident's host copy is
-             * best-effort-funded. The pool is this model's second tier - cold units live there,
-             * and an eviction there is a blocking file read inside a dispatch - so a copy that
-             * would evict placement must not be taken: the unit keeps FULL residency (slab
-             * only), MoveUnit::copy stays false, and its demotion runs the classic path (D2H,
-             * donor first). Funded units demote as a copyless drop; Mover::init allocates pool
-             * slots from these same flags, so the two cannot drift. Classic model (off): only
-             * the slab is charged, exactly as before. */
             if (k.residents < cap && k.used + mu.slot_bytes <= room) {
                 k.used += mu.slot_bytes;
-                if (copyless && fall.host_used + mu.slot_bytes <= fall.host_budget) {
-                    mu.copy = true;
-                    fall.host_used += mu.slot_bytes;
-                }
                 ++k.residents;
                 mu.tier = Tier::VRAM;
                 mu.site = Site::Device;
@@ -836,6 +826,41 @@ int Planner::assign_expert_tiered(Plan* p) {
             mu.movable = p->dynamic && mu.tier != Tier::SSD;
         }
 
+        /* Copyless-resident model (--copyless-residents): fund host copies for movable VRAM
+         * residents strictly AFTER cold units are placed, so optional copies never evict cold
+         * experts to disk. Fund coldest residents first (reverse of `order`), since those are
+         * the first demotion victims; leave a small classic-D2H cushion per class if not every
+         * resident fits so unfunded demotions never starve the host pool. */
+        if (copyless && p->dynamic) {
+            int64_t total_res_bytes = 0;
+            std::vector<int64_t> cls_res(p->classes.size(), 0);
+            for (int32_t ui : order) {
+                const MoveUnit& mu = p->units[(size_t)ui];
+                if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced() ||
+                    !mu.movable || mu.tier != Tier::VRAM || mu.slab_class < 0)
+                    continue;
+                total_res_bytes += mu.slot_bytes;
+                ++cls_res[(size_t)mu.slab_class];
+            }
+            int64_t cushion = 0;
+            if (fall.host_used + total_res_bytes > fall.host_budget) {
+                for (size_t c = 0; c < p->classes.size(); ++c) {
+                    if (cls_res[c] <= 0) continue;
+                    cushion += std::min<int64_t>(cls_res[c], 32) * p->classes[c].stride + RAD_ALIGN_UNIT;
+                }
+            }
+            for (auto it = order.rbegin(); it != order.rend(); ++it) {
+                MoveUnit& mu = p->units[(size_t)*it];
+                if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced() ||
+                    !mu.movable || mu.tier != Tier::VRAM)
+                    continue;
+                if (fall.host_used + mu.slot_bytes + cushion <= fall.host_budget) {
+                    mu.copy = true;
+                    fall.host_used += mu.slot_bytes;
+                }
+            }
+        }
+
         /* Slots used per class, which sizes the spares. A static plan reserves no shadow slots. */
         std::vector<int64_t> resident(p->classes.size(), 0), staged(p->classes.size(), 0),
             on_disk(p->classes.size(), 0);
@@ -857,13 +882,18 @@ int Planner::assign_expert_tiered(Plan* p) {
          * Bounded by the class's residents so the two-pass fill converges — a later pass
          * with fewer residents reserves fewer — and charged to the weights budget through
          * k.spare like any shadow slot. */
+        int64_t shadow_cap = RAD_PLACE_SHADOW_SLOTS;
+        if (const char* e = std::getenv("RADIANCE_PLACE_SHADOW"); e && *e) {
+            int v = std::atoi(e);
+            if (v >= 2 && v <= RAD_PLACE_SHADOW_SLOTS) shadow_cap = v;
+        }
         for (size_t c = 0; c < p->classes.size(); ++c) {
             const int64_t ring = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]);
             const int64_t shadow = (p->dynamic && resident[c] > 0)
-                ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, std::max<int64_t>(1, resident[c] / 4))
+                ? std::min<int64_t>(shadow_cap, std::max<int64_t>(1, resident[c] / 4))
                 : 0;
             const int64_t hot = (p->dynamic && on_disk[c] > 0 && resident[c] > 0)
-                ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, resident[c]) : 0;
+                ? std::min<int64_t>(shadow_cap, resident[c]) : 0;
             p->classes[c].n_shadow = std::max(shadow, hot);
             if (p->classes[c].n_shadow + ring <= 0) continue;
             /* Plus the slab's tail pad: a kernel assembling a packed code window from a wide read

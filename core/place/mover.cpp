@@ -248,6 +248,42 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                                               RAD_ALIGN_UNIT);
     }
 
+    /* Distribute spare_host across movable classes that have pooled units so class 0 cannot
+     * starve later classes (e.g. a second expert class like DSpark Q8_0). Reserve a fair cushion
+     * per class first, then split any remainder proportionally by slab bytes. */
+    std::vector<int64_t> extra_pool_cls(plan.classes.size(), 0);
+    if (plan.dynamic && spare_host > 0) {
+        int64_t extra_cap = -1;
+        if (const char* e = std::getenv("RADIANCE_POOL_EXTRA_MAX"); e && *e) {
+            int64_t v = std::atoll(e);
+            if (v >= 0) extra_cap = v;
+        }
+        int64_t rem = spare_host;
+        int64_t total_weight = 0;
+        for (size_t c = 0; c < plan.classes.size(); ++c) {
+            const SlabClass& sc = plan.classes[c];
+            if (!sc.movable || n_pool[c] <= 0 || n_slab[c] <= 0) continue;
+            const int64_t want_min = std::min<int64_t>(n_slab[c], std::max<int64_t>(sc.n_shadow * 2, 32));
+            const int64_t cap = extra_cap >= 0 ? std::min<int64_t>(want_min, extra_cap) : want_min;
+            const int64_t take = std::min<int64_t>(cap, rem / std::max<int64_t>(sc.stride, 1));
+            extra_pool_cls[c] = take;
+            if (take > 0) rem = std::max<int64_t>(0, rem - take * sc.stride - RAD_ALIGN_UNIT);
+            total_weight += n_slab[c] * sc.stride;
+        }
+        if (rem > 0 && total_weight > 0) {
+            for (size_t c = 0; c < plan.classes.size(); ++c) {
+                const SlabClass& sc = plan.classes[c];
+                if (!sc.movable || n_pool[c] <= 0 || n_slab[c] <= 0) continue;
+                const int64_t max_c = extra_cap >= 0 ? std::min<int64_t>(n_slab[c], extra_cap) : n_slab[c];
+                const int64_t head = max_c - extra_pool_cls[c];
+                if (head <= 0) continue;
+                const int64_t share = (int64_t)((__int128)rem * (n_slab[c] * sc.stride) / total_weight);
+                const int64_t add = std::min<int64_t>(head, share / std::max<int64_t>(sc.stride, 1));
+                extra_pool_cls[c] += add;
+            }
+        }
+    }
+
     /* ---- allocate ------------------------------------------------------------------------- */
     int64_t total_shadow = 0, total_turn = 0, total_slab = 0, total_pool = 0;
     for (size_t c = 0; c < plan.classes.size(); ++c) {
@@ -286,11 +322,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         total_turn += cp.n_turn;
         cp.slab.init(slab_slots, sc.stride);
         total_slab += slab_slots;
-        int64_t extra_pool = 0;
-        if (plan.dynamic && sc.movable && n_pool[c] > 0 && spare_host >= sc.stride) {
-            extra_pool = std::min<int64_t>(n_slab[c], spare_host / sc.stride);
-            spare_host = std::max<int64_t>(0, spare_host - extra_pool * sc.stride - RAD_ALIGN_UNIT);
-        }
+        const int64_t extra_pool = extra_pool_cls[c];
         const int64_t pool_slots = n_pool[c] + extra_pool;
         total_pool += pool_slots;
         if (slab_slots > 0) {
@@ -1949,6 +1981,29 @@ int64_t Mover::pool_slot_for(int32_t unit, HeatEngine* heat) {
     }
     if (g < 0) g = cp.pool.take();
     if (g < 0) g = donor_slot((size_t)us.klass, -1, heat);
+    /* Partial --copyless-residents: when free pool slots are exhausted and an unfunded resident
+     * needs to demote, reclaim the idle host backup slot from the HOTTEST fixed-slab resident in
+     * this class (least likely to demote), keeping host backups on the coldest residents. */
+    if (g < 0 && cfg_.copyless_residents) {
+        int32_t best_u = -1;
+        float best_h = -1.0f;
+        for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
+            if (u == unit) continue;
+            const UnitState& cu = unit_[(size_t)u];
+            if (cu.klass != us.klass || cu.pool_slot < 0 || cu.slab_slot < 0) continue;
+            if (cu.tier != Tier::VRAM || cu.site != Site::Device || cp.is_flex(cu.slab_slot)) continue;
+            if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
+            const float h = heat ? heat->heat(u) : 0.0f;
+            if (best_u < 0 || h > best_h) {
+                best_u = u;
+                best_h = h;
+            }
+        }
+        if (best_u >= 0) {
+            g = unit_[(size_t)best_u].pool_slot;
+            unit_[(size_t)best_u].pool_slot = -1;
+        }
+    }
     return g;
 }
 
@@ -2004,8 +2059,7 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
      * free/clear when it is >= 0), exactly as the lent-slot case. An UNFUNDED resident recalled
      * over its host copy is released like the classic model: it stays unfunded, and its next
      * demotion is a classic D2H. */
-    const bool keep_copy = cfg_.copyless_residents && (plan_->units[(size_t)unit].copy ||
-                                                       plan_->units[(size_t)unit].tier != Tier::VRAM);
+    const bool keep_copy = cfg_.copyless_residents && us.pool_slot >= 0;
     m.pool_slot = (keep_copy || cp.is_flex(slot)) ? -1 : us.pool_slot;
     m.state = Move::State::Copying;
     m.unit = unit;
@@ -2179,6 +2233,10 @@ int Mover::balance(HeatEngine* heat) {
                 if (us.tier != Tier::VRAM || us.site != Site::Device) continue;
                 if (!plan_->units[(size_t)u].movable && !unit_[(size_t)u].hot) continue;
                 if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
+            bool in_q = false;
+            for (const Move& mv : moves_)
+                if (mv.state != Move::State::Free && mv.unit == u) { in_q = true; break; }
+            if (in_q) continue;
                 const float h = heat ? heat->heat(u) : 0.0f;
                 if (victim < 0 || h < coldest) { victim = u; coldest = h; }
             }
