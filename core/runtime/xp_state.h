@@ -40,6 +40,9 @@ struct XpReq {
 
 struct XpState {
     int          device = 0;
+    int          slots  = kXpSlots;
+    bool         single_stream = false;
+    bool         union_score   = false;
     RadStream    stream = nullptr;     /* logits and plan, behind rides on the compute stream */
     RadEvent     tail   = nullptr;     /* the pass start waits for the stream's work of the last */
     RadEvent     sync   = nullptr;     /* the router input's readiness, where a ride is refused */

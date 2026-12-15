@@ -9,9 +9,33 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
+
+static float verify_tol_env() {
+    static const float kTol = []() {
+        const char* e = std::getenv("RADIANCE_VERIFY_TOL");
+        if (!e || !*e) return 0.0f;
+        const double v = std::strtod(e, nullptr);
+        if (!(v > 0.0)) return 0.0f;
+        return (float)(v > 0.98 ? 0.98 : v);
+    }();
+    return kTol;
+}
+
+static int verify_topk_env() {
+    static const int kTopK = []() {
+        const char* e = std::getenv("RADIANCE_VERIFY_TOPK");
+        if (!e || !*e) return 4;
+        const long v = std::strtol(e, nullptr, 10);
+        if (v < 2) return 2;
+        if (v > 32) return 32;
+        return (int)v;
+    }();
+    return kTopK;
+}
 
 /* ================================================================== grammar triggers
  *
@@ -164,7 +188,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
 
     cfg_ = cfg;
     couple_ = cfg.draft_coupling;
-    trav_ = cfg.draft_coupling && cfg.draft_verify_traversal;
+    trav_ = (cfg.draft_coupling && cfg.draft_verify_traversal) || (verify_tol_env() > 0.0f);
     if (cfg_.n_vocab_local <= 0) cfg_.n_vocab_local = cfg_.n_vocab / cfg_.world_size;
 
     /* The staged mask covers this rank's shard; the grammar's covers the whole vocabulary.
@@ -220,7 +244,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     /* The coupled state plane, one row per sampled position, PERSIST because an upload fills it
      * before the run phase issues anything. A round's state belongs to the verify row that
      * follows it, so it rides the sampler's row array. */
-    if (couple_) {
+    if (couple_ || trav_) {
         buf_couple_ = decl("sampler.mtp_couple", RAD_U32, rows, RAD_MTP_COUPLE_STATE_WORDS,
                            RAD_BUF_PERSIST);
         if (!buf_couple_) return RAD_E_NOMEM;
@@ -303,7 +327,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     op_pick_      = op_cand("sample_pick");
     /* The coupled verify, over the candidate plane the pick read. A row with no bound state keeps
      * the pick's token; a step with no bound row does not issue it. */
-    if (couple_) {
+    if (couple_ || trav_) {
         RadParam pc[3] = {
             RadParam{ "M", RAD_P_RANGE, 1, rows, nullptr },
             RadParam{ "n_cand", RAD_P_INT, (long long)ncand, 0, nullptr },
@@ -398,7 +422,7 @@ int Sampler::stage_alloc() {
     mask_stage_   = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
     /* The coupled rows, pinned: uploaded every coupled step, and a pageable source would turn the
      * async copy into a staged one with a host bounce (spec §8). */
-    if (couple_)
+    if (couple_ || trav_)
         couple_stage_ = (RadMtpCoupleState*)rad_dev_alloc(
             rows * (int64_t)sizeof(RadMtpCoupleState), RAD_MEM_HOST_PINNED);
     if (trav_)
@@ -419,7 +443,7 @@ int Sampler::stage_alloc() {
     }
 
     if (!params_stage_ || !greedy_stage_ || !late_stage_ || !hist_stage_ || !brk_stage_ ||
-        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || (couple_ && !couple_stage_) ||
+        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || ((couple_ || trav_) && !couple_stage_) ||
         (trav_ && !trav_stage_)) {
         RAD_ERR("sampler: could not pin %s of staging",
                 humanb(rows * (3 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 +
@@ -562,7 +586,7 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
      * rather than the argmax. run() issues the temperature stage only when some chain row has a
      * temperature other than 0 or 1, the two the stage leaves as they are. */
     const bool lp = sp.n_probs >= 0;
-    const bool greedy_chain = sp.greedy() && (vocab_parallel() || lp);
+    const bool greedy_chain = sp.greedy() && (vocab_parallel() || lp || (trav_ && verify_tol_env() > 0.0f));
     const char* missing = nullptr;
     if (!missing) missing = need(lp, op_logprobs_, "sample_logprobs");
     if (!missing) missing = need(sp.greedy() && !greedy_chain, op_argmax_, "sample_argmax");
@@ -722,6 +746,20 @@ int Sampler::set_mtp_couple(uint64_t req_id, const RadMtpCoupleState* states, in
     SeqState& s = it->second;
     for (int i = 0; i < n; ++i) s.couple[i] = states[i];
     s.couple_n = n;
+    s.couple_is_tree = false;
+    return RAD_OK;
+}
+
+int Sampler::set_mtp_couple_tree(uint64_t req_id, const RadMtpCoupleState* states, int n) {
+    if (!couple_ || n < 0 || n > RAD_MTP_COUPLE_MAX_ROUNDS || (n && !states)) return RAD_E_STATE;
+    const auto it = seqs_.find(req_id);
+    if (it == seqs_.end()) return RAD_E_NOTFOUND;
+    for (int i = 0; i < n; ++i)
+        if (states[i].status == 1 && states[i].draw.seq != req_id) return RAD_E_STATE;
+    SeqState& s = it->second;
+    for (int i = 0; i < n; ++i) s.couple[i] = states[i];
+    s.couple_n = n;
+    s.couple_is_tree = true;
     return RAD_OK;
 }
 
@@ -900,36 +938,57 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             /* Row k verifies draft k against the state its round left. A row with no bound state
              * (the bonus row, a greedy row, an uncoupled step) gets a zeroed one, and the verify
              * leaves the pick's token alone. */
-            if (couple_) {
+            if (couple_ || trav_) {
                 couple_stage_[row] = RadMtpCoupleState{};
+            }
+            if (couple_) {
                 const auto sit = seqs_.find(r->id);
                 /* A suffix or hybrid prompt-lookup chain (Request::draft_suffix / draft_ngram) was
                  * not drawn from the head's law: no row of it binds a state, so each is the
                  * target's plain draw. */
                 if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix &&
-                    !r->draft_ngram && k + 1 < n_pos && k < sit->second.couple_n) {
-                    const RadMtpCoupleState& c = sit->second.couple[k];
-                    /* Same request and seed, this row's round, position and proposed token
-                     * (rad_mtp_couple_binds); anything else is a stale state from another step. */
-                    if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
-                                             cfg_.n_vocab)) {
-                        couple_stage_[row] = c;
-                        couple_stage_[row].blk = 0;
-                        couple_stage_[row].pad_ = 0;
-                        if (cfg_.draft_verify_block && !tpar) {
-                            if (k == 0) { blk_row0 = row; blk_len = 0; }
-                            if (blk_row0 >= 0 && k == blk_len) {
-                                ++blk_len;
-                                for (int64_t j = blk_row0; j <= row; ++j) couple_stage_[j].blk = blk_len;
-                            }
+                    !r->draft_ngram) {
+                    if (tpar && sit->second.couple_is_tree && k < sit->second.couple_n) {
+                        const RadMtpCoupleState& c = sit->second.couple[k];
+                        if (c.status == 1 && c.draw.seq == r->id && c.draw.seed == sp.seed &&
+                            c.pos == (uint64_t)(n_out + dk) &&
+                            rad_mtp_couple_state_valid(c, cfg_.n_vocab)) {
+                            couple_stage_[row] = c;
+                            couple_stage_[row].blk = 0;
+                            couple_stage_[row].pad_ = 0;
+                            any_couple_ = true;
+                            ++couple_build_.rows;
+                            auto& q = couple_build_.seqs;
+                            size_t j = 0;
+                            while (j < q.size() && q[j].first != r->id) ++j;
+                            if (j == q.size()) q.emplace_back(r->id, 1);
+                            else               ++q[j].second;
                         }
-                        any_couple_ = true;
-                        ++couple_build_.rows;
-                        auto& q = couple_build_.seqs;
-                        size_t j = 0;
-                        while (j < q.size() && q[j].first != r->id) ++j;
-                        if (j == q.size()) q.emplace_back(r->id, 1);
-                        else               ++q[j].second;
+                    } else if (!sit->second.couple_is_tree && k + 1 < n_pos &&
+                               k < sit->second.couple_n) {
+                        const RadMtpCoupleState& c = sit->second.couple[k];
+                        /* Same request and seed, this row's round, position and proposed token
+                         * (rad_mtp_couple_binds); anything else is a stale state from another step. */
+                        if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
+                                                 cfg_.n_vocab)) {
+                            couple_stage_[row] = c;
+                            couple_stage_[row].blk = 0;
+                            couple_stage_[row].pad_ = 0;
+                            if (cfg_.draft_verify_block && !tpar) {
+                                if (k == 0) { blk_row0 = row; blk_len = 0; }
+                                if (blk_row0 >= 0 && k == blk_len) {
+                                    ++blk_len;
+                                    for (int64_t j = blk_row0; j <= row; ++j) couple_stage_[j].blk = blk_len;
+                                }
+                            }
+                            any_couple_ = true;
+                            ++couple_build_.rows;
+                            auto& q = couple_build_.seqs;
+                            size_t j = 0;
+                            while (j < q.size() && q[j].first != r->id) ++j;
+                            if (j == q.size()) q.emplace_back(r->id, 1);
+                            else               ++q[j].second;
+                        }
                     }
                 }
             }
@@ -990,12 +1049,23 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * Such a row does not carry RAD_SP_GREEDY: candidate stages skip flagged rows, so the
              * pick does not overwrite the argmax's token. */
             const bool want_lp = sp.n_probs >= 0;
+            const bool relaxed_greedy = sp.greedy() && trav_ && n_pos > 1 && r->draft && !want_lp &&
+                                        verify_tol_env() > 0.0f;
             if (sp.greedy()) {
-                if (vocab_parallel() || want_lp) p.top_k = 1;
-                else                             p.flags |= RAD_SP_GREEDY;
+                if (relaxed_greedy) {
+                    p.top_k     = verify_topk_env();
+                    p.top_p     = 1.0f;
+                    p.min_p     = 0.0f;
+                    p.typical_p = 1.0f;
+                    any_couple_ = true;
+                } else if (vocab_parallel() || want_lp) {
+                    p.top_k = 1;
+                } else {
+                    p.flags |= RAD_SP_GREEDY;
+                }
             }
             if (want_lp) p.flags |= RAD_SP_LOGPROBS;
-            if (sp.xtc_probability > 0.0f) p.flags |= RAD_SP_XTC;
+            if (sp.xtc_probability > 0.0f && !relaxed_greedy) p.flags |= RAD_SP_XTC;
             /* Temperature last: the row's temperature goes in the late row and 1 (skipped) in the
              * early one; otherwise the reverse. Every row gets a late row, because the late stage
              * is issued over the whole batch. */

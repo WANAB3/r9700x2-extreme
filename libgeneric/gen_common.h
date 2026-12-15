@@ -67,6 +67,16 @@ typedef __attribute__((address_space(1))) const uint16_t* gen_gu16;
 __device__ __forceinline__ uint32_t ldg_u16(const uint16_t* p) { return *(gen_gu16)p; }
 
 /* 32-lane sub-warp reductions; work on both wave32 (RDNA) and wave64 (CDNA). */
+__device__ __forceinline__ void gen_lds_barrier() {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 __device__ __forceinline__ float gen_wave_sum32(float v) {
     v += __shfl_xor(v, 16, 32);
     v += __shfl_xor(v, 8, 32);

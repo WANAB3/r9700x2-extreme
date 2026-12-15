@@ -19,7 +19,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test qwen25_vit_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test qwen4moe_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test qwen25_vit_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
@@ -43,8 +43,8 @@ set(RAD_SUITE_CORE_TESTS
     plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
-    precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
-    trigger_test wire_test)
+    precompiled_test qwen4_chat_test readout_test spark25_chat_test text_split_test text_test
+    tokenizer_regex_test trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS
     checkpoint_test encoding_test format_test gen_config_test gen_lora_test hf_model_test
     lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test quant_test

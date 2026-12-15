@@ -1,176 +1,178 @@
-# radiance
+# r9700x2-extreme
 
-An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
+English | [日本語](README.ja.md)
 
-Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/messages`), vLLM (`/v1/rerank`, `/v1/classify`, `/metrics`, `/tokenize`) and llama-server (`/completion`, `/infill`, `/props`). Architectures, kernel libraries and quantisers are `.so` plugins using a stable C ABI ([`docs/PLUGIN.md`](docs/PLUGIN.md)).
+Strictly-lossless single-stream speculative decode optimizations for **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** and **1× R9700 (`TP=1`) AVX-512 hybrid MoE** — plus optional opt-in speed presets (`Lv 1` / `Lv 2`) when mild quality relaxation is acceptable (default `Lv 0` remains 100% strictly lossless).
 
-**Hardware support:**
-- **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d` and `plugin/glm` (EXL3-V3 plugins are maintained out of tree).
-- **AMD RDNA3** (`gfx110x`, `gfx11-generic`): `libr3d`.
-- **AMD RDNA2** (`gfx1030`..`gfx1036`, `gfx10-3-generic`): `libr2d` (wave32 VALU; the family has no matrix cores).
-- **AMD RDNA3.5** (Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
-- **AMD Vega 20** (`gfx906`, Instinct MI50/MI60, Radeon VII): `libv20`, built with `-DRAD_GPU_TARGETS=gfx906`.
-- **AMD CDNA1** (`gfx908`, Instinct MI100): `libcdna`, built with `-DRAD_GPU_TARGETS=gfx908`.
-- **Shared GPU fallback**: `libgeneric` supplies hardware-neutral HIP kernels behind every GPU kernel library.
-- **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) serves every model without a GPU.
+Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (`v2.5.0`), licensed under **Apache License 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). For general Radiance documentation and other models/GPUs, see upstream or [`docs/`](docs/).
 
-Support development on [Patreon](https://patreon.com/StillDeadCode).
+## Benchmarks
 
----
+2× Radeon AI PRO R9700 (`COMPUTE` DPM, no undervolt) · Ryzen 9 9950X3D · 128 GiB DDR5-5600 · `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `state-cache-dtype=f32`.
 
-## Quick Start (Docker)
+| Workload | Stock Radiance 2.4.0 | `r9700x2-extreme` (`Lv 0`, Lossless) | Gain |
+|---|---:|---:|---:|
+| Greedy avg (`T=0.0`, code / prose / jp) | `286.4 tok/s` | **`355.9 tok/s`** (`505.8 / 302.4 / 259.5`) | **`+69.5 tok/s` (+24.3%)** |
+| Prod avg (`T=0.6, p=0.95, k=20`, 20-seed) | `~293.0 tok/s` | **`345.1 tok/s`** (`495.7 / 277.8 / 261.9`) | **`+52.1 tok/s` (+17.8%)** |
+| Verbatim code / JSON edit (`T=0.0`) | `541.1 tok/s` | **`616.6 tok/s`** (`615.6 / 617.6`) | **`+75.5 tok/s` (+14.0%)** |
+| 16K / 32K prefill (`ttft_bench` cold) | `7,988 / 7,945 tok/s` | **`9,288 / 9,255 tok/s`** (`1.80 s / 3.61 s` TTFT; `r6_bench` `9,096 / 9,093`) | **`+1,300 / +1,310 tok/s` (+16.3% / +16.5%)** |
+| Short 49-tok / 16K warm-prefix / 4K TTFT | `50.0 / 335.5 / 508.9 ms` | **`42.0 ms` cold (`29.9–30.2 ms` warm, `27.9 ms` @ 37 tok) / `286.3 ms` / `450.5 ms`** (`9,177 tok/s`) | **`-8.0 / -49.2 / -58.4 ms`** |
+| Quality loss vs stock IQR-V4 | baseline | **0.00%** (`5/5` bit-identical greedy SHA-256) | Lossless |
 
-The host needs Docker and an `amdgpu` kernel driver supporting ROCm 10.1 (no host ROCm install required). Enable **Above 4G Decoding** and **Resizable BAR** in firmware for full performance.
+Full round-by-round logs and tested rejections: [`docs/R9700_BENCHMARKS.md`](docs/R9700_BENCHMARKS.md).
 
-The [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance) image bundles kernels for `gfx1201`, `gfx12-generic`, `gfx11-generic` and `gfx1151`:
+### Single-GPU (1× R9700, TP=1) Strictly-Lossless AVX-512 Hybrid MoE
 
-```sh
-docker pull stilldeadcode/radiance
-git clone https://codeberg.org/StillDeadcode/radiance.git
-cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
-cp .env.example .env                 # set RADIANCE_MODELS, RADIANCE_API_KEY, device GIDs
-docker compose -f tp2.yaml up -d     # tp1.yaml for 1 card, tp2.yaml for 2, tp4.yaml for 4
+1× Radeon AI PRO R9700 (32 GiB VRAM, GPU 0 only) · Ryzen 9 9950X3D (AVX-512) · 128 GiB DDR5-5600 · PCIe 5.0 x8 · `tp=1`, `kv-cache-dtype=bf16`, `state-cache-dtype=f32`, `placement=expert_tiered`, `host-pool-mib=42500`, `expert-pin-top=0.35`.
+
+| Workload | `r9700x2-extreme` (`1× R9700`, `Lv 0` Lossless) |
+|---|---:|
+| General Greedy (`T=0.0`) | **`142.5 tok/s`** (`v2.5.0`; code `157.4` / prose `136.6` / jp `127.6` at `140.5` baseline) |
+| General Sampled (`T=0.6, p=0.95, k=20`) | **`148.3 tok/s`** (`v2.5.0`; code `160.4` / jp `129.9` at `145.2` baseline) |
+| Verbatim Edit Greedy (`T=0.0`, `py_refactor / json_copy`) | **`172.7 tok/s`** (`138.5 / 206.9`) |
+| 4K / 16K Prefill | **`1,571 / 2,520 tok/s`** |
+| Quality vs stock IQR-V4 | **Strictly lossless** (exact BF16 KV, FP32 GDN state, full top-10 MoE, full QSA `qsa=2051`, exact `draft-coupling: on`) |
+
+Host-resident (PCIe-cold) routed experts are split in parallel between GPU PCIe reads (`25%`) and an AVX-512 CPU thread pool (`75%`, `libr4d/r4d_moe_cpu_hybrid.cpp`) via `RADIANCE_CPU_HYBRID_MOE=2`, `RADIANCE_CPU_HYBRID_PCIE_FRAC=0.25`, and `RADIANCE_CPU_HYBRID_DOWN_PCIE_FRAC=0.25`, combined with `R4D_MOE_IQR_NOSTRADDLE` (default ON for `TP=1`, eliminating duplicate PCIe expert reads) and `RADIANCE_HEAT_PROFILE_PRIOR=8`.
+
+### Optional Speed Presets (Mild Quality Trade-off: Lv 1 / Lv 2)
+
+When mild quality relaxation is acceptable, opt-in presets `Lv 1` (balanced) and `Lv 2` (max speed) combine four decode/prefill levers on top of the lossless baseline while keeping `Lv 0` 100% bit-identical (`5/5` greedy SHA-256).
+
+| Metric | `Lv 0` (Lossless, default) | `Lv 1` (Balanced) | `Lv 2` (Max Speed) |
+|---|---:|---:|---:|
+| 16K prefill (`ttft_bench` cold) | `1795.2 ms` (`9,322.5 tok/s`) | **`1694.4 ms`** (`9,877.2 tok/s`) | **`1665.9 ms`** (`10,047.9 tok/s`) |
+| 32K prefill (`ttft_bench` cold) | `3590.6 ms` (`9,289.5 tok/s`) | **`3375.4 ms`** (`9,882.2 tok/s`) | **`3337.4 ms`** (`9,995.6 tok/s`) |
+| Greedy avg (`T=0.0`, code / prose / jp) | `358.2 tok/s` (`509.2 / 304.4 / 261.1`) | **`382.5 tok/s`** (`558.5 / 318.3 / 270.6`, **+6.8%**) | **`393.7 tok/s`** (`586.1 / 305.9 / 289.1`, **+9.9%**) |
+| Prod avg (`T=0.6, p=0.95, k=20`, 20-seed, code / prose / jp) | `347.1 tok/s` (`498.9 / 279.4 / 263.0`) | **`377.9 tok/s`** (`543.2 / 311.9 / 278.6`, **+8.9%**) | **`383.7 tok/s`** (`557.5 / 297.9 / 295.8`, **+10.6%**) |
+| Verbatim edit (`T=0.0`, `py_refactor / json_copy`) | `620.0 tok/s` (`618.9 / 621.0`) | **`672.3 tok/s`** (`661.9 / 682.7`, **+8.4%**) | **`693.2 tok/s`** (`681.8 / 704.7`, **+11.8%**) |
+| Post-32K code decode (`T=0.0`) | `399.9 tok/s` | **`421.4 tok/s`** (**+5.4%**) | **`433.0 tok/s`** (**+8.3%**) |
+| Decode step cycle (`d=9`) | `16.17 ms` | **`14.46 ms`** (**-10.6%**) | **`13.56 ms`** (**-16.1%**) |
+| Greedy SHA-256 (`5` prompts) | **`5/5`** (bit-identical) | `2/5` | `2/5` |
+| Python `LRUCache` (no `OrderedDict`, executable test) | `EXEC_PASS` | **`EXEC_PASS`** (`522.8 tok/s`) | **`EXEC_PASS`** (`528.4 tok/s`) |
+| Step-by-step arithmetic (`4,500 / 4,950`) | `PASS` | **`PASS`** (`378.3 tok/s`) | **`PASS`** (`408.0 tok/s`) |
+| Japanese explanations (`T=0.0` & `T=0.6`) | Natural & accurate | Natural & accurate | Natural & accurate |
+
+> Compared against the initial Round 15 presets (Old Lv 1 `greedy 356.3 / prod20 361.6 / edit_g 617.9`; Old Lv 2 `greedy 365.1 / prod20 364.2 / edit_g 614.1`), **New Lv 1** already outperforms Old Lv 2 across every decode workload while preserving quality, and **New Lv 2** reaches **`586.1 tok/s`** code decode, **`704.7 tok/s`** JSON copy, and **`10,047.9 tok/s`** 16K prefill.
+
+#### Preset Parameters
+
+| Parameter | `Lv 0` (Default / Lossless) | `Lv 1` (Balanced) | `Lv 2` (Max Speed) |
+|---|---|---|---|
+| `tp-wire` | `exact` | `wht6` | `wht6` |
+| `kv-cache-dtype` | `bf16` | `bf16` *(note: `i8` KV is slower on R9700)* | `bf16` |
+| `draft-depth-stop` / `draft-depth-stop-greedy` | `0.78 / 0.75` | `0.58 / 0.58` | `0.42 / 0.42` |
+| `RADIANCE_VERIFY_TOL` / `RADIANCE_VERIFY_ENTROPY` | unset (`0`) | `0.45` / `1` | `0.65` / `1` |
+| `RADIANCE_QSA_TOPK` | `512` (default) | `256` | `128` |
+| `RADIANCE_MOE_PRUNE` | unset | `7,9,0.02,0.095` | `6,8,0.025,0.12` |
+| `RADIANCE_MTP_MOE_TOPK` | `10` (default) | `6` | `5` |
+| `RADIANCE_DRAFT_HEAD_VOCAB` | unset | `bal:49152` (98,304 hot tokens, 30 MiB/rank) | `bal:32768` (65,536 hot tokens, 20 MiB/rank) |
+| `RADIANCE_MTP_TREE` | `rheo:w=2,b=8,d=2,bq=0.20,fq=0.55` | `rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=1027` | `rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=515` |
+
+## Key Changes
+
+- **RDNA4 (`gfx1201`) prefill & TTFT kernels**: zero-spill `W=1, KPF=2` QSA sparse prefill attention (`r4dchain_attn_sparse_prefill_ghq`) with 8×32-dim V-chunking and fused rotated-int8 epilogue (`2.33×` faster), fused PF4 `hc_read` up-mix + WHT int8 quant (`hc_up_mix_pf4_kernel` with `RT=64` tiling for `rows >= 1024`, pre-swizzled `udec`, `RT=32` down GEMM, `float4` split-K reduce, dead plain `pq`/`ps` elimination), zero-in-loop-spill `gdn_chunk_scan` (`1.25×` faster), fused `gdn_gated_rmsnorm_had_quant_i8g` (`1.47×` faster), tighter `gemm_i8a8` prefill `R4D_WAVES` + streaming `IqrPre::begin`, parallel 4-stream `ar_hc_write` / `K=10` gather / multi-block `gather_inv` (`3.31×` faster), LDS-only barrier + `sched_group_barrier` tuning in `mtp_prefill_gemm_kernel` (`1.22×` faster), `gemm_bf16_nt`, and `qsa_select_bf16` (`-5.0%`), plus early prefill Token #1 sink push upon `tok_end_` before adaptive MTP draft waits (`-8.0 ms` cold / sub-30 ms warm short TTFT).
+- **RDNA4 (`gfx1201`) decode kernels & `r4dchain`**: direct-to-LDS streaming `TrellisMad` decode (`iqr_m16` / `moe_iqr`, `0 B` prefill spill), `s_red`/`sN` LDS aliasing in `hc_read_g_down` (`RG>=7`), `VS=2` vectorized GDN conv-recurrent decode (48 WGs on 64 CUs, 0 token-loop barriers), zero-spill router scatter (`sort_place` unroll, `48 B -> 0 B`), zero-LDS `M==1` matvecs (`w2a8`, `mtp_enter`), LDS-only barriers across `hc_read` / `moe_iqr` / `gemm_iqr` / `gemm_i8a8` / `gdn`, zero-spill paged attention, register-cached 2-rank exact AR, and zero-MALL-flush `SCOPE_SYS` blits/readbacks.
+- **Speculative decoding**: zero-sync tail-grafted serial MTP tree with exact RheoSampling traversal verification, path-depth tuning (`max=9`), and streak-gated 2×-lookahead suffix drafting.
+- **Opt-in speed presets & decode levers (100% no-op at `Lv 0`)**:
+  - Batch-aware dynamic singleton MoE expert pruning (`RADIANCE_MOE_PRUNE` in `libr4d/r4d_moe.hip`): keeps shared `freq >= 2` experts at zero extra DRAM cost, drops low-weight tail singletons, and deterministically renormalizes remaining weights identically across TP=2 (zero extra LDS).
+  - Zero-target-loss drafter optimizations: drafter-only MoE `top_k` cap (`RADIANCE_MTP_MOE_TOPK` for `M == 1`) + Infinity-Cache-resident cross-rank balanced draft-head vocabulary shortlist (`RADIANCE_DRAFT_HEAD_VOCAB=bal:<N>`).
+  - Entropy-aware relaxed speculative verification (`RADIANCE_VERIFY_TOL` + `RADIANCE_VERIFY_ENTROPY=1` in `abi/rad_mtp_traversal.h`, `plugin/spechub/spechub.{h,hip}`, `core/sample/sampler.cpp`): tightens tolerance to `0.50×` on high-confidence tokens (`p1 >= 0.85`, preserving syntax/math/facts) and relaxes only on uncertain positions (`p1 <= 0.60`), paired with a 1-pass `k=2..4` register fastpath in `libr4d/r4d_sample_stages_f32.hip`.
+  - Runtime QSA top-k override (`RADIANCE_QSA_TOPK` in `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`) and greedy+sampled tail-grafted MTP tree (`gtree=1`, including the `serial_graft_st_u_` state-reset fix in `core/engine_draft.cpp`).
+- **VRAM & runtime**: replicated RAM `token_embd.weight` (eliminates `op_embed_ar` at `0` extra VRAM), startup lent-slot expert prefill by profile share, fast post-prefill arena re-loan, compact decode/MTP batch upload, and direct-to-VRAM PLE gather.
+- **Config & OS helper**: ready-to-use lossless config [`configs/r9700-x2-flashnext-lossless.yaml`](configs/r9700-x2-flashnext-lossless.yaml) and reversible Linux tuner [`scripts/tune-os-r9700.sh`](scripts/tune-os-r9700.sh).
+
+## Quick Start
+
+```bash
+git clone https://github.com/WANAB3/r9700x2-extreme.git
+cd r9700x2-extreme
+
+# Build for gfx1201 (Radeon AI PRO R9700)
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=gfx1201
+ninja -C build -j "$(nproc)"
+
+# Optional lossless OS tuning (no GPU undervolt; reversible via --revert)
+sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
+
+# Edit model path in configs/r9700-x2-flashnext-lossless.yaml, then run (Lv 0, strictly lossless):
+export RADIANCE_API_KEY="change-me"
+export HIP_VISIBLE_DEVICES=0,1
+export RADIANCE_HOME="$PWD/build/radiance_home"
+export RADIANCE_MTP_TREE="rheo:w=2,b=8,d=2,bq=0.20,fq=0.55"
+./build/bin/radiance --config configs/r9700-x2-flashnext-lossless.yaml
 ```
 
-Each compose file serves multiple models behind one port, loading and swapping them on demand ([`docs/MULTIMODEL.md`](docs/MULTIMODEL.md)). Edit the matching `tp*.radiance.yaml` to keep only the models you have. See [`docs/DOCKER.md`](docs/DOCKER.md) for standalone `docker run` and custom `docker/build.sh` targets.
+### Switching Speed Presets (`Lv 0` / `Lv 1` / `Lv 2`)
 
-Send a request or open the web dashboard at `http://localhost:8000/`:
+With the local launcher script (when present):
 
-```sh
-curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"minicpm5-2b-iq8r","messages":[{"role":"user","content":"hi"}],"max_tokens":50}'
+```bash
+./start-flashnext-rad.sh --lv 0   # Strictly lossless (default)
+./start-flashnext-rad.sh --lv 1   # Balanced speed preset
+./start-flashnext-rad.sh --lv 2   # Max speed preset
+# Or via environment variable: RADIANCE_LV=1 ./start-flashnext-rad.sh
 ```
 
----
+Or standalone with `radiance` directly (copy `configs/r9700-x2-flashnext-lossless.yaml`, set `tp-wire: wht6` and `draft-depth-stop` / `draft-depth-stop-greedy` to `0.58` for `Lv 1` or `0.42` for `Lv 2`, and export the preset env vars):
 
-## Build from Source
-
-Requires Linux, git, CMake 3.21+, Ninja, and C++20 (tested with the `clang` shipped in ROCm 10.1; ROCm 7.2 is also supported; set `ROCM_PATH` if not `/opt/rocm`).
-
-```sh
-git clone https://codeberg.org/StillDeadcode/radiance.git && cd radiance
-./build.sh                                                 # build for attached GPUs + fast tests
-./build.sh --no-hip                                        # host CPU backend only
-cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # cross-compile for specific targets
+```bash
+# Example: Lv 1 (Balanced) — unset these vars and use tp-wire: exact to return to strictly-lossless Lv 0
+export RADIANCE_VERIFY_TOL=0.45
+export RADIANCE_VERIFY_ENTROPY=1
+export RADIANCE_QSA_TOPK=256
+export RADIANCE_MOE_PRUNE="7,9,0.02,0.095"
+export RADIANCE_MTP_MOE_TOPK=6
+export RADIANCE_DRAFT_HEAD_VOCAB="bal:49152"
+export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=1027"
+./build/bin/radiance --config /path/to/your-lv1.yaml
 ```
 
-To install, set `-DCMAKE_INSTALL_PREFIX=/opt/radiance` at initial configure time and run `cmake --install build`. (The compiled-in plugin search path comes from that prefix; from a build tree, set `RADIANCE_HOME=$PWD/build/radiance_home`.)
+### Single-GPU (1× R9700, TP=1) Flash-Next
 
-Create a `radiance.yaml` (see [`docs/GUIDE.md`](docs/GUIDE.md) and [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) for all keys):
-
-```yaml
-server:
-  port: 8000
-models:
-  minicpm5-2b-iq8r:
-    model: StillDeadcode/minicpm5-2b-iq8r   # local .rad, HF checkpoint dir, or HF repo id
+```bash
+# Edit model and expert-profile paths in configs/r9700-x1-flashnext-lossless.yaml, then run (GPU 0 only):
+export RADIANCE_API_KEY="change-me"
+export HIP_VISIBLE_DEVICES=0
+export RADIANCE_HOME="$PWD/build/radiance_home"
+export RADIANCE_XP_DISABLE=1
+export RADIANCE_CPU_HYBRID_MOE=2
+export RADIANCE_CPU_HYBRID_PCIE_FRAC=0.25
+export RADIANCE_CPU_HYBRID_DOWN_PCIE_FRAC=0.25
+export RADIANCE_HEAT_PROFILE_PRIOR=8
+export RADIANCE_MTP_TREE="rheo:w=2,b=9,d=3,bq=0.18,fq=0.60,gtree=1,qsa=2051"
+./build/bin/radiance --config configs/r9700-x1-flashnext-lossless.yaml
 ```
 
-```sh
-export RADIANCE_HOME=$PWD/build/radiance_home
-build/bin/radiance --config radiance.yaml --check
-build/bin/radiance --config radiance.yaml
+### Qwen4-35B-A3B-FP8 on two R9700s
+
+Use the official [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
+snapshot, including its tokenizer assets. Convert it without a Flash-Next recipe: the
+individual expert codes and their FP32 block scales, the FP8 n-gram table and its shared
+scale, and the native MTP weights are already in the checkpoint. Do not reuse a Flash-Next
+drafter, expert profile, or speed preset.
+
+```bash
+export RADIANCE_HOME="$PWD/build/radiance_home"
+./build/bin/rad-convert "$HOME/models/Qwen4-35B-A3B-FP8" \
+  -o "$HOME/models/rad/qwen4-35b-a3b-fp8.rad" --home "$RADIANCE_HOME" \
+  --cpu --kv-cache-dtype bf16 --max-tok 64 --max-ctx 4096 --max-spec 9
 ```
 
-> Migrating from pre-2.0 CLI flags? Run `rad-yaml --model x.rad --tp 2 > radiance.yaml` to convert them.
+The last three size limits are used to check the conversion graph, not as runtime limits.
+Set `model:` in [`configs/r9700-x2-qwen4-35b-fp8.yaml`](configs/r9700-x2-qwen4-35b-fp8.yaml)
+to the resulting file, set `RADIANCE_API_KEY`, and run `build/bin/radiance --config` with that
+YAML in a shell without Flash-Next's `Lv 1` / `Lv 2` environment overrides. It uses the
+original FP8 checkpoint as its baseline, an exact TP wire, BF16 KV and FP32 recurrent state.
+The GQA8 lookup uses four-token pages; the 20B-parameter n-gram table is placed in host RAM.
 
----
+To compare a smaller **draft-only** vocabulary projection without changing the target,
+repeat the conversion above with `--recipe data/recipes/qwen4-35b-a3b-fp8-draft-u2.recipe`,
+`--reuse "$HOME/models/rad/qwen4-35b-a3b-fp8.rad"` and a **different** output file.
+This adds one 132.6 MiB U2 projection. The shortlist is rescored with the original BF16
+head; the target still verifies the proposal. Leave `RADIANCE_DRAFT_HEAD_VOCAB` unset
+for the full vocabulary. Compare accepted drafts and end-to-end decode, not just head size.
 
-## Supported Models
+## License & Attribution
 
-Radiance serves self-contained `.rad` containers (weights, tokenizer, chat template, and optional drafter/vision tower) as well as unquantised Hugging Face checkpoints directly. Ready-to-run containers and recipes are listed below; full architecture details live in [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md).
-
-### Text & Multimodal LLMs
-
-| Family | Notable Models & Modalities | Pre-built Containers / Conversion |
-|---|---|---|
-| **Qwen3.5 / 3.6 / 3.8 / 4** | Qwen4-35B-A3B MoE (vision, DFlash2/MTP), Qwen3.8-27B (vision, DFlash2), Qwen3.6-35B-A3B MoE (MTP), Qwen3.8-Flash-Next MoE (vision, MTP), Qwen3-VL 32B | [Qwen4-35B-A3B IQ8R-RTN](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn) · [Qwen4-35B-A3B IQ6R + DFlash2](https://huggingface.co/gostar77/qwen4-35b-a3b-iq6r-df2) · [Qwen4-35B-A3B IQ5R + DFlash2](https://huggingface.co/gostar77/qwen4-35b-a3b-iq5r-df2) · [Flash-Next IQR-V4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) · [Flash-Next IQ5R BF16-PLE](https://huggingface.co/gostar77/qwen3.8-flash-next-iq5r-v4-u5-w5-bf16ple) · [Flash-Next U4/W6NL BF16-PLE](https://huggingface.co/gostar77/qwen3.8-flash-next-u4-w6-bf16ple) · [Flash-Next Q5 W5DN64 BF16-PLE](https://huggingface.co/gostar77/qwen3.8-flash-next-radiance-q5-w5dn64-bf16ple) · [27B IQ8R](https://huggingface.co/StillDeadcode/qwen3.8-27b-iq8r-dflash) · [27B IQR-V4](https://huggingface.co/StillDeadcode/qwen3.8-27b-iqr-v4) · [Hemmingway-1.5 (27B fine-tune) IQ4R-S + MTP](https://huggingface.co/gostar77/hemmingway-1.5-iq4r-s-tool-tail-mtp-gptq) · [35B-A3B IQ8R](https://huggingface.co/StillDeadcode/qwen3.6-35b-a3b-iq8r) |
-| **Gemma 3 & 4** | Gemma 4 12B / 26B-A4B MoE / 31B (vision, audio on E2B/E4B, DFlash2/MTP), TranslateGemma 27B | [31B EXL3-V3](https://huggingface.co/keptn/gemma4-31b-exl3) · [12B EXL3-V3](https://huggingface.co/keptn/gemma4-12b-exl3) · [TranslateGemma 27B](https://huggingface.co/StillDeadcode/translategemma-27b-i8) · [MedGemma 2 26B-A4B i8 TP2](https://huggingface.co/FrancyPantz/medgemma-2-26b-a4b-it-radiance-i8) |
-| **GLM-5.3 / DeepSeek-V4.1 / ERNIE-5.5** | GLM-5.3-Flash (vision, MTP), DeepSeek-V4.1-Flash (vision, DSpark), ERNIE-5.5-Flash-Preview (DSpark) | [GLM-5.3 IQR-V4](https://huggingface.co/animusnull/glm-5.3-flash-iqr-v4) · [GLM-5.3 IQR-V4 + MTP](https://huggingface.co/AustinM731/glm-5.3-flash-iqr-v4-mtp) · [DeepSeek-V4.1](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad) · [ERNIE-5.5 native + DSpark](https://huggingface.co/gostar77/ERNIE-5.5-Flash-Preview-radiance) · [ERNIE-5.5 IQ8R + DSpark](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance) · `rad-convert` |
-| **OpenAI GPT-OSS** | GPT-OSS 120B MoE (128E top-4), GPT-OSS 20B MoE (32E top-4), Harmony reasoning & tool calls | [120B IQ4R-V4](https://huggingface.co/AustinM731/gpt-oss-120b-iq4r-v4) · [20B IQ4R-V4](https://huggingface.co/AustinM731/gpt-oss-20b-iq4r-v4) · `tools/gptoss_prep.py` + `rad-convert` |
-| **Nemotron / Ling / Inkling / Flint** | Nemotron-3.5-Bolt 74B-A9B & E4B, Ling-3.0-tiny, Inkling 2 Mini (vision, DFlash2), Recursive Flint | [Inkling 2 Mini IQR-V4](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4) · [Bolt-E4B EXL3](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) · [Flint IQ8R](https://huggingface.co/StillDeadcode/flint-iq8r) · [Ling-3.0-tiny](https://huggingface.co/StillDeadcode/ling-3.0-tiny-iq8r) |
-| **MiniCPM / Spark / Muse / LFM / Hy / Raon** | MiniCPM5-2B (DSpark), Spark X2.6 4B (DSpark), Meta Muse Glimmer 30B (vision/video, DFlash2), LFM2/LFM3, Hy-Memory-30B-A3B, Hy4-Flash (vision, DFlash2/MTP), KRAFTON Raon-1 mini 30B-A4B (DFlash2) | [MiniCPM5-2B IQ8R](https://huggingface.co/StillDeadcode/minicpm5-2b-iq8r) · [Muse Glimmer IQ8R](https://huggingface.co/StillDeadcode/muse-glimmer-30b-iq8r-dflash) · [Muse Glimmer IQ4R-V4](https://huggingface.co/gostar77/muse-glimmer-30b-iq4r-v4-radiance) · [Muse Glimmer IQ4R-S-V4](https://huggingface.co/gostar77/muse-glimmer-30b-iq4r-s-v4-radiance) · [Spark X2.6](https://huggingface.co/gostar77/spark-x2.6-4b-radiance) · [Hy-Memory](https://huggingface.co/gostar77/hy-memory-30b-a3b-radiance) · `rad-convert` |
-| **OCR & Decision** | Unlimited-OCR, Cloudflare Clef (27B / Flash), Convai Laya, akivet Mica, Liquid AI D1, Qwen3.5 readout models (GLiDE, Meteor, Adjudex, pplx-decider), hindsight-ai hs-decide-1-flash | [Unlimited-OCR](https://huggingface.co/Aijuus/unlimited-ocr-bf16) · Clef (w8a8) · Laya (bf16) · Mica (w8a8) · D1 (w8a8) · hs-decide-1-flash (bf16, `--set decision.type=hsdecide`) · `rad-convert` |
-
-### Image, Video, Audio & 3D Generation
-
-| Modality | Models | Pre-built Containers / Conversion |
-|---|---|---|
-| **Image** (`/v1/images/*`) | Qwen-Image 2.1 / Turbo, Qwen-Image-Edit-2511, MOSS-Image, Krea 2 Raw / Turbo, FLUX.3 [klein], SDXL & finetunes, Anima | [Qwen-Image 2.1](https://huggingface.co/StillDeadcode/radiance-qwen-image-2.1-iq8r) · [Turbo](https://huggingface.co/StillDeadcode/radiance-qwen-image-2.1-turbo-iq8r) · [Krea 2 Turbo](https://huggingface.co/StillDeadcode/krea-2-turbo-radiance-iq8r) · [FLUX.3](https://huggingface.co/StillDeadcode/radiance-flux-3-klein-iq8r) |
-| **Image Upscalers** (`/v1/images/edits`) | ESRGAN, RealPLKSR, DAT, Kandinsky ImageSR 2.0 | `rad-convert` (`data/recipes/*{esrgan,realplksr,dat,kandinsky-imagesr}*.recipe`) |
-| **Video** (`/v1/videos`) | MiniMax-H3 / FastH3 (stereo audio), LTX-2.5 (stereo audio), Wan 2.2 TI2V-5B | [MiniMax-H3](https://huggingface.co/StillDeadcode/minimax-h3-i8) · [FastH3](https://huggingface.co/StillDeadcode/fasth3-8-step-v2-i8) · [LTX-2.5 Distilled](https://huggingface.co/StillDeadcode/radiance-ltx-2.5-distilled-iq8r) |
-| **Speech & Music** (`/v1/audio/speech`) | Breeze-TTS-2 (streaming + WS), Fish Audio drama-3, Ming-3.0-TTS 0.5B (streaming, voice design, zero-shot cloning), MiniMax-Music3 (44.1 kHz stereo) | [Breeze-TTS-2](https://huggingface.co/StillDeadcode/radiance-breeze-tts2-bf16) · [Music3](https://huggingface.co/StillDeadcode/minimax-music3-bf16) · [Ming-3.0-TTS 0.5B](https://huggingface.co/gostar77/ming-3.0-tts-0.5b-bf16-radiance) · `data/recipes/drama3-i8.recipe` · `data/recipes/ming3-tts-bf16.recipe` |
-| **3D Shape** (`/generate`) | Hunyuan3D-2 | `rad-convert` |
-
-### Embeddings, Rerankers & Speech Recognition
-
-| Task | Models | Source |
-|---|---|---|
-| **Embeddings** (`/v1/embeddings`) | EmbeddingGemma 2 (text/image/video/audio), Qwen3-Embedding (0.6B/4B/8B), Nemotron-3.5-Embed (1B/8B), nomic-embed-text-v2-moe, ModernBERT | Serve HF checkpoints directly or `rad-convert` |
-| **Rerankers** (`/v1/rerank`) | Qwen3-Reranker (0.6B/4B/8B), Nemotron-3.5-Rerank 8B, ModernBERT cross-encoders | Serve HF checkpoints directly; a ModernBERT classifier is declared one with `rad-convert --set retrieval.type=rerank` |
-| **ASR** (`/v1/audio/transcriptions`, `/v1/realtime`) | Qwen3-ASR 1.7B (30 languages, live WebSocket) | [Qwen/Qwen3-ASR-1.7B-hf](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf) |
-
-> **Format note:** Legacy block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers from 1.x are refused at startup; use BF16, IQ8R, IQR-V4, EXL3-V3 or GGUF containers instead.
-
----
-
-## Convert a Checkpoint
-
-`rad-convert` packs a Hugging Face or GGUF checkpoint into a `.rad` container using recipes from `data/recipes/` (use `scripts/hfget.sh <org/repo> <dir>` to download):
-
-```sh
-# Pack as-is (BF16)
-build/bin/rad-convert /srv/models/hf/XHToken-Spark-X2.6-4B -o spark-x2.6-4b-bf16.rad --max-ctx 4096
-
-# Quantise with a recipe and bundle a drafter
-build/bin/rad-convert /srv/models/hf/google/gemma-4-31B-it -o gemma4-31b-q8-df.rad \
-  --recipe data/recipes/gemma4-31b-dense-bf16-q8-df.recipe \
-  --set quantization_config.quant_method=compressed-tensors \
-  --draft-model /srv/models/hf/z-lab/gemma-4-31B-it-DFlash
-
-# Inside Docker (recipes live in /opt/radiance/share/radiance/recipes/)
-docker run --rm -v /srv/models:/models --entrypoint rad-convert stilldeadcode/radiance ...
-```
-
-See [`docs/TOOLS.md`](docs/TOOLS.md) for all `rad-convert`, `rad-sidecar`, `rad-info`, `rad-kbench` and `rad-tune` options.
-
----
-
-## Test
-
-```sh
-ctest --preset fast   # inner loop (<15 s); build.sh runs this
-ctest --preset host   # all CPU/host tests (~5 min)
-ctest --preset gpu    # GPU tests (require exclusive access to cards)
-ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
-```
-
----
-
-## Documentation
-
-| Document | Contents |
-|---|---|
-| [`docs/GUIDE.md`](docs/GUIDE.md) | Configuration keys, memory/TP/context/speculation tuning, HTTP & WS API reference, operations |
-| [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
-| [`docs/DOCKER.md`](docs/DOCKER.md) | Docker image, compose files, `docker run` flags, custom builds |
-| [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
-| [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`, etc.) and recipe syntax |
-| [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) | Supported model plugins, geometry and per-family notes |
-| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins (ABI 50) |
-| [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | Contributor guide, layout and build conventions |
-| [`docs/OPS.md`](docs/OPS.md) | Machine-checked op schema contract between arch plugins and kernel libraries |
-| [`docs/KERNELS.md`](docs/KERNELS.md) | Kernel libraries and running `rad-kbench` verification/benchmarks |
-| [`docs/DIAGNOSE.md`](docs/DIAGNOSE.md) | Built-in `diagnose` self-measurement and `--autodiagnose` verification modes |
-| [`docs/DISAGG.md`](docs/DISAGG.md), [`docs/CPU-TAIL.md`](docs/CPU-TAIL.md) | Disaggregated prefill/decode pools and CPU-tail expert execution |
-| [`docs/QWEN4-35B.md`](docs/QWEN4-35B.md) | Qwen4-35B-A3B conversion, calibration, DFlash2 and serving guide |
-| [`docs/IQR.md`](docs/IQR.md), [`docs/MOE-W4.md`](docs/MOE-W4.md) | Low-bit quantisation formats (IQR-V1..V4, W4/W5/W6 MoE experts) |
-| [`docs/KV-STREAMING.md`](docs/KV-STREAMING.md), [`docs/QSA.md`](docs/QSA.md), [`docs/YARN.md`](docs/YARN.md) | Long-context subsystems (host-streamed KV, QSA, YaRN) |
-| [`docs/TP3.md`](docs/TP3.md), [`docs/LORA-ROTATED.md`](docs/LORA-ROTATED.md) | Arbitrary-world-size tensor parallelism (TP3/TP4) and rotated-trunk LoRA |
-| [`spec.md`](spec.md) | Engine architecture specification |
-
----
-
-## License
-
-[Apache-2.0](LICENSE), copyright Deadcode and the radiance contributors. Keep [`NOTICE`](NOTICE) with any copy or derivative. Model weights retain their respective upstream licenses. The Docker image includes third-party libraries under their own licenses (listed in `/usr/share/doc/THIRD-PARTY` inside the image).
+Licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) (Copyright 2026 Deadcode and the radiance contributors, upstream at [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)).

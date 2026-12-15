@@ -47,6 +47,12 @@ struct StepEntry {
      * node index (0 the anchor, j + 1 draft[j]). Null for a chain. Read only on a tree step
      * (StepPlan::spec_is_tree), where a null one is staged as the chain. */
     const int32_t* draft_parent = nullptr;
+    /* Batched serial MTP tree round (plan.draft_pass > 1): explicit per-node token, rotary pos,
+     * incremental tree parent bitmask, and parent carry row in `w.hin`. Null outside tree rounds. */
+    const int32_t* tree_toks = nullptr;
+    const int32_t* tree_pos = nullptr;
+    const int32_t* tree_par = nullptr;
+    const int32_t* tree_carry = nullptr;
     /* First logits row, written into `out_ids`, that this entry reads, or -1 for the default
      * rule. The MTP history pass uses it to gather the 1 + n_spec trunk rows of a verifying
      * sequence; the DFlash2 query pass uses it to name the mask rows of its own block. Which
@@ -217,6 +223,7 @@ private:
          * table entries, packed) followed by the ranges saying where each run lands (see
          * BtMirror). `dev_bytes` is the allocation, sized for every group's largest table. */
         int32_t* bt_h0 = nullptr;  int32_t* bt_d0 = nullptr;
+        int64_t  small_end = 0;
         int64_t  bt_base = 0;
         /* One device slab per rank, required for correctness: a single slab on rank 0 would leave
          * other ranks' reads unordered against rank 0's copies. Per rank, each upload is a

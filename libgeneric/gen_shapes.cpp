@@ -198,7 +198,7 @@ extern "C" int gen_shape_sample_chain(const RadParam* p, int n_p, int operand, R
 extern "C" int gen_shape_gdn_gated_rmsnorm(const RadParam* p, int n_p, int operand,
                                            RadOpdDesc* out) {
     const int64_t M = PI("M"), ch = PI("channels");
-    GEN_RET(opd(kBF16, M, ch), opd(kBF16, M, ch), opd(kF32, ch), opd(kBF16, M, ch));
+    GEN_RET(opd(kBF16, M, ch), opd(kBF16, M, ch), opd(kF32, ch), opd(kBF16, M, ch), opd(kI8, M, ch), opd(kF32, M));
 }
 
 extern "C" int gen_shape_dequant_w4(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

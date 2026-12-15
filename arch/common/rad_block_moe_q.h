@@ -363,6 +363,8 @@ struct MoeQ {
             void* arg = nullptr;
         };
         CalibExpHook calib_exp_hook{};
+        /* The checkpoint supplies an FP32 scale per 128x128 E4M3 expert tile. */
+        bool    allow_block_fp8_f32 = false;
     };
 
     /* Only the four planes with one row per (token, slot) are a pass tall; everything else has one
@@ -956,7 +958,7 @@ inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* 
                     guw, en);
             return RAD_E_DTYPE;
         }
-        if (known && (f == 0 || f == 9 || (f == 8 && !cfg->allow_mxfp4)))
+        if (known && (f == 0 || (f == 9 && !cfg->allow_block_fp8_f32) || (f == 8 && !cfg->allow_mxfp4)))
             return linear_refuse_retired(guw, f == 8 ? "MXFP4" : "block fp8");
         if (f != 3) break;
     }

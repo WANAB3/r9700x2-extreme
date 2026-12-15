@@ -1141,6 +1141,7 @@ Engine::~Engine() {
               cfg_.served_model_name.c_str());
     export_ev_pool_.clear();
     depth_log_stats("final");
+    clear_draft_head_shortlist();
     /* The control vector's per-rank direction copies. Uploaded at declare, outside any arena, so
      * nothing else frees them; each rank's copy is freed with that rank's device bound, since the
      * allocator is per device. */
@@ -1160,6 +1161,7 @@ Engine::~Engine() {
     for (int k = 0; k < 2; ++k)
         if (tgate_pid_host_[k]) rad_dev_free(tgate_pid_host_[k], RAD_MEM_HOST_PINNED);
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    if (kld_taps_host_) rad_dev_free(kld_taps_host_, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) {
         if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
@@ -1560,8 +1562,14 @@ void Engine::rank_loop(int index) {
         step_status_.store(RAD_E_DEVICE, std::memory_order_release);
     }
 
+    static const int kBarrierSpinUs = [] {
+        const char* e = std::getenv("RADIANCE_BARRIER_SPIN_US");
+        if (e && *e) return std::max(0, (int)std::strtol(e, nullptr, 10));
+        return 400;
+    }();
     for (;;) {
-        barrier_->arrive_and_wait();                    /* released against this step's batch */
+        const int spin0 = draft_burst_.load(std::memory_order_acquire) ? kBarrierSpinUs : 0;
+        barrier_->arrive_and_wait(spin0);               /* released against this step's batch */
         if (ranks_stopping_.load(std::memory_order_acquire)) break;
 
         const RadBatch* b = step_batch_.load(std::memory_order_acquire);
@@ -1572,7 +1580,7 @@ void Engine::rank_loop(int index) {
             if (!mine) {
                 RAD_ERR("rank %d: the builder has no batch for this rank", index);
                 step_status_.store(RAD_E_STATE, std::memory_order_release);
-                barrier_->arrive_and_wait();
+                barrier_->arrive_and_wait(kBarrierSpinUs);
                 continue;
             }
             b = mine;
@@ -1581,39 +1589,68 @@ void Engine::rank_loop(int index) {
              * more later. An encoder pass is not a step of the token stream. */
             if (xstats_ && what != kIssueSampler && b->enc == 0)
                 if (XsTally* xs = xstats_->tally(index)) xs->issued(*b);
-            int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
-            if (s < 0) {
-                RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
-                step_status_.store(s, std::memory_order_release);
-            } else if (b->n_out > 0 && what != kIssueModel) {
-                /* Wait for the scheduler's sampler staging, which runs while the device executes
-                 * the forward pass enqueued above, so the wait is hidden behind device work. */
-                int bst = RAD_OK;
-                {
-                    std::unique_lock<std::mutex> lk(build_mu_);
-                    build_cv_.wait(lk, [this] { return build_ready_; });
-                    bst = build_status_;
-                }
-                /* The sampler chain goes on the same stream behind the model with no host sync
-                 * (spec §13). */
-                if (bst >= 0) {
-                    /* The scored rows first: the sampler may rewrite a row in place. */
-                    if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
-                    if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
-                        s = issue_think_exit_rows(r);
-                    if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
-                    if (s < 0) {
-                        RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
-                        step_status_.store(s, std::memory_order_release);
+            int s = RAD_OK;
+            if (what == kIssueDraftPass) {
+                s = advance_rank(index, draft_adv_mode_, draft_adv_round_,
+                                 draft_from_prop_, draft_adv_rows_);
+                if (s >= 0) s = r.sampler.build_greedy(draft_greedy_n_);
+                if (s >= 0) s = r.ctx.run_step(b);
+                if (s < 0) {
+                    RAD_ERR("rank %d step %d: %s", index, b->step,
+                            r.ctx.step_error()[0] ? r.ctx.step_error() : rad_strerror(s));
+                    step_status_.store(s, std::memory_order_release);
+                } else {
+                    if (b->n_out > 0) {
+                        if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
+                        if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
+                        if (s < 0) {
+                            RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
+                            step_status_.store(s, std::memory_order_release);
+                        }
+                    }
+                    if (s >= 0 && index == 0 && draft_rb_round_ > 0) {
+                        s = depth_readback_issue(draft_rb_round_, draft_rb_n_);
+                        if (s < 0) step_status_.store(s, std::memory_order_release);
                     }
                 }
+            } else {
+                if (what == kIssueModelAdv) {
+                    s = advance_rank(index, ADV_TRUNK, 0, false, -1);
+                }
+                if (s >= 0 && what != kIssueSampler) s = r.ctx.run_step(b);
+                if (s < 0) {
+                    RAD_ERR("rank %d step %d: %s", index, b->step,
+                            r.ctx.step_error()[0] ? r.ctx.step_error() : rad_strerror(s));
+                    step_status_.store(s, std::memory_order_release);
+                } else if (b->n_out > 0 && what != kIssueModel && what != kIssueModelAdv) {
+                    /* Wait for the scheduler's sampler staging, which runs while the device executes
+                     * the forward pass enqueued above, so the wait is hidden behind device work. */
+                    int bst = RAD_OK;
+                    {
+                        std::unique_lock<std::mutex> lk(build_mu_);
+                        build_cv_.wait(lk, [this] { return build_ready_; });
+                        bst = build_status_;
+                    }
+                    /* The sampler chain goes on the same stream behind the model with no host sync
+                     * (spec §13). */
+                    if (bst >= 0) {
+                        /* The scored rows first: the sampler may rewrite a row in place. */
+                        if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
+                        if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
+                            s = issue_think_exit_rows(r);
+                        if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
+                        if (s < 0) {
+                            RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
+                            step_status_.store(s, std::memory_order_release);
+                        }
+                    }
+                }
+                /* Behind the pass, once a step: see tiering_dispatch. */
+                if (s >= 0 && b->draft_pass == 0 && what != kIssueModel && what != kIssueModelAdv)
+                    tiering_dispatch(r, b->step);
             }
-            /* Behind the pass, once a step: see tiering_dispatch. */
-            if (s >= 0 && b->draft_pass == 0 && what != kIssueModel)
-                tiering_dispatch(r, b->step);
-
         }
-        barrier_->arrive_and_wait();                    /* joined; the scheduler may read */
+        barrier_->arrive_and_wait(kBarrierSpinUs);      /* joined; the scheduler may read */
     }
 }
 
@@ -1626,12 +1663,16 @@ int Engine::prepare_release(const RadBatch* b) {
      * admission grew rank 0's cache and the new ids are already in the table. Done here, not on
      * the 100 ms arbiter tick, because the step is about to run; safe because every rank thread is
      * parked. */
+    const int64_t lead_loan = ranks_.empty() ? 0 : ranks_[0]->kv.loan_tokens();
+    bool switched_dev = false;
     for (size_t i = 1; i < ranks_.size(); ++i) {
+        if (ranks_[i]->kv.loan_tokens() == lead_loan) continue;
         if (rad_dev_set(ranks_[i]->device) < 0) continue;
+        switched_dev = true;
         if (ranks_[i]->kv.follow(ranks_[0]->kv) < 0)
             step_status_.store(RAD_E_NOMEM, std::memory_order_release);
     }
-    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    if (switched_dev) (void)rad_dev_set(ranks_[0]->device);
     /* The stage's ranges for every rank (kvstream/stage.h, "Volume"): the blocks the step's own
      * tables name. Rank 0's allocator hands out the block ids every rank uses, and the ranks are
      * parked, so no allocation races the read. */
@@ -1679,25 +1720,30 @@ int Engine::issue_ahead(const RadBatch** out) {
     for (int i = 0; i < serial_rows_ && serial_done_ > 0; ++i)
         /* --draft-depth adaptive: the row's own chain (Engine::depth_row_nodes); else the rounds
          * every row ran. */
-        sched_.expect_draft(serial_row_[(size_t)i].seq, depth_row_nodes(i));
+        sched_.expect_draft(serial_row_[(size_t)i].seq, depth_row_nodes(i), serial_tree_used_ && i == 0);
     for (int i = 0; i < block_rows_; ++i) {
         const bool cut_ok = (depth_cfg_.on && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0) ||
                             (dspark_cutoff_ > 0.0 && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] >= 0);
         const int k_exp = (!tree_ && cut_ok)
                               ? std::min((int)depth_of_[(size_t)i], block_steps_)
                               : block_steps_;
-        sched_.expect_draft(block_row_[(size_t)i].seq, k_exp);
+        sched_.expect_draft(block_row_[(size_t)i].seq, k_exp, tree_);
     }
     const RadBatch* nb = sched_.step_next();
     if (!nb) return RAD_OK;
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
-     * and drafts. */
-    RAD_TRY(advance_all(ADV_TRUNK, 0, false));
+     * and drafts, inside rank threads in parallel with prepare_release already done. */
     RAD_TRY(prepare_release(nb));
-    issue_what_.store(kIssueModel, std::memory_order_release);
+    static const int kMainSpinUs = [] {
+        const char* e = std::getenv("RADIANCE_BARRIER_SPIN_US");
+        if (e && *e) return std::max(0, (int)std::strtol(e, nullptr, 10));
+        return 400;
+    }();
+    issue_what_.store(kIssueModelAdv, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
-    barrier_->arrive_and_wait();
-    barrier_->arrive_and_wait();
+    barrier_->arrive_and_wait(kMainSpinUs);
+    barrier_->arrive_and_wait(kMainSpinUs);
+    draft_burst_.store(false, std::memory_order_release);
     const int st = step_status_.load(std::memory_order_acquire);
     if (st < 0) {
         RAD_ERR("step %d, issued ahead, failed: %s -- the engine cannot continue", nb->step,
@@ -1877,7 +1923,9 @@ int Engine::step_loop() {
                 hold_point(&step_watch);
                 continue;
             }
-            expire_tick(rad_mono_ns());
+            const uint64_t idle_now = rad_mono_ns();
+            expire_tick(idle_now);
+            arena_tick(idle_now);
             loan_tick(/*idle=*/true);
             xflex_tick(/*busy=*/false);
             /* A request (or a cancel, a park, a quiet call) wakes the wait at once; otherwise it
@@ -1900,6 +1948,9 @@ int Engine::step_loop() {
          * (giving each position its RNG coordinate), so one push per row would stage (1+n)^2 rows.
          * `first_row` indexes sampled tokens, so it counts rows. */
         so.reqs.clear();
+        so.tok_synced = false;
+        so.early_pushed.clear();
+        so.early_overflow.clear();
         so.first_row.assign(plan.e.size(), -1);
         int32_t logit_row = 0;
         for (size_t i = 0; i < plan.e.size(); ++i) {
@@ -2114,11 +2165,27 @@ int Engine::step_loop() {
                 }
                 build_cv_.notify_all();
             }
-            barrier_->arrive_and_wait();      /* wait for them */
+            static const int kStepSpinUs = [] {
+                const char* e = std::getenv("RADIANCE_BARRIER_SPIN_US");
+                if (e && *e) {
+                    const long v = std::strtol(e, nullptr, 10);
+                    return (int)(v < 0 ? 0 : (v > 10000 ? 10000 : v));
+                }
+                return 400;
+            }();
+            barrier_->arrive_and_wait(kStepSpinUs);   /* wait for them */
         } else {
             /* The forward pass was issued ahead and the previous step has now committed, so the
              * sampler is staged from the correct state and its chain queued behind the running
              * pass. */
+            static const int kStepSpinUs = [] {
+                const char* e = std::getenv("RADIANCE_BARRIER_SPIN_US");
+                if (e && *e) {
+                    const long v = std::strtol(e, nullptr, 10);
+                    return (int)(v < 0 ? 0 : (v > 10000 ? 10000 : v));
+                }
+                return 400;
+            }();
             bst = stage_sampler();
             {
                 std::lock_guard<std::mutex> lk(build_mu_);
@@ -2128,7 +2195,7 @@ int Engine::step_loop() {
             issue_what_.store(kIssueSampler, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);
             barrier_->arrive_and_wait();
-            barrier_->arrive_and_wait();
+            barrier_->arrive_and_wait(kStepSpinUs);
         }
         if (t_on) phase_mark(PH_RANKS);
 
@@ -2176,8 +2243,9 @@ int Engine::step_loop() {
          * tp_lock. */
         if (!tp_shared) {
             st = issue_ahead(&ahead);
-            if (st < 0) return fail_loop(st);
         }
+        draft_burst_.store(false, std::memory_order_release);
+        if (st < 0) return fail_loop(st);
         st = embedding_ ? collect_pooled(b, so) : collect_step(b, so);
         /* Release tp_lock only once every rank's GPU work for this step has actually drained.
          * Non-final prefill chunks (so.n_rows <= 0) skip waiting in collect_step(), and early-ID
@@ -2280,6 +2348,10 @@ int Engine::step_loop() {
             res.first_row = so.first_row.data();
         }
         res.path = so.path.empty() ? nullptr : so.path.data();
+        if (!so.early_pushed.empty()) {
+            res.early_pushed   = so.early_pushed.data();
+            res.early_overflow = so.early_overflow.data();
+        }
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
@@ -2386,6 +2458,9 @@ int Engine::collect_issue(StepOut& so, bool fence) {
     so.rb = nullptr;
     so.lg.clear();
     so.early = false;
+    so.tok_synced = false;
+    so.early_pushed.clear();
+    so.early_overflow.clear();
     if (so.n_rows <= 0) return RAD_OK;
     Rank& r0 = *ranks_[0];
     void* src = r0.ctx.buf_ptr(r0.tok_buf);
@@ -3339,7 +3414,8 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
     so.rows.resize((size_t)so.n_rows);
     /* Wait on an event, not the stream: a step issued ahead is queued behind it. With early ids
      * that is the ids' own copy; the step loop waits for the rest after the commit. */
-    RAD_TRY(rad_event_sync(so.early ? tok_end_ : step_end_));
+    if (!(so.early && so.tok_synced))
+        RAD_TRY(rad_event_sync(so.early ? tok_end_ : step_end_));
     std::memcpy(so.rows.data(), so.rb, (size_t)so.n_rows * sizeof(int32_t));
     so.rb = nullptr;
     RAD_TRY(collect_scored_rows());
@@ -3594,7 +3670,15 @@ int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_
  * step's size. */
 void Engine::arena_tick(uint64_t now_ns) {
     if (arena_rows_.size() <= 1) return;
-    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > 2000000000ull) {
+    static const uint64_t idle_hold_ns = [] {
+        if (const char* e = std::getenv("RADIANCE_ARENA_HOLD_MS"); e && *e) {
+            long long ms = std::strtoll(e, nullptr, 10);
+            if (ms > 0) return (uint64_t)ms * 1000000ull;
+        }
+        return 250000000ull;
+    }();
+    const uint64_t hold_ns = sched_.prefill_continues() ? 2000000000ull : idle_hold_ns;
+    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > hold_ns) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }

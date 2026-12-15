@@ -565,6 +565,7 @@ private:
     void*   wtab_host_ = nullptr;
     void*   wtab_dev_ = nullptr;
     int64_t wtab_bytes_ = 0, wtab_used_ = 0;
+    int32_t wtab_dirty_ = 0;
     /* Which tables hold a weight, as a linked list per weight: `wmemb_head_[w]` indexes `wmemb_`,
      * -1 means none. Two ops may share a run, so a weight can be in several tables. */
     struct WMemb { int32_t slot, entry, next; };
@@ -681,6 +682,8 @@ private:
         int64_t  plays = 0;
         uint64_t used = 0;
         int32_t  dispatches = 0, unordered = 0;   /* its kernels, and those haz_mark left unordered */
+        int32_t  total_rec = 0;
+        bool     pure_play_route = false;
     };
     /* The byte ranges each device op of a recorded pass reads and writes, so haz_mark can leave
      * dispatches that depend on nothing still running without the barrier bit. Otherwise the
@@ -703,7 +706,7 @@ private:
                   int rec1);
     int  haz_mark(PassTape& t);
 
-    static constexpr size_t  kTapes      = 48;     /* recorded passes kept, least recently used out */
+    static constexpr size_t  kTapes      = 96;     /* recorded passes kept, least recently used out */
     static constexpr int64_t kAuditPlays = 1024;
 
     std::vector<PassTape> tapes_;
@@ -718,6 +721,7 @@ private:
     PassTape*             rec_ = nullptr;      /* the tape being recorded, while one is */
     int                   rec_mark_ = 0;       /* the backend record its current play step starts at */
     std::atomic<uint64_t> domain_epoch_{0};    /* bumped by set_op_domain */
+    std::atomic<uint32_t> host_op_count_{0};   /* ops currently assigned to RAD_DOMAIN_HOST */
 
     int      run_pass(const RadBatch* b);
     int      record_pass(const RadBatch* b, uint64_t key, PassTape* out);

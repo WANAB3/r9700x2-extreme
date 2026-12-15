@@ -356,6 +356,11 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+
+    /* Replicate token_embd.weight across ranks (RAD_SHARD_NONE) when pinned in host RAM,
+     * eliminating op_embed_ar on trunk and MTP passes at 0 extra VRAM (bit-identical).
+     * Trailing and zero-defaulted, so older callers/tests are unchanged. */
+    int      embed_replicated;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */

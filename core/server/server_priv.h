@@ -26,6 +26,8 @@ struct Server::Generation {
     int         index = 0;
     int         prompt_index = 0;
     std::string text;
+    std::vector<TextControl> controls;  /* real control IDs at decoded byte offsets */
+    size_t closer_control = 0;
     std::vector<LogprobEntry> logprobs;
     size_t      lp_sent = 0;         /* streaming: how many of `logprobs` a chunk already carried */
     /* Tracks every delivered token against the reasoning block, for

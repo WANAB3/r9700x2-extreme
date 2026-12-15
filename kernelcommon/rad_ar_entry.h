@@ -1292,7 +1292,8 @@ extern "C" int RAD_AR_FN(rad_ar_gather_2rank)(const RadArgs* a, RadStream s) {
                             in->my_seq, in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
                             (long)row, (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain,
 #if RAD_AR_EXTENDED
-                            c.acq, (long)dpitch, (long)spitch, in->my_stage);
+                            c.acq, (long)dpitch, (long)spitch, in->my_stage,
+                            ar_chain(a, c.numel));
 #else
                             c.acq, (long)dpitch, (long)spitch);
 #endif

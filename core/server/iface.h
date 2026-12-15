@@ -12,6 +12,8 @@
 #include "rad_core.h"
 #include "sched/metrics_common.h"
 #include "util/json.h"
+#include "util/text_control.h"
+#include <span>
 
 #include <map>
 #include <memory>
@@ -258,6 +260,8 @@ public:
     /* Match the stop strings only after `marker` has been generated (core/text Detokenizer::
      * defer_stops_until): the reply starts inside its reasoning block. */
     virtual void defer_stops_until(const std::string& /*marker*/) {}
+    virtual bool tracks_controls() const { return false; }
+    virtual std::span<const TextControl> controls() const { return {}; }
 };
 
 class ITokenizer {
@@ -352,6 +356,14 @@ struct ChatRender {
     /* Sorted, disjoint [begin, end) byte ranges in `prompt` from caller-supplied message/tool
      * content; control tokens overlapping these ranges are tokenised as ordinary text. */
     std::vector<std::pair<size_t, size_t>> input_spans;
+    /* Native protocol segments: text and whether it may contain control tokens.
+     * Kept separate even for adjacent data parts: BPE boundaries are significant. */
+    struct Segment {
+        std::string text;
+        bool control = false;
+        int64_t media_index = -1;
+    };
+    std::vector<Segment> segments;
 
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;
@@ -385,6 +397,20 @@ struct ChatRender {
     bool        grammar_after_reasoning = false;
 };
 
+inline std::vector<int32_t> encode_chat_prompt(const ITokenizer& tok, const ChatRender& render,
+                                              bool add_special = false) {
+    if (render.segments.empty())
+        return tok.encode_no_special_spans(render.prompt, add_special, render.input_spans);
+    std::vector<int32_t> out;
+    for (const auto& segment : render.segments) {
+        if (segment.media_index >= 0) return {};  /* requires the media processor */
+        const auto ids = tok.encode(segment.text, false, segment.control);
+        if (!segment.text.empty() && ids.empty()) return {};
+        out.insert(out.end(), ids.begin(), ids.end());
+    }
+    return out;
+}
+
 class IChatTemplate {
 public:
     virtual ~IChatTemplate() = default;
@@ -396,6 +422,8 @@ public:
 
     virtual bool supports_tools() const = 0;
     virtual bool supports_reasoning() const = 0;
+    /* Native renderers keep data/control/media provenance instead of a flat Jinja string. */
+    virtual bool segmented_input() const { return false; }
     /* What the template's tool capability probe threw (ChatCaps::probe_error), or "". */
     virtual std::string tools_probe_error() const { return std::string(); }
 
@@ -449,6 +477,10 @@ class IReplyReader {
 public:
     virtual ~IReplyReader() = default;
     virtual void feed(std::string_view text, std::vector<ReplyDelta>* out) = 0;
+    /* Absolute decoded byte offsets, including controls delayed by a stop prefix.
+     * Ordinary text parsers ignore provenance; native token protocols require it. */
+    virtual void feed_controls(std::string_view text, std::span<const TextControl> controls,
+                               std::vector<ReplyDelta>* out) { feed(text, out); }
     virtual void finish(std::vector<ReplyDelta>* out) = 0;
     /* The whole reply, once finish() has run. */
     virtual ParsedMessage message() const = 0;

@@ -2585,9 +2585,14 @@ int Builder::drafter_tree(rad_buf parents) {
         err(RAD_E_STATE, "drafter_tree after declare finished");
         return RAD_E_STATE;
     }
+    if (prog_.drafter.kind == RAD_DRAFT_SERIAL && parents == RAD_NULL_HANDLE) {
+        prog_.drafter_tree = true;
+        prog_.drafter_parents = RAD_NULL_HANDLE;
+        return RAD_OK;
+    }
     if (prog_.drafter.kind != RAD_DRAFT_BLOCK) {
         err(RAD_E_STATE, "drafter_tree: %s. Only a BLOCK drafter's one pass proposes every node at "
-                         "once; declare it with rad_declare_drafter first.",
+                         "once (or a SERIAL head with null parents); declare it with rad_declare_drafter first.",
             prog_.drafter.kind == RAD_DRAFT_NONE ? "no drafter is declared"
                                                  : "the declared drafter is a SERIAL head");
         return RAD_E_STATE;
@@ -3026,6 +3031,9 @@ void Builder::finish_buffer_liveness() {
     prog_.scratch_bytes_lane1 = 0;
     if (prog_.scratch_regions > 1)
         for (size_t o = 1; o < prog_.ops.size() && o < op_bufs_.size(); ++o) {
+            if (lane1_w1_ >= 0 && ((int32_t)o < lane1_w0_ || (int32_t)o > lane1_w1_) &&
+                (!op_bufs_[o].reads.empty() || !op_bufs_[o].writes.empty()))
+                continue;
             bool lane1 = true;
             for (const std::vector<rad_buf>* v : { &op_bufs_[o].reads, &op_bufs_[o].writes })
                 for (rad_buf h : *v)

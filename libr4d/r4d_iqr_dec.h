@@ -290,7 +290,27 @@ struct Dec {
     template <bool UNS = false>
     __device__ static void rows(const Raw& r, const Ctx& c, float ratio, uint32_t (&w)[16]) {
         static_assert(!UNS || (MAD && F::LRB == 0), "unsigned values: a computed trellis, one scale a row");
-        if constexpr (TR) {
+        if constexpr (TR && MAD && F::LRB == 0) {
+            (void)ratio;
+            constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+            const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
+            const uint32_t A = ab[0], Bc = ab[1];
+            uint32_t cw[4][NW], mw[4][NW];
+            columns(r, cw);
+            mids(cw, mw);
+#pragma unroll
+            for (uint32_t q = 0; q < 16; ++q) {
+                uint32_t v[4];
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const uint32_t st = state(cw, mw, q, e);
+                    const uint32_t h = (__umul24(st, A) + Bc) & 0x3F3F3F3Fu;
+                    v[e] = (uint32_t)__builtin_amdgcn_sudot4(
+                        false, (int)h, false, 0x01010101, UNS ? 0 : -126, false);
+                }
+                w[15u - q] = pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
+            }
+        } else if constexpr (TR) {
             /* All 64 states, then all 64 lookups, then the values: the LDS reads go out together
              * instead of each waiting on the last's use. */
             uint32_t st[64], cw[4][NW], mw[4][NW];
@@ -413,15 +433,46 @@ struct Dec {
             (void)c; (void)rt; (void)kb; (void)w;
         }
     }
+
+    /* Decode straight into this wave's LDS transpose tile `tr`, avoiding live w[16] for MAD. */
+    template <bool UNS = false>
+    __device__ static void rows_to_tr(const Raw& r, const Ctx& c, float ratio, uint8_t* tr,
+                                      uint32_t lane, uint32_t rt, uint32_t kb) {
+        if constexpr (TR && MAD && F::LRB == 0) {
+            (void)ratio; (void)rt; (void)kb;
+            constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+            const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
+            const uint32_t A = ab[0], Bc = ab[1];
+            uint32_t cw[4][NW], mw[4][NW];
+            columns(r, cw);
+            mids(cw, mw);
+#pragma unroll
+            for (uint32_t q = 0; q < 16; ++q) {
+                uint32_t v[4];
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const uint32_t st = state(cw, mw, q, e);
+                    const uint32_t h = (__umul24(st, A) + Bc) & 0x3F3F3F3Fu;
+                    v[e] = (uint32_t)__builtin_amdgcn_sudot4(
+                        false, (int)h, false, 0x01010101, UNS ? 0 : -126, false);
+                }
+                *(uint32_t*)(tr + (15u - q) * kTrPitch + 4u * lane) =
+                    pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
+            }
+        } else {
+            uint32_t w[16];
+            rows<UNS>(r, c, ratio, w);
+            unzero(c, rt, kb, w);
+#pragma unroll
+            for (uint32_t q = 0; q < 16; ++q) *(uint32_t*)(tr + q * kTrPitch + 4u * lane) = w[q];
+        }
+    }
 };
 
 /* The unit's int8 tile in fragment order, two 64-K supertiles, through this wave's LDS tile `tr`.
  * A wave's LDS accesses complete in order, so only the compiler must not move the reads above the
  * writes; the second fence keeps the next unit's writes below these reads. */
-__device__ __forceinline__ void frag(const uint32_t (&w)[16], uint8_t* tr, uint32_t lane,
-                                     Stage8 (&s)[2]) {
-#pragma unroll
-    for (uint32_t q = 0; q < 16; ++q) *(uint32_t*)(tr + q * kTrPitch + 4u * lane) = w[q];
+__device__ __forceinline__ void frag_load(uint8_t* tr, uint32_t lane, Stage8 (&s)[2]) {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
     __builtin_amdgcn_wave_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
@@ -441,6 +492,13 @@ __device__ __forceinline__ void frag(const uint32_t (&w)[16], uint8_t* tr, uint3
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
     __builtin_amdgcn_wave_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+}
+
+__device__ __forceinline__ void frag(const uint32_t (&w)[16], uint8_t* tr, uint32_t lane,
+                                     Stage8 (&s)[2]) {
+#pragma unroll
+    for (uint32_t q = 0; q < 16; ++q) *(uint32_t*)(tr + q * kTrPitch + 4u * lane) = w[q];
+    frag_load(tr, lane, s);
 }
 
 }  // namespace r4d_iqr_dev

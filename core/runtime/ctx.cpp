@@ -352,6 +352,7 @@ int Ctx::bind_ops() {
     unflushed_.reserve(P.ops.size());
     for (uint32_t i = 1; i < (uint32_t)P.ops.size(); ++i) unflushed_.push_back(i);
     op_domain_ = std::vector<std::atomic<uint8_t>>(P.ops.size());
+    host_op_count_.store(0, std::memory_order_relaxed);
     band_table_.clear();
     issue_table_.clear();
     gate_params_.clear();
@@ -474,6 +475,7 @@ int Ctx::bind_ops() {
         if (dom == RAD_DOMAIN_HOST) {
             int s = check_domain((rad_op)i, RAD_DOMAIN_HOST);
             if (s < 0) return s;
+            host_op_count_.fetch_add(1, std::memory_order_relaxed);
         }
     }
     return RAD_OK;
@@ -570,8 +572,12 @@ int Ctx::check_domain(rad_op h, int domain) const {
 int Ctx::set_op_domain(rad_op h, int domain) {
     int s = check_domain(h, domain);
     if (s < 0) return s;
-    if (op_domain_[h].exchange((uint8_t)domain, std::memory_order_relaxed) != (uint8_t)domain)
+    const uint8_t prev = op_domain_[h].exchange((uint8_t)domain, std::memory_order_relaxed);
+    if (prev != (uint8_t)domain) {
+        if (prev == RAD_DOMAIN_HOST) host_op_count_.fetch_sub(1, std::memory_order_relaxed);
+        if (domain == RAD_DOMAIN_HOST) host_op_count_.fetch_add(1, std::memory_order_relaxed);
         domain_epoch_.fetch_add(1, std::memory_order_relaxed);
+    }
     return RAD_OK;
 }
 
@@ -1194,6 +1200,19 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
         return 0;
     }
     out->dev = t;
+    out->total_rec = tape_len(t);
+    {
+        bool only_pr = out->host.empty() && out->xp.empty();
+        if (only_pr) {
+            for (const TapeStep& st : out->steps) {
+                if (st.kind != kTapePlay && st.kind != kTapeTable && st.kind != kTapeRoute) {
+                    only_pr = false;
+                    break;
+                }
+            }
+        }
+        out->pure_play_route = only_pr;
+    }
     out->issues = n_issues_ - i0;
     out->ar_calls = ar_calls_.load() - c0;
     out->ar_bytes = ar_bytes_.load() - y0;
@@ -1370,6 +1389,63 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
 
 int Ctx::play_pass(PassTape& t) {
     const int l0 = lane_;
+    /* Pre-pass hoist: refresh all weight tables whose mover transfers are already complete
+     * before record 0, gathered per lane into one chained r4dchain_wtab_patch dispatch. That
+     * removes mid-pass mover barrier drains while leaving any still-in-flight transfer at its
+     * original kTapeTable point so layer compute still overlaps the DMA copy. */
+    if (!xp_ && !ct_ && residency_ && wtab_dirty_ > 0) {
+        auto table_ready_now = [&](const WeightTable& wt, int lane) -> bool {
+            if (!wt.checked) return false;
+            const std::vector<uint32_t>& waited = waited_gen_[lane];
+            auto entry_ready = [&](int64_t e) -> bool {
+                const rad_weight w = (rad_weight)(wt.first + e);
+                const WeightSlot* sl = residency_->lookup(w);
+                if (!sl || !sl->ready || waited[w] == sl->generation) return true;
+                return rad_event_query(sl->ready) == 1;
+            };
+            if (wt.full) {
+                for (int64_t e = 0; e < wt.n; ++e)
+                    if (!entry_ready(e)) return false;
+            } else {
+                for (int32_t e : wt.pend)
+                    if (!entry_ready(e)) return false;
+            }
+            return true;
+        };
+        for (int hl = 0; hl < 2; ++hl) {
+            bool started = false;
+            for (const TapeStep& st : t.steps) {
+                if (st.kind != kTapeTable || st.lane != hl) continue;
+                WeightTable& wt = wtabs_[(size_t)st.a];
+                if (!(wt.full || !wt.pend.empty())) continue;
+                if (!table_ready_now(wt, hl)) continue;
+                if (!started) {
+                    lane_ = hl;
+                    wtab_acc_.patch.n = 0;
+                    wtab_gather_ = true;
+                    started = true;
+                }
+                const int rc = table_refresh((rad_op)st.b, st.opd, wt);
+                if (rc < 0) {
+                    wtab_gather_ = false;
+                    wtab_acc_.patch.n = 0;
+                    lane_ = l0;
+                    if (step_status_ >= 0) step_status_ = rc;
+                    return rc;
+                }
+            }
+            if (started) {
+                const int rc = wtab_flush();
+                wtab_gather_ = false;
+                lane_ = l0;
+                if (rc < 0) {
+                    if (step_status_ >= 0) step_status_ = rc;
+                    return rc;
+                }
+            }
+        }
+    }
+
     int play_a = -1, play_b = -1;
     auto flush_play = [&]() -> int {
         if (play_a >= play_b) return RAD_OK;
@@ -1379,7 +1455,22 @@ int Ctx::play_pass(PassTape& t) {
         play_a = play_b = -1;
         return r;
     };
-    for (const TapeStep& st : t.steps) {
+
+    if (wtab_dirty_ == 0 && !ct_ && t.pure_play_route) {
+        int rc = RAD_OK;
+        if (t.total_rec > 0) {
+            rc = tape_play(t.dev, 0, t.total_rec);
+            if (rc < 0) step_fail_ = fmt("a recorded pass could not be submitted: %s",
+                                         rad_dev_last_error());
+        }
+        for (size_t ri = 0; rc >= 0 && ri < t.route.size(); ++ri)
+            rc = route_report_impl(t.route[ri].first, &t.route[ri].second, false);
+        if (rc < 0) {
+            if (step_status_ >= 0) step_status_ = rc;
+            return rc;
+        }
+    } else for (size_t si = 0; si < t.steps.size(); ++si) {
+        const TapeStep& st = t.steps[si];
         int rc = RAD_OK;
         switch (st.kind) {
         case kTapePlay:
@@ -1394,12 +1485,25 @@ int Ctx::play_pass(PassTape& t) {
             }
             break;
         case kTapeTable: {
-            WeightTable& wt = wtabs_[(size_t)st.a];
-            if (wt.full || !wt.pend.empty()) {
+            WeightTable& wt0 = wtabs_[(size_t)st.a];
+            if (wt0.full || !wt0.pend.empty()) {
                 rc = flush_play();
                 if (rc >= 0) {
-                    lane_ = st.lane;
-                    rc = table_refresh((rad_op)st.b, st.opd, wt);
+                    const int tl = st.lane;
+                    lane_ = tl;
+                    wtab_acc_.patch.n = 0;
+                    wtab_gather_ = true;
+                    rc = table_refresh((rad_op)st.b, st.opd, wt0);
+                    while (rc >= 0 && si + 1 < t.steps.size() &&
+                           t.steps[si + 1].kind == kTapeTable && t.steps[si + 1].lane == tl) {
+                        ++si;
+                        WeightTable& wtn = wtabs_[(size_t)t.steps[si].a];
+                        if (wtn.full || !wtn.pend.empty())
+                            rc = table_refresh((rad_op)t.steps[si].b, t.steps[si].opd, wtn);
+                    }
+                    if (rc >= 0) rc = wtab_flush();
+                    wtab_gather_ = false;
+                    wtab_acc_.patch.n = 0;
                     lane_ = l0;
                 }
             }
@@ -1619,7 +1723,6 @@ int Ctx::run_step(const RadBatch* b) {
         RAD_WARN("Ctx::run_step: no architecture step function was installed");
         return RAD_E_STATE;
     }
-
     /* Before the residency sync, which carries any weights a declining stager gave back into the
      * tables (runtime/stager.h). */
     staging_ = stager_ != nullptr && stager_->begin_pass(b);

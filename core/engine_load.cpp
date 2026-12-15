@@ -1801,7 +1801,10 @@ int Engine::load_weights() {
              * giving the encoding and logical shape the share is cut in. With --weight-sidecar, a weight
              * sidecar's entry stands in for the container's of the same name (open_weight_sidecar);
              * its planes are staged like a checkpoint's, read by the workers, not the sweep. */
-            const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
+            const RadFile* sf = nullptr;
+            const RadFileEntry* se = nullptr;
+            if (side_ && (se = side_->find(w.source))) sf = side_.get();
+            else if (draft_file_ && (se = draft_file_->find(w.source))) sf = draft_file_.get();
             const RadFileEntry* e = se ? nullptr : file_ ? file_->find(w.source) : nullptr;
             const CkptWeight* cw = ckpt_src_ ? ckpt_src_->find(w.source) : nullptr;
             if (!e && !cw && !se) {
@@ -1816,7 +1819,7 @@ int Engine::load_weights() {
                 ++n_missing;
                 continue;
             }
-            const RadEncoding& src_enc = se ? side_->encoding(*se) : e ? file_->encoding(*e) : cw->enc;
+            const RadEncoding& src_enc = se ? sf->encoding(*se) : e ? file_->encoding(*e) : cw->enc;
             const uint32_t src_rank = se ? se->rank : e ? e->rank : cw->rank;
             const int64_t* src_shape = se ? se->shape : e ? e->shape : cw->shape;
 
@@ -1828,7 +1831,7 @@ int Engine::load_weights() {
                 rad_enc_format(&src_enc, have, sizeof have);
                 RAD_ERR("rank %d: '%s' was declared against '%s' as %s, and %s holds it as %s",
                         r->index, w.name.c_str(), w.source.c_str(), want,
-                        se ? side_->path() : cfg_.model.c_str(), have);
+                        se ? sf->path() : cfg_.model.c_str(), have);
                 return RAD_E_FORMAT;
             }
 
@@ -1842,21 +1845,25 @@ int Engine::load_weights() {
             w.site        = r->plan.weight[i].site;
             w.slab_slot   = r->plan.weight[i].slab_slot;
             for (int k = 0; k < RAD_ENC_MAX_PLANES; ++k) w.file_plane_offset[k] = 0;
+            const bool draft_mapped = (se && sf == draft_file_.get() && w.tier == Tier::Mapped);
             if (e) {
                 for (int k = 0; k < w.n_sel && k < RAD_ENC_MAX_PLANES; ++k)
                     w.file_plane_offset[k] = file_->plane(*e, w.sel[k]).offset;
+            } else if (draft_mapped) {
+                for (int k = 0; k < w.n_sel && k < RAD_ENC_MAX_PLANES; ++k)
+                    w.file_plane_offset[k] = sf->plane(*se, w.sel[k]).offset;
             }
             w.file_offset = w.file_plane_offset[0];
             const bool direct = weight_file_direct(w, cfg_.tp);
             const bool relaid = e && !se && weight_file_relaid(r->program, w, cfg_.tp);
-            if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
-                RAD_ERR("rank %d: '%s' comes from the weight sidecar %s (--weight-sidecar) and was "
+            if (se && ((w.tier == Tier::Mapped && !draft_mapped) || w.tier == Tier::SSD)) {
+                RAD_ERR("rank %d: '%s' comes from sidecar %s and was "
                         "placed on the %s tier, which reads the container where it lies; a sidecar's "
-                        "weight is loaded into a pool", r->index, w.name.c_str(), side_->path(),
+                        "weight is loaded into a pool", r->index, w.name.c_str(), sf->path(),
                         tier_name(w.tier));
                 return RAD_E_STATE;
             }
-            if ((w.tier == Tier::Mapped && (!direct || !e)) ||
+            if ((w.tier == Tier::Mapped && (!direct || (!e && !draft_mapped))) ||
                 (w.tier == Tier::SSD && ((!direct && !relaid) || !e))) {
                 RAD_ERR("rank %d: '%s' was placed on the %s tier, which reads the container where "
                         "it lies, and its stored form is not the container's (%s)", r->index,
@@ -1886,15 +1893,17 @@ int Engine::load_weights() {
              * Publish through the residency table too, not only WeightInfo::ptr, because
              * Ctx::resolve_weight reads the table whenever a mover exists. */
             if (w.tier == Tier::Mapped) {
-                const RadFilePlane& p0 = file_->plane(*e, w.sel[0]);
+                const RadFile* mf = draft_mapped ? sf : file_.get();
+                const RadFileEntry* me = draft_mapped ? se : e;
+                const RadFilePlane& p0 = mf->plane(*me, w.sel[0]);
                 const int64_t n = (int64_t)p0.bytes;
                 if (n != w.stored_bytes) {
                     RAD_ERR("'%s': the container's '%s' plane has %lld bytes, the declaration "
-                            "wants %lld", w.name.c_str(), file_->encoding(*e).plane[w.sel[0]].role,
+                            "wants %lld", w.name.c_str(), mf->encoding(*me).plane[w.sel[0]].role,
                             (long long)n, (long long)w.stored_bytes);
                     return RAD_E_FORMAT;
                 }
-                w.ptr = (void*)file_->data(p0);
+                w.ptr = (void*)mf->data(p0);
                 w.host_ptr = w.ptr;
                 /* --ngram-placement ram: the gather reads a copy instead of the mapping: pinned
                  * memory for a device kernel on the zero-copy site, or locked memory for the host
@@ -2022,7 +2031,6 @@ int Engine::load_weights() {
                 std::vector<int64_t> offs(sw.plane_off, sw.plane_off + w.n_sel);
                 const std::string name = w.name;
                 if (se) {
-                    const RadFile* sf = side_.get();
                     sw.fill = [sf, se, shares, sel, offs, name](uint8_t* in) -> int {
                         return fill_from_sidecar(*sf, *se, shares, sel, offs, name, in);
                     };
@@ -2118,10 +2126,10 @@ int Engine::load_weights() {
     RAD_INFO("load: %lld weights, %s placed from %s of %s read", (long long)n_loaded,
              humanb(total).c_str(), humanb(read_bytes).c_str(),
              file_ ? "container" : "checkpoint");
-    if (side_)
-        RAD_INFO("load: %lld weight share(s), %s, read from the weight sidecar %s instead of the container "
-                 "(--weight-sidecar; summed over ranks)", (long long)n_side, humanb(side_bytes).c_str(),
-                 side_->path());
+    if (side_ || draft_file_)
+        RAD_INFO("load: %lld weight share(s), %s, read from sidecar %s (summed over ranks)",
+                 (long long)n_side, humanb(side_bytes).c_str(),
+                 side_ ? side_->path() : draft_file_->path());
     if (n_mapped)
         /* Summed over ranks, which map the same file, so under TP the resident bytes are this
          * divided by --tp; the message says so. */
@@ -2176,8 +2184,11 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
             const uint8_t* at = slot ? (const uint8_t*)slot->ptr : nullptr;
             if (!at || !touches(at, w.stored_bytes)) continue;
-            /* --weight-sidecar: a weight the sidecar stood in for at load is refilled from the sidecar too. */
-            const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
+            /* --weight-sidecar / --draft-model: refill from whichever sidecar served the weight. */
+            const RadFile* sf = nullptr;
+            const RadFileEntry* se = nullptr;
+            if (side_ && (se = side_->find(w.source))) sf = side_.get();
+            else if (draft_file_ && (se = draft_file_->find(w.source))) sf = draft_file_.get();
             const RadFileEntry* e = se ? nullptr : file_->find(w.source);
             if (!e && !se) {
                 RAD_ERR("restore: '%s' is in memory paged back empty and its source '%s' is not in %s",
@@ -2186,7 +2197,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             }
             PlaneShare sh[RAD_ENC_MAX_PLANES];
             std::string why;
-            if (weight_share(w, se ? side_->encoding(*se) : file_->encoding(*e), se ? se->rank : e->rank,
+            if (weight_share(w, se ? sf->encoding(*se) : file_->encoding(*e), se ? se->rank : e->rank,
                              se ? se->shape : e->shape, cfg_.tp, r->index, sh, &why) != RAD_OK) {
                 RAD_ERR("restore: rank %d: '%s' at --tp %d: %s", r->index, w.name.c_str(), cfg_.tp,
                         why.c_str());
@@ -2208,7 +2219,6 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
                 std::vector<int> sel(w.sel, w.sel + w.n_sel);
                 std::vector<int64_t> offs(sw.plane_off, sw.plane_off + w.n_sel);
                 const std::string name = w.name;
-                const RadFile* sf = side_.get();
                 sw.fill = [sf, se, shares, sel, offs, name](uint8_t* in) -> int {
                     return fill_from_sidecar(*sf, *se, shares, sel, offs, name, in);
                 };

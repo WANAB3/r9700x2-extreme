@@ -93,8 +93,10 @@ struct SchedReq {
     void drafter_reset() {
         n_draft      = 0;
         draft_next   = 0;
+        draft_next_tree = false;
         draft_suffix = false;
         suffix_hot   = false;
+        suffix_streak = 0;
         conv_cursor  = 0;
         draft_filled = 0;
         draft_lo     = 0;
@@ -112,6 +114,7 @@ struct SchedReq {
      * commit, where the lookup can run). */
     bool        draft_suffix = false;
     bool        suffix_hot = false;
+    int32_t     suffix_streak = 0;
     SuffixIndex suffix_ix;
     /* Prompt lookup's index over prompt ++ output (ngram.h), built at the sequence's first lookup
      * and extended by each later one. It depends on the tokens alone, so preemption keeps it; it
@@ -127,6 +130,7 @@ struct SchedReq {
      * drafts the drafter issued for it, which that step verifies. */
     int32_t  entry_next = -1;
     int32_t  draft_next = 0;
+    bool     draft_next_tree = false;
 
     /* Cancelled while a step in flight or a drafter snapshot still names it; its blocks are
      * released once nothing does. Freed earlier, a kernel still writing a block would put one
@@ -216,6 +220,10 @@ public:
         /* A tree step's accepted nodes, [n_seq][RAD_SCHED_MAX_SPEC]: entry i's t-th accepted
          * draft is draft[path[i][t] - 1]. Null on a chain step, where it is draft[t]. */
         const int32_t*       path = nullptr;
+        /* Entries whose prefill-completion first token was already pushed to the sink while the
+         * drafter's adaptive passes were still running (Scheduler::early_push_prefill). */
+        const uint8_t*       early_pushed = nullptr;    /* [n_seq]: 1 = sink_push already done */
+        const uint8_t*       early_overflow = nullptr;  /* [n_seq]: 1 = early sink_push overflowed */
     };
 
     /* What commit left a sequence at: its committed length and whether it is still Running.
@@ -485,7 +493,7 @@ public:
      *
      * While the next step is open, commit() leaves continuing requests' blocks in place, and a
      * finished request keeps them until that step has run. */
-    void            expect_draft(uint64_t id, int n);
+    void            expect_draft(uint64_t id, int n, bool is_tree = false);
     const RadBatch* step_next();
     const RadBatch* step_next_locked();
     /* Whether the step just issued likely ends every request it carries; step_next_locked then
@@ -495,6 +503,13 @@ public:
     /* Fold the step's outcome back in: append tokens, roll back rejected speculation, retire
      * finished requests, feed the draft controller, and fill `r`'s report counts
      * (n_prefill_done, n_finished). */
+    /* Push prefill-completing first tokens to their sinks as soon as tok_end_ lands, while
+     * adaptive serial draft passes still run on the card. Marks early_pushed[i] = 1 so commit()
+     * does not push a duplicate. */
+    void            early_push_prefill(const int32_t* rows, int32_t n_rows,
+                                       const int32_t* first_row, int n_seq,
+                                       std::vector<uint8_t>* early_pushed,
+                                       std::vector<uint8_t>* early_overflow);
     int             commit(StepResult& r);
     /* Ends the step for timing; call once per loop iteration that ran a step, after the drafter,
      * so the draft rounds are charged to the step (see the definition). Without it the counters
@@ -528,6 +543,12 @@ public:
     };
     int serial_begin(int* rounds, SerialRow* out, int max);
     const RadBatch* serial_batch(int round, int step);
+    /* Batched serial MTP tree round (`round >= 2`, single drafting sequence): host-staged exact
+     * frontier tokens, rotary positions, incremental tree masks, and parent carry rows. */
+    const RadBatch* serial_tree_batch(int round, int step, int32_t ctx_len,
+                                      const int32_t* toks, const int32_t* pos,
+                                      const int32_t* par, const int32_t* carry, int n_nodes);
+    int64_t serial_base_pos(int draft_idx) const;
     /* Round 0 is the history pass (null when no row needs one); round 1 is always null, because
      * round 0 carries it. Call serial_end() once the step has committed. */
     void serial_end(int rounds_done);
@@ -819,7 +840,7 @@ private:
     int draft_ngram(SchedReq& s, int depth, int* match = nullptr) const;
     /* --draft-suffix: the suffix proposal for `s`'s next step, over its committed history, into
      * `out` (RAD_SCHED_MAX_SPEC entries). Returns its length, 0 for none. */
-    int suffix_propose(SchedReq& s, int32_t* out, int* match = nullptr);
+    int suffix_propose(SchedReq& s, int32_t* out, int* match = nullptr, float* expect = nullptr);
     /* The same lookup into `out` rather than s.draft, the match counted up to `match_cap`; never the
      * oracle's ids. For the hybrid, which must not touch a head's published proposal until it
      * takes the lookup's. */

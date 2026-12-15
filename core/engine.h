@@ -472,6 +472,8 @@ private:
      * planes. Null when none is given (open_weight_sidecar). */
     std::unique_ptr<RadFile> side_;
     int open_weight_sidecar();
+    std::unique_ptr<RadFile> draft_file_;
+    int open_draft_sidecar();
     /* The source rad_weight_encoding answers from: container entries (or a sidecar's in their
      * place) or checkpoint tensors. */
     WeightSourceFn sources() const;
@@ -648,6 +650,8 @@ private:
                          std::vector<RadFileProfile>* out) const;
     int load_weights();
     void seal_base_weights();
+    void init_draft_head_shortlist();
+    void clear_draft_head_shortlist();
     /* After a page-in: every weight with a byte in `spans` (memory the page-in mapped back empty,
      * dev_page_refilled) is read from the container and laid out again at its current address,
      * through the load's sweep and relayout pool. */
@@ -685,6 +689,9 @@ private:
         /* [n_seq][RAD_SCHED_MAX_SPEC] on a tree step (StepPlan::spec_is_tree): each entry's
          * accepted nodes in commit order (accept_tree's path). Empty on a chain step. */
         std::vector<int32_t> path;
+        bool                  tok_synced = false;  /* tok_end_ already synced during adaptive draft */
+        std::vector<uint8_t>  early_pushed;        /* [n_seq] prefill token #1 already pushed */
+        std::vector<uint8_t>  early_overflow;      /* [n_seq] early push overflowed */
     };
 
     /* The text frontend, loaded from the container. The sampler's grammars walk `vocab_view_`,
@@ -715,8 +722,16 @@ private:
      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
      * release must set it; a stale value would make a draft pass issue only its sampler. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2 };
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueDraftPass = 3, kIssueModelAdv = 4 };
     std::atomic<int>              issue_what_{kIssueAll};
+    std::atomic<bool>             draft_burst_{false};
+    int                           draft_adv_mode_ = 0;
+    int                           draft_adv_round_ = 0;
+    bool                          draft_from_prop_ = false;
+    int                           draft_adv_rows_ = -1;
+    int                           draft_greedy_n_ = 0;
+    int                           draft_rb_round_ = 0;
+    int                           draft_rb_n_ = 0;
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
     /* Set only by the stepper thread (after step/gen_loop finishes or in fail_loop) right before
@@ -906,6 +921,7 @@ private:
      * Split so the copy is issued before draft passes overwrite the ids. With `fence` the copy
      * records tok_end_, so the wait for the ids skips the passes (StepOut::early). */
     int  collect_issue(StepOut& so, bool fence = false);
+    void early_push_prefill(StepOut& so);
     int  collect_step(const RadBatch* b, StepOut& so);
     /* `row`'s logprobs for `token`, filed at `at` (default `row`): a tree verify emits a token from
      * its parent node's row but files it as the entry's j-th emitted token. */
@@ -992,6 +1008,7 @@ private:
      * before the step or pass that first reads them. */
     void clear_fresh_states();
     bool serial_drafting() const;
+    int  advance_rank(int rank, int mode, int round, bool from_proposal, int rows = -1);
     int  advance_all(int mode, int round, bool from_proposal, int rows = -1);
     int  issue_serial_drafter(int step, StepOut& so);
     /* The next step's forward pass, issued before this one is read back; null when the scheduler
@@ -1040,6 +1057,8 @@ private:
     RadEvent      depth_ev_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     bool          depth_issued_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
+    uint64_t*     depth_flags_ = nullptr;               /* pinned [rounds], system-scope done seq */
+    uint64_t      depth_seq_ = 0;                       /* monotonic sequence per draft step */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
     /* DSpark adaptive block-length cutoff (RADIANCE_DSPARK_CUTOFF): reads back the gathered
@@ -1109,7 +1128,7 @@ private:
      * rounds every row ran. */
     int  depth_row_nodes(int i) const;
     int  depth_readback_issue(int round, int n);
-    int  depth_observe_upto(int round, int n, const StepOut& so);
+    int  depth_observe_upto(int round, int n, StepOut& so);
     void depth_log_stats(const char* when);
     /* `rows` are serial_row_ or block_row_ (Scheduler::SerialRow / BlockRow). */
     template <class Row> int stage_couple_draws(const Row* rows, int n);
@@ -1197,8 +1216,30 @@ private:
      * ADV_COMPACT moves the accepted path's K and V after the acceptance, and ADV_CTXTREE stages
      * the context pass by that path. */
     bool    tree_ = false;
+    bool    serial_tree_ = false;
     rad_buf tree_parents_ = 0;
+    rad_buf tree_didx_buf_ = 0, tree_dval_buf_ = 0;
+    int32_t*  tree_didx_host_ = nullptr;
+    float*    tree_dval_host_ = nullptr;
+    StepSlot* tree_slot_stage_ = nullptr;
+    bool    serial_tree_used_ = false;
+    int     serial_tree_nodes_ = 0;
+    int32_t serial_tree_tok_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    int32_t serial_tree_par_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    int32_t serial_tree_dep_[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
+    RadMtpCoupleState serial_tree_states_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    bool    serial_tree_graft_ = false;
+    int     serial_graft_base_d_ = 0;
+    int     serial_graft_u_ = -1;
+    RadMtpCoupleState serial_graft_st_u_{};
+    struct SerialTreeStats {
+        uint64_t steps = 0, branched = 0, fast_chain = 0;
+        uint64_t nodes_sum = 0, rounds_sum = 0;
+        uint64_t acc_steps = 0, acc_sum = 0;
+    } tree_stats_;
     int     tree_compact(int rows);
+    int     try_serial_tree_graft(int rounds, int n, int base_d);
+    int     bind_couple_tree(uint64_t seq, int32_t card, bool drafted);
     int  issue_block_drafter(int step, StepOut& so);
     int  finish_block_drafter(const StepOut& so);
     /* The block and proposal count this step's query pass runs at: the drafter's own, or its short
@@ -1302,6 +1343,9 @@ private:
     int  score_rows(const RadBatch* b, const StepOut& so);
     std::unique_ptr<Kld> kld_;
     std::vector<float*>  kld_host_;
+    rad_buf              kld_taps_buf_ = 0;
+    int64_t              kld_taps_cols_ = 0;
+    uint16_t*            kld_taps_host_ = nullptr;
     std::vector<int64_t> kld_vocab0_, kld_width_, kld_pitch_; /* per rank read: logits columns & row stride */
     /* --calib-corpus, replacing run_server: the corpus, loaded before declare so the plugin is told
      * its token count (RadBuildCtx::calib_tokens), submitted as plain prefill requests. */

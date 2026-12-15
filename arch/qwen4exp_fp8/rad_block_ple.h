@@ -142,8 +142,10 @@ struct PleLayer {
      * the fetch of their rows, last in it (see hint_ids()). */
     void hint_ids(RadCtx* c_, const RadBatch* batch) const;
     void hint_fetch(RadCtx* c_, const RadBatch* batch) const;
-    bool hints(const RadBatch* batch) const {
+    bool hints(RadCtx* c_, const RadBatch* batch) const {
         return op_hint_gather != 0 &&
+               rad_ctx_op_domain(c_, op_hint_gather) == RAD_DOMAIN_HOST &&
+               !(batch->draft_pass > 1 && batch->spec_parent) &&
                (batch->draft_pass > 1 || (batch->draft_pass < 0 && batch->n_draft_out > 0));
     }
 };
@@ -358,7 +360,7 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * c.heads), RAD_INT("n_embd", HD),
                                      RAD_INT("n_vocab", c.rows), RAD_STR("dtype", g.dtype)),
                           wt, table_bf16 ? 1 : 2),
-                      {b_ids}, {b_emb});
+                      {b_ids}, {b_emb, b_embd});
     }
 
     /* ---- the draft passes' hint. A verify step's rows are the token the last verify chose and
@@ -497,7 +499,8 @@ inline void PleLayer::ids(RadCtx* c_, const RadBatch* batch) const {
                     praw(tk_idx, RAD_I32, D),
                     praw(batch->ctx_lens, RAD_I32, D),
                     praw(batch->num_accepted, RAD_I32, D),
-                    brows(b_ids, DT), RAD_NONE);
+                    brows(b_ids, DT), RAD_NONE,
+                    batch->spec_parent ? praw(batch->spec_parent, RAD_I32, DT) : RAD_NONE);
     /* The prompt following the last prefill chunk is hashed in the same launch into the rows
      * after the step's (`tok` reaches A tokens past the step); the window left behind is the
      * step's alone. */
@@ -538,7 +541,7 @@ inline void PleLayer::ids(RadCtx* c_, const RadBatch* batch) const {
  * whole pass and only waits for that one kernel, and the rows it reads arrive while the card
  * drafts. A history pass that drafts nothing gets neither. */
 inline void PleLayer::hint_ids(RadCtx* c_, const RadBatch* batch) const {
-    if (!hints(batch)) return;
+    if (!hints(c_, batch)) return;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const RadKVGroupBatch* tk = kv_batch(batch, kv_tok);
     const int32_t* tk_idx = tk ? tk->state_index : nullptr;
@@ -551,7 +554,7 @@ inline void PleLayer::hint_ids(RadCtx* c_, const RadBatch* batch) const {
 }
 
 inline void PleLayer::hint_fetch(RadCtx* c_, const RadBatch* batch) const {
-    if (!hints(batch)) return;
+    if (!hints(c_, batch)) return;
     const int64_t S = batch->n_seq;
     RAD_ISSUE_N(c_, op_hint_gather, S * c.heads,
                 brows(b_hint_ids, S), RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),
@@ -573,12 +576,14 @@ inline void PleLayer::step(RadCtx* c_, const RadBatch* batch) const {
      * T * heads. The trailing operand is the following prompt's ids, which the gather's reader
      * prefetches for the next step. */
     const int64_t A = P > 0 ? ahead_rows(batch) : 0;
+    const bool dev_gather = rad_ctx_op_domain(c_, op_gather) == RAD_DOMAIN_DEVICE;
     RAD_ISSUE_N(c_, op_gather, T * c.heads,
                 brows(b_ids, T), RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),
-                brows(b_emb, T),
+                brows(dev_gather ? b_embd : b_emb, T),
                 A > 0 ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
 
-    RAD_ISSUE_N(c_, op_embd,  T, brows(b_emb, T), brows(b_embd, T));
+    if (!dev_gather)
+        RAD_ISSUE_N(c_, op_embd,  T, brows(b_emb, T), brows(b_embd, T));
     key.step(c_, a_embd, b_k, T, 0, T);
     value.step(c_, a_fed, b_v, T, 0, T);
 
@@ -594,7 +599,8 @@ inline void PleLayer::step(RadCtx* c_, const RadBatch* batch) const {
                     praw(cv_idx, RAD_I32, D),
                     praw(batch->ctx_lens, RAD_I32, D),
                     praw(batch->num_accepted, RAD_I32, D),
-                    brows(b_out, DT));
+                    brows(b_out, DT),
+                    batch->spec_parent ? praw(batch->spec_parent, RAD_I32, DT) : RAD_NONE);
     const int64_t ck = batch->ckpt_cut;
     if (P == 1 && D == 0 && ck > 0 && ck < T && batch->ckpt_cu) {
         /* A checkpoint inside the step: the window over the rows before it, its snapshot, then

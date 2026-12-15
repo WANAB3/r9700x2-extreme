@@ -1194,7 +1194,9 @@ static int ple_conv_shape(const RadParam* p, int n_p, int operand, const char* o
     else if (mid_kind == 2) o.t(D, { M, (heads > 0 ? heads : 1) * wid });
     o.idx_u({ S }, S).idx_c({ S }, 1).idx_c({ S }, M);
     if (has_bias) o.t(D, { n });
-    return o.t(D, { M, n }).finish(op, operand, out);
+    o.t(D, { M, n });
+    if (mid_kind == 1 && !has_bias) o.skip(); /* spec_parent */
+    return o.finish(op, operand, out);
 }
 
 SHAPE_FN(ple_conv) { return ple_conv_shape(p, n_p, operand, "ple_conv", true, 1, false, out); }
@@ -1229,7 +1231,7 @@ SHAPE_FN(ngram_ids) {
     o.t_idx_dt((uint32_t)RAD_I64, { heads }, 0, eos + 1, 0)
      .t_idx_dt((uint32_t)RAD_I64, { heads }, 0, -1, 0).idx_u({ S }, S).idx_c({ S }, 1)
      .idx_c({ S }, M).i32({ M, heads });
-    return o.skip().finish("ngram_ids", operand, out);
+    return o.skip().skip().finish("ngram_ids", operand, out);
 }
 
 SHAPE_FN(cast) {
@@ -1970,7 +1972,7 @@ SHAPE_FN(qsa_tail_store) {
     if (M <= 0 || n <= 0 || ratio <= 0 || ring < ratio) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { M, n }).idx({ M }, 1 << 16).cu(M).t(D, { M, 1, ring, n }).idx_u({ M, 1 }, M)
-        .finish("qsa_tail_store", operand, out);
+        .skip().finish("qsa_tail_store", operand, out);
 }
 
 SHAPE_FN(qsa_work) {
@@ -1984,6 +1986,7 @@ SHAPE_FN(qsa_work) {
      .idx({ S, 1 }, S).idx({ S, 2 }, 1 << 16);
     o.skip();                                                     /* rope */
     o.t(D, { work * ratio, n }).i32({ work }).i32({ work }).i32({ S });
+    o.skip(); o.skip(); /* num_accepted, spec_parent */
     return o.finish("qsa_work", operand, out);
 }
 

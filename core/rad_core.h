@@ -1382,6 +1382,7 @@ struct Config {
      * quantities only. Off by default: the fixed chain. */
     bool        draft_depth_adaptive = false;
     int         draft_depth_max = 0;
+    int         draft_depth_max_greedy = 0;
     int         draft_depth_min = 1;
     int         draft_depth_lag = 1;
     int         draft_depth_stat = 0;
@@ -1390,6 +1391,7 @@ struct Config {
      * verified drafts of a row with no law (such as a greedy row) via draft_depth_block_cut.
      * 0 (default): off (verify all drafts produced by the block). */
     int         draft_depth_lawless = 0;
+    double      draft_depth_stop_greedy = 0.75;
     /* --draft-depth-load on|off (core/sched/draft_depth.h): the load-aware depth rule. A step that
      * drafts for draft_depth_load_from sequences or more runs round j only for the rows whose
      * expected accepted drafts pay their verify rows, the kernel tile those rows open and the
@@ -1425,6 +1427,9 @@ struct Config {
     /* The head's own rounds when --draft-suffix raised `n_spec` (the verify window) past them; 0 =
      * `n_spec` (set by the engine, not a flag). */
     int         n_spec_head = 0;
+    /* --draft-head-vocab SPEC: optional 2-bit MTP draft-head hot-vocab shortlist (e.g. "81920,65536"
+     * or "bal:98304"); overridden by RADIANCE_DRAFT_HEAD_VOCAB when set. */
+    std::string draft_head_vocab;
 
     /* ---------------- KL DIVERGENCE AGAINST A REFERENCE (core/kld.h) ----------------
      *
@@ -1645,6 +1650,8 @@ struct Config {
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
     std::string weight_sidecar;
+    /* --draft-model FILE: a standalone draft sidecar (.rad) written by rad-sidecar --draft-dir. */
+    std::string draft_model;
     /* --expert-pin-top F: pin the hottest F of the routed experts (0 < F <= 1) by the profile's
      * share, keeping them resident: heat never demotes them. 0 is off. */
     float   expert_pin_top = 0.0f;

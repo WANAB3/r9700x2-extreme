@@ -1,0 +1,28 @@
+# Qwen/Qwen4-35B-A3B-FP8 on two 32 GiB R9700s. The n-gram lookup table lives in host RAM.
+# Serve on loopback by default, on a different port from the Flash-Next preset.
+server:
+  host: 127.0.0.1
+  port: 8186
+  api-key-env: RADIANCE_API_KEY
+memory:
+  gpu-headroom-mib: 384
+models:
+  qwen4-35b-a3b:
+    model: /path/to/qwen4-35b-a3b-fp8.rad
+    tp: 2
+    tp-wire: exact
+    kv-cache-dtype: bf16
+    state-cache-dtype: f32
+    placement: all_vram
+    ngram-placement: ram
+    max-num-seqs: 1
+    max-model-len: 131072
+    max-num-batched-tokens: 2048
+    num-speculative-tokens: 9
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-min: 1
+    draft-depth-max: 9
+    draft-depth-stat: path
+    reasoning-effort: high

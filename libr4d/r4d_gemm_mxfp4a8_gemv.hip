@@ -36,6 +36,8 @@
 #include "r4d_gemm_args.h"
 #include "r4d_common.h"
 #include "r4d_mxfp4.h"
+#include "r4d_chain.h"
+#include "r4d_emit.h"
 
 #include <hip/hip_bf16.h>
 #include <cstdint>
@@ -53,7 +55,7 @@ typedef float mxg_v8f __attribute__((ext_vector_type(8)));
 typedef int   mxg_v2i __attribute__((ext_vector_type(2)));
 
 // The dot form: TN 16-column tiles a block, MT >= M rows. Needs K % 64 == 0.
-template <int MT, int TN, bool ABLK>
+template <int MT, int TN, bool ABLK, typename CH_ = R4dUnchained>
 __global__ __launch_bounds__(R4D_MXG_KW * 32)
 void r4d_gemm_mxfp4a8_gemv_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
@@ -78,6 +80,7 @@ void r4d_gemm_mxfp4a8_gemv_kernel(
     for (int c = 0; c < 4; ++c) ref[t][c] = (int)((r4 >> (8 * c)) & 0xFFu);
   }
 
+  if constexpr (CH_::on) r4d_chain_wait();
   float acc[MT][TN][4];
 #pragma unroll
   for (int m = 0; m < MT; ++m)
@@ -155,6 +158,7 @@ void r4d_gemm_mxfp4a8_gemv_kernel(
       C[(size_t)m * ldc + col] = (__hip_bfloat16)(ABLK ? sum * rf : sum * rf * As[(size_t)m * as_rs]);
     }
   }
+  if constexpr (CH_::on) r4d_chain_done();
 }
 
 // The WMMA form: TN 16-column tiles a block, RT 16-row tiles (M <= 16 RT). Needs K % 128 == 0 (a
@@ -168,7 +172,7 @@ void r4d_gemm_mxfp4a8_gemv_kernel(
 // each activation fragment once for both. On narrow or shallow weights two tiles lose (fewer
 // blocks than the part has units, a short K a wave), so the launcher takes two only from N 4096
 // and K 3072, past 24 rows. Four tiles spill past 32 rows.
-template <bool ABLK, int RT, int TN = 1>
+template <bool ABLK, int RT, int TN = 1, typename CH_ = R4dUnchained>
 __global__ __launch_bounds__(R4D_MXG_KW * 32)
 void r4d_gemm_mxfp4a8_gemvw_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
@@ -186,6 +190,7 @@ void r4d_gemm_mxfp4a8_gemvw_kernel(
   int ref[TN];
 #pragma unroll
   for (int t = 0; t < TN; ++t) ref[t] = (int)Wref[(nt0 + t) * 16 + col];
+  if constexpr (CH_::on) r4d_chain_wait();
   mxg_v8f tot[RT][TN];
 #pragma unroll
   for (int r = 0; r < RT; ++r)
@@ -260,11 +265,12 @@ void r4d_gemm_mxfp4a8_gemvw_kernel(
       }
     }
   }
+  if constexpr (CH_::on) r4d_chain_done();
 }
 
 namespace {
-void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M, int K, int N,
-                int as_group, int as_rs, long stream, int lda, int ldws, int ldc) {
+int mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M, int K, int N,
+               int as_group, int as_rs, RadStream s, int lda, int ldws, int ldc, bool chain) {
   if (M < 1 || M > (K % 128 == 0 ? R4D_MXG_WMMA_MAX_M : R4D_MXG_MAX_M))
     throw std::runtime_error("r4d gemm_mxfp4a8_gemv: M must be 1..8, or 1..64 when K % 128 == 0");
   if (N < 16 || N % 16) throw std::runtime_error("r4d gemm_mxfp4a8_gemv: N must be a multiple of 16");
@@ -273,7 +279,6 @@ void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
     throw std::runtime_error("r4d gemm_mxfp4a8_gemv: the activation scale is per row or per 128 of K");
   const bool ablk = as_group == 128;
   const int tiles = N / 16;
-  hipStream_t st = (hipStream_t)stream;
   auto Ap = (const unsigned char*)a;
   auto Sp = (const float*)ascale;
   auto Wp = (const unsigned char*)wq;
@@ -281,32 +286,31 @@ void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
   auto Rp = (const unsigned char*)wref;
   auto Cp = (__hip_bfloat16*)c;
   const dim3 block(R4D_MXG_KW * 32);
+  int emit_rc = RAD_OK;
   if (K % 128 == 0) {
     const int rt = (M + 15) / 16;
-    // Two column tiles a block from 25 rows on a wide and deep enough weight (see the kernel); an
-    // odd tile count keeps one.
     const bool tn2 = M > 24 && tiles % 2 == 0 && N >= 4096 && K >= 3072;
-#define MXW_L(AB_, RT_, TN_) hipLaunchKernelGGL((r4d_gemm_mxfp4a8_gemvw_kernel<AB_, RT_, TN_>), \
-                                                dim3(tiles / TN_), block, 0, st, Ap, Sp, Wp, Zp, Rp, \
-                                                Cp, M, K, as_rs, lda, ldws, ldc)
+#define MXW_E(AB_, RT_, TN_, CH_) \
+    emit_rc = R4D_EMIT(s, (r4d_gemm_mxfp4a8_gemvw_kernel<AB_, RT_, TN_, CH_>), dim3(tiles / TN_), \
+                       block, 0, Ap, Sp, Wp, Zp, Rp, Cp, M, K, as_rs, lda, ldws, ldc)
+#define MXW_L(AB_, RT_, TN_) do { if (chain) MXW_E(AB_, RT_, TN_, r4dchain); else MXW_E(AB_, RT_, TN_, R4dUnchained); } while (0)
 #define MXW_TN(AB_, RT_) { if (tn2) MXW_L(AB_, RT_, 2); else MXW_L(AB_, RT_, 1); }
 #define MXW_AB(RT_) { if (ablk) MXW_TN(true, RT_) else MXW_TN(false, RT_) }
-    // One row tile is at most 16 rows, below the two-column threshold.
     if (rt <= 1) { if (ablk) MXW_L(true, 1, 1); else MXW_L(false, 1, 1); }
     else if (rt == 2) MXW_AB(2) else if (rt == 3) MXW_AB(3) else MXW_AB(4)
 #undef MXW_AB
 #undef MXW_TN
 #undef MXW_L
-    return;
+#undef MXW_E
+    return emit_rc;
   }
-  // Tiles a block carries: enough to amortise the activation loads at several rows, the widest that
-  // divides the tile count.
   int tn = M >= 3 ? 4 : (M == 2 ? 2 : 1);
   while (tn > 1 && tiles % tn) tn >>= 1;
   const dim3 grid(tiles / tn);
-#define MXG_L(MT_, TN_, AB_)                                                                   \
-  hipLaunchKernelGGL((r4d_gemm_mxfp4a8_gemv_kernel<MT_, TN_, AB_>), grid, block, 0, st, Ap, Sp, \
+#define MXG_E(MT_, TN_, AB_, CH_) \
+  emit_rc = R4D_EMIT(s, (r4d_gemm_mxfp4a8_gemv_kernel<MT_, TN_, AB_, CH_>), grid, block, 0, Ap, Sp, \
                      Wp, Zp, Rp, Cp, M, K, as_rs, lda, ldws, ldc)
+#define MXG_L(MT_, TN_, AB_) do { if (chain) MXG_E(MT_, TN_, AB_, r4dchain); else MXG_E(MT_, TN_, AB_, R4dUnchained); } while (0)
 #define MXG_AB(MT_, TN_) { if (ablk) MXG_L(MT_, TN_, true); else MXG_L(MT_, TN_, false); }
 #define MXG_TN(MT_) { if (tn == 4) MXG_AB(MT_, 4) else if (tn == 2) MXG_AB(MT_, 2) else MXG_AB(MT_, 1) }
   if (M == 1) MXG_AB(1, 1)
@@ -316,6 +320,8 @@ void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
 #undef MXG_TN
 #undef MXG_AB
 #undef MXG_L
+#undef MXG_E
+  return emit_rc;
 }
 }  // namespace
 
@@ -337,15 +343,18 @@ extern "C" int r4d_rad_gemm_mxfp4a8_gemv(const RadArgs* a, RadStream s) {
     int as_group = 0, as_rs = 1;
     rc = mx_ascale_grid(g, &as_group, &as_rs, mp.n);
     if (rc != RAD_OK) return rc;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const long long kb = (g.K + 127) / 128;
     for (int p = 0; p < mp.n; ++p) {
         const long long n0 = mp.n0[p], np = mp.n1[p] - mp.n0[p];
+        int emit_rc = RAD_OK;
         R4D_TRY("gemm_mxfp4a8_gemv",
-            mxg_launch(r4d_addr(g.a) + p * g.K, r4d_addr(g.ascale) + (long)(p * kb * 4),
+            emit_rc = mxg_launch(r4d_addr(g.a) + p * g.K, r4d_addr(g.ascale) + (long)(p * kb * 4),
                        r4d_addr(g.b) + n0 * g.K / 2, r4d_addr(g.bscale) + n0,
                        r4d_addr(g.bref) + n0, r4d_addr(g.y) + n0 * 2,
-                       (int)g.M, (int)g.K, (int)np, as_group, as_rs, (long)(uintptr_t)s,
-                       (int)(mp.lda ? mp.lda : g.K), (int)g.N, (int)g.N));
+                       (int)g.M, (int)g.K, (int)np, as_group, as_rs, s,
+                       (int)(mp.lda ? mp.lda : g.K), (int)g.N, (int)g.N, chain));
+        if (emit_rc != RAD_OK) return R4D_NO(RAD_E_DEVICE);
     }
     return RAD_OK;
 }

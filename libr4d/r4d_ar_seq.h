@@ -198,6 +198,15 @@ __device__ __forceinline__ void r4d_archk_wait(unsigned int* my_flags, unsigned 
   }
 }
 
+template <typename P, typename F>
+__device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
+                                                      unsigned int* my_flags, unsigned int nbw,
+                                                      unsigned int slot, unsigned int b,
+                                                      unsigned int seq, int drain, const P& push,
+                                                      const F& rehash) {
+  r4d_ar_word_handshake_w(peer_flags, my_flags, nbw, slot, b, seq, drain, push, []() {}, rehash);
+}
+
 // ---- The handshake of a kernel whose threads each own at most one word of the block's message
 // (a decode or verify step: r4d_ar_hc_write_reg_kernel, r4d_ar_oneshot_2rank_exact.hip). Such a
 // kernel is a chain of dependent round trips, and this is the plain kernels' protocol -- the same
@@ -243,12 +252,12 @@ __device__ __forceinline__ void r4d_ar_link_wake(unsigned int* peer_flags, unsig
     __hip_atomic_store(&peer_flags[3u * nbw], blockIdx.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-template <typename P, typename F>
-__device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
-                                                      unsigned int* my_flags, unsigned int nbw,
-                                                      unsigned int slot, unsigned int b,
-                                                      unsigned int seq, int drain, const P& push,
-                                                      const F& rehash) {
+template <typename P, typename W, typename F>
+__device__ __forceinline__ void r4d_ar_word_handshake_w(unsigned int* peer_flags,
+                                                        unsigned int* my_flags, unsigned int nbw,
+                                                        unsigned int slot, unsigned int b,
+                                                        unsigned int seq, int drain, const P& push,
+                                                        const W& while_wait, const F& rehash) {
   __shared__ unsigned int s_wput[32];
   __shared__ unsigned int s_wchk[32];
   __shared__ unsigned int s_wok;
@@ -282,6 +291,11 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
       if (drain == 2) __threadfence_system();
       __hip_atomic_store(&peer_flags[b], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
+    /* Overlap caller-supplied independent global loads with the flag round trip while all
+     * lanes of wave 0 are active, then spin on the peer flag. */
+  }
+  while_wait();
+  if (tid == 0) {
     unsigned long long z = 0;
     /* A handshake that cannot complete is a lockstep violation; trap rather than sum stale bytes. */
     while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,

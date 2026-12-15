@@ -72,6 +72,12 @@ struct ChatPrompt {
      * message/tool content rather than template literals. Control tokens overlapping these ranges
      * are tokenised as ordinary text so user content cannot inject them. */
     std::vector<std::pair<size_t, size_t>> input_spans;
+    struct Segment {
+        std::string text;
+        bool control = false;
+        int64_t media_index = -1;
+    };
+    std::vector<Segment> segments;
     std::string generation_prompt;    /* the assistant prefix already inside `prompt` */
 
     std::string grammar;              /* GBNF; empty when the request is unconstrained */

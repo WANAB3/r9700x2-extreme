@@ -8,7 +8,9 @@
 #define R4D_ATTN_GQA  8
 #define R4D_ATTN_H128 0
 #define R4D_ATTN_H64  0
-#define G8_BLOCK_SIZE 4
-#define G8_SYM_TAG    _bs4
+#define G8_BLOCK_SIZE      4
+#define G8_SYM_TAG         _bs4
+#define G8_MAX_DECODE_ROWS 128
+#define G8_TREE            1
 
 #include "r4d_attn_paged_gqa8.hip"

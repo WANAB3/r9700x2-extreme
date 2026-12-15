@@ -120,7 +120,6 @@ __global__ __launch_bounds__(NTHR) void r4d_gdn_chunk_scan_kernel(
 #define PFZERO make_uint4(0u, 0u, 0u, 0u)
 #define NKB (BT * KD / (NTHR * PFW))
 #define NVB (BT * BV / (NTHR * PFW))
-  uint4 kb[NKB], vb[NVB];
   // Staging index, split into a wave-uniform row and a loop-invariant lane column. As
   // `i = tid*4 + u*NTHR*4; r = i>>7` the row looks divergent to LLVM and each load costs ~13
   // instructions of 64-bit address math; readfirstlane makes the row provably uniform (SALU).
@@ -193,7 +192,6 @@ __global__ __launch_bounds__(NTHR) void r4d_gdn_chunk_scan_kernel(
   }
   SWRITE();
   lds_barrier();
-  PREFETCH(0);
 
   const char* const sbase = (const char*)&s;
   // scale goes inside the score exponent, exp(g_i + log(scale) - g_j), saving eight multiplies
@@ -207,15 +205,15 @@ __global__ __launch_bounds__(NTHR) void r4d_gdn_chunk_scan_kernel(
     const size_t qrs = (size_t)Hg * KD, ars = (size_t)H * BT;
     const float gl = gcs[(size_t)(c0 + lim) * H + hv];
 
-    // Issued before the staging store so the LDS writes cover their latency. Only waves 0-1
-    // (tid < BT) run this; the others wait at (1).
     float ggr = 0.f, btr = 0.f;
-    if (tid < BT) {
-      bool ok = tid < nval;
-      ggr = ok ? gcs[(size_t)(c0 + tid) * H + hv] : 0.f;
-      btr = ok ? beta[(size_t)(c0 + tid) * H + hv] : 0.f;
-    }
-    { // consume the previous iteration's prefetch, issued a whole chunk of compute ago
+    {
+      uint4 kb[NKB], vb[NVB];
+      PREFETCH(ci);
+      if (tid < BT) {
+        bool ok = tid < nval;
+        ggr = ok ? gcs[(size_t)(c0 + tid) * H + hv] : 0.f;
+        btr = ok ? beta[(size_t)(c0 + tid) * H + hv] : 0.f;
+      }
 #pragma unroll
       for (int u = 0; u < NKB; ++u) PFSTORE(&s.k[kr0 + KRU * u][kc], kb[u]);
 #pragma unroll
@@ -234,7 +232,6 @@ __global__ __launch_bounds__(NTHR) void r4d_gdn_chunk_scan_kernel(
       s.gv[tid] = ok ? __expf(gl - ggr) : 0.f;                           // gs
     }
     lds_barrier();                                           // (1)
-    PREFETCH(min(ci + 1, nchunk - 1));       // issue only; consumed next iteration
 
     // ---- U = K@S, O^T = S@Q^T and P^T = K@Q^T share the q and k fragments.
     // Tiles above the diagonal (A is unit lower triangular, sA is masked) are computed anyway:

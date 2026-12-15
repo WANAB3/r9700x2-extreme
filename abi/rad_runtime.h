@@ -1028,6 +1028,7 @@ int             rad_world_size(RadCtx* c);
 /* Workgroups the current rank's card can run concurrently (HIP multiProcessorCount on RDNA;
  * 32 on the host backend or when the backend has no positive count). */
 int             rad_ctx_wgp_count(RadCtx* c);
+int             rad_ctx_op_domain(RadCtx* c, rad_op op);
 RadStream       rad_stream(RadCtx* c);
 
 /* The domain this deployment's issue dispatches `op` to: RAD_DOMAIN_DEVICE or RAD_DOMAIN_HOST. */

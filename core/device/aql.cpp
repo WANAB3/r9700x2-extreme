@@ -659,6 +659,8 @@ struct Stream {
     volatile uint32_t* hdp = nullptr;         /* Dev::hdp_flush where `karg` is VRAM */
     std::atomic<bool> busy{false};
     uint64_t        wr = 0;                   /* next packet index */
+    uint64_t        last_barrier_wr = 0;      /* wr right after last barrier() packet */
+    int             last_barrier_acq = 0;     /* acquire scope of that barrier() packet */
     uint64_t        rd = 0;                   /* last read index seen */
     int64_t         last_sys_acq = -(int64_t)kQueuePackets;
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
@@ -1567,6 +1569,8 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
         s->epoch = G().dev[(size_t)s->ord].host_epoch.load(std::memory_order_acquire);
     }
     publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
+    s->last_barrier_wr = s->wr;
+    s->last_barrier_acq = acq;
     s->unlock();
     return RAD_OK;
 }
@@ -1665,7 +1669,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
  * as in dispatch(), since its acquire scope depends on host writes since recording. Argument
  * blocks were placed when the tape was made, so no fence precedes the header. Ring
  * before a reserve that would wait: the packet processor only takes announced packets. */
-constexpr int kPlayRing = 64;
+constexpr int kPlayRing = 128;
 
 /* Where this thread's plays last left each queue. If a queue has moved since, it holds packets
  * no recording saw (a weight-table patch or mover wait between played stretches, another thread's
@@ -1685,7 +1689,7 @@ struct PlayStamp {
 };
 
 struct PlayRun {
-    const Tape* tape = nullptr;   /* the tape played, for a chained record's argument bytes */
+    Tape*    tape = nullptr;      /* the tape played, for a chained record's argument bytes */
     Stream*  s = nullptr;
     uint64_t next = 0;        /* the write index after the last packet written */
     int      unrung = 0;
@@ -1703,6 +1707,13 @@ struct PlayRun {
     void end() {
         if (!s) return;
         ring();
+        if (tape && s->wr > 0) {
+            const uint64_t last_idx = s->wr - 1;
+            bool found = false;
+            for (auto& l : tape->last)
+                if (l.first == s->id) { l.second = last_idx; found = true; break; }
+            if (!found) tape->last.emplace_back(s->id, last_idx);
+        }
         int i = 0, empty = -1;
         while (i < kPlayLeft && t_left[i].q != s->id) {
             if (t_left[i].q == UINT32_MAX && empty < 0) empty = i;
@@ -1788,7 +1799,7 @@ struct PlayRun {
          * start early (it touched nothing in flight) adds nothing to the counter, so a chained
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
-        if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
+        if (chain && s->prev_chained && !s->plain_inflight && !done.handle) ordered = false;
         /* Nor behind a collective on a shared card, which covers a chained overlap as well: its
          * prologue waits for blocks that may be the collective's. */
         if (chain && s->peer_inflight && card_shared(s)) ordered = true;
@@ -1867,7 +1878,7 @@ uint64_t& seen_age(uint32_t ev) {
     return age[ev];
 }
 
-int host_wait(hsa_signal_t sig) {
+int host_wait(hsa_signal_t sig, bool bump_epoch = true) {
     if (hsa_signal_load_scacquire(sig) != 0) {
         if (!interrupts(sig)) {
             /* An interrupt signal the runtime made without a KFD event. ROCr hands these out
@@ -1909,6 +1920,7 @@ int host_wait(hsa_signal_t sig) {
             if (w.wait_result == KFD_IOC_WAIT_RESULT_TIMEOUT) st.check();
         } while (hsa_signal_load_scacquire(sig) != 0);
     }
+    (void)bump_epoch;
     return RAD_OK;
 }
 
@@ -2527,6 +2539,7 @@ struct Event {
     bool       host = false;            /* RAD_EVENT_HOST_WAIT: the host may synchronise on it */
     bool       sys = false;             /* RAD_EVENT_ACQUIRE_SYSTEM: waits acquire at system scope */
     bool       dma_pending = false;     /* `cur` is a rad_event_dma word nothing has completed yet */
+    bool       no_epoch = false;        /* RAD_EVENT_NO_EPOCH: wait without bumping host_epoch */
     std::mutex mu;
 };
 
@@ -2542,6 +2555,7 @@ int a_event_create(RadEvent* out, unsigned flags) {
     e->local = (flags & RAD_EVENT_LOCAL) != 0;
     e->host = (flags & RAD_EVENT_HOST_WAIT) != 0;
     e->sys = (flags & RAD_EVENT_ACQUIRE_SYSTEM) != 0;
+    e->no_epoch = (flags & RAD_EVENT_NO_EPOCH) != 0;
     *out = (RadEvent)e;
     return RAD_OK;
 }
@@ -2634,6 +2648,15 @@ int a_event_wait(RadStream rs, RadEvent re) {
     const int acq = (!e->sys && !e->cur->dma && e->cur->agent.handle == s->agent.handle)
                         ? HSA_FENCE_SCOPE_AGENT
                         : HSA_FENCE_SCOPE_SYSTEM;
+    /* If the producer already completed before this wait, coalesce back-to-back waits into a
+     * single immediate acquire barrier (no signal dependency, no redundant barrier drains). */
+    if (!capturing() && hsa_signal_load_scacquire(e->cur->h) == 0) {
+        s->lock();
+        const bool covered = (s->wr == s->last_barrier_wr && s->last_barrier_acq >= acq);
+        s->unlock();
+        if (covered) return RAD_OK;
+        return barrier(s, hsa_signal_t{0}, hsa_signal_t{0}, acq, HSA_FENCE_SCOPE_NONE, &idx);
+    }
     RAD_TRY(barrier(s, e->cur->h, hsa_signal_t{0}, acq, HSA_FENCE_SCOPE_NONE, &idx));
     e->cur->waiters.emplace_back(s->id, idx);
     return RAD_OK;
@@ -2666,7 +2689,7 @@ int a_event_sync(RadEvent re) {
         sig = g->h;
         g->host_waiters.fetch_add(1, std::memory_order_acq_rel);
     }
-    const int rc = host_wait(sig);
+    const int rc = host_wait(sig, !e->no_epoch);
     g->host_waiters.fetch_sub(1, std::memory_order_release);
     return rc;
 }
@@ -3091,10 +3114,6 @@ int a_tape_play(RadTape rt, int from, int to) {
                 break;
             }
             if (sp) stamp.note(r, i, ps);
-            bool found = false;
-            for (auto& l : t->last)
-                if (l.first == r.s->id) { l.second = idx; found = true; break; }
-            if (!found) t->last.emplace_back(r.s->id, idx);
             if (g) {
                 /* Ring before the event names the signal, as a_event_record does, since another
                  * queue may wait on it next. The event lock is taken with no queue held. */
@@ -3191,10 +3210,20 @@ int a_event_elapsed_ms(RadEvent ra, RadEvent rb, float* out) {
 
 /* ---- copies and fills */
 
-int blit_copy(Stream* s, void* dst, const void* src, int64_t bytes, uint8_t fence) {
+inline bool stream_is_gfx12(const Stream* s) {
+    return s && s->ord < (int)G().dev.size() &&
+           G().dev[(size_t)s->ord].isa.compare(0, 5, "gfx12") == 0;
+}
+
+int blit_copy(Stream* s, void* dst, const void* src, int64_t bytes, uint8_t fence,
+              int sys_dir = 0) {
     set_next_fence(fence);
-    const bool link = (fence & (kFenceAcquireSystem | kFenceReleaseSystem)) != 0;
-    const int rc = rad_aql_blit_copy(dst, src, (uint64_t)bytes, s, link);
+    const bool link = sys_dir != 0 || (fence & (kFenceAcquireSystem | kFenceReleaseSystem)) != 0;
+    /* Chain small H2D copies (e.g. sampler params/couple/trav staging right after lm_head): on
+     * gfx12 sys_dir uses SCOPE_SYS bypass loads/stores with no AQL system fence; elsewhere the
+     * packet still carries kFenceAcquireSystem while dropping the barrier bit. */
+    const bool chain_link = link && (fence & kFenceReleaseSystem) == 0 && bytes <= 65536;
+    const int rc = rad_aql_blit_copy(dst, src, (uint64_t)bytes, s, link, chain_link, sys_dir);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }
@@ -3240,6 +3269,13 @@ int a_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream rs) {
     if (ld == kPageable || ls == kPageable)
         return pageable_copy(s, ld == kPageable ? dst : (void*)gd, ld,
                              ls == kPageable ? src : gs, ls, bytes);
+    const bool aligned4 = (((uintptr_t)gd | (uintptr_t)gs | (uintptr_t)bytes) & 3u) == 0;
+    if (rad_dev_chain_enabled() && s->chain_ok && stream_is_gfx12(s) && aligned4) {
+        if (ls == kHost && ld == kDevLocal && bytes <= 65536)
+            return blit_copy(s, (void*)gd, gs, bytes, 0, /*sys_dir=*/1);
+        if (ls == kDevLocal && ld == kHost && bytes <= 65536)
+            return blit_copy(s, (void*)gd, gs, bytes, 0, /*sys_dir=*/2);
+    }
     const uint8_t fence = (ls != kDevLocal ? kFenceAcquireSystem : 0) |
                           (ld != kDevLocal ? kFenceReleaseSystem : 0);
     return blit_copy(s, (void*)gd, gs, bytes, fence);
@@ -3261,11 +3297,17 @@ int a_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
             RAD_TRY(a_memcpy_async((char*)dst + r * dpitch, (const char*)src + r * spitch, width, rs));
         return RAD_OK;
     }
-    const uint8_t fence = (ls != kDevLocal ? kFenceAcquireSystem : 0) |
-                          (ld != kDevLocal ? kFenceReleaseSystem : 0);
+    const bool aligned8 = (((uintptr_t)gd | (uintptr_t)gs | (uintptr_t)dpitch |
+                            (uintptr_t)spitch | (uintptr_t)width) & 7u) == 0;
+    const bool sys_d2h = rad_dev_chain_enabled() && s->chain_ok && stream_is_gfx12(s) &&
+                         ls == kDevLocal && ld == kHost && aligned8 &&
+                         width * height <= 65536;
+    const uint8_t fence = sys_d2h ? 0
+                                  : ((ls != kDevLocal ? kFenceAcquireSystem : 0) |
+                                     (ld != kDevLocal ? kFenceReleaseSystem : 0));
     set_next_fence(fence);
     const int rc = rad_aql_blit_copy2d((void*)gd, (uint64_t)dpitch, gs, (uint64_t)spitch,
-                                       (uint64_t)width, (uint64_t)height, s);
+                                       (uint64_t)width, (uint64_t)height, s, sys_d2h);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }
@@ -3344,10 +3386,14 @@ int a_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
                          (const void*)ranges);
         return RAD_E_UNSUPPORTED;
     }
-    set_next_fence((ls != kDevLocal || lr != kDevLocal ? kFenceAcquireSystem : 0) |
-                   (ld != kDevLocal ? kFenceReleaseSystem : 0));
+    const bool sys_h2d = rad_dev_chain_enabled() && s->chain_ok && stream_is_gfx12(s) &&
+                         ls == kHost && (n == 0 || lr == kHost) && ld == kDevLocal &&
+                         prefix <= 32768 && n <= 64;
+    set_next_fence(sys_h2d ? 0
+                           : ((ls != kDevLocal || lr != kDevLocal ? kFenceAcquireSystem : 0) |
+                              (ld != kDevLocal ? kFenceReleaseSystem : 0)));
     const int rc = rad_aql_blit_ranges((void*)gd, gs, (uint64_t)prefix, (const RadCopyRange*)gr,
-                                       n, s);
+                                       n, s, sys_h2d);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }

@@ -337,7 +337,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     if (pc) pc->set_drafter_floor(draft_refill_);
 
     /* A tree drafter (rad_drafter_tree): every trunk step verifies its proposals as trees. */
-    tree_ = cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK && prog.drafter_tree;
+    tree_ = cfg.n_spec > 0 && (prog.drafter.kind == RAD_DRAFT_BLOCK || prog.drafter.kind == RAD_DRAFT_SERIAL) && prog.drafter_tree;
     serial_shared_    = cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_SERIAL &&
                         prog.drafter_shared_kv;
     serial_rot_shift_ = serial_shared_ ? prog.drafter_pos_offset : 0;
@@ -814,8 +814,11 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
     /* A tree's parents travel with its tokens; a prefix of a tree is a tree (every parent
      * precedes its child), so the caps below keep them valid. */
     s.draft_tree = parents != nullptr;
-    if (parents)
+    if (parents) {
         for (int i = 0; i < n && i < RAD_SCHED_MAX_SPEC; ++i) s.draft_par[i] = parents[i];
+    } else {
+        for (int i = 0; i < n && i < RAD_SCHED_MAX_SPEC; ++i) s.draft_par[i] = i;
+    }
     s.req->draft_parent = parents ? s.draft_par : nullptr;
 
     /* The step issued ahead already verifies these: it was planned with the drafter's count and
@@ -1607,17 +1610,32 @@ int Scheduler::draft_ngram(SchedReq& s, int depth, int* match) const {
                               LookupGate::kLongMatch);
 }
 
-/* --draft-suffix: SuffixDecoding's chain for the sequence's committed history (suffix.h). */
-int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
-    if (match) *match = -1;
+static float suffix_min_expect() {
+    static const float v = []() {
+        const char* e = std::getenv("RADIANCE_SUFFIX_MIN_EXPECT");
+        if (!e || !*e) return 6.0f;
+        const float d = (float)std::strtod(e, nullptr);
+        return d >= 0.0f ? d : 6.0f;
+    }();
+    return v;
+}
+
+/* --draft-suffix: SuffixDecoding's chain for the sequence's committed history (suffix.h).
+ * Probes up to 2x draft_suffix_max (<= RAD_SCHED_MAX_SPEC) so callers know whether the verbatim
+ * run continues past the next verify step (lookahead), eliminating 1-token exit stalls. */
+int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match, float* expect) {
+    if (match)  *match = -1;
+    if (expect) *expect = 0.0f;
     if (!s.req) return 0;
     const Request& r = *s.req;
     const TokenSeq seq = history_of(r);
+    const int probe_max = std::min(std::max(cfg_.draft_suffix_max * 2, cfg_.draft_suffix_max),
+                                   (int)RAD_SCHED_MAX_SPEC);
     const SuffixIndex::Out o =
-        s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match,
-                            std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC),
+        s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match, probe_max,
                             cfg_.draft_suffix_min_score, out);
-    if (match && o.n > 0) *match = o.match;
+    if (match  && o.n > 0) *match  = o.match;
+    if (expect && o.n > 0) *expect = o.expect;
     return o.n;
 }
 
@@ -2697,7 +2715,7 @@ const RadBatch* Scheduler::step(int* status) {
     if (pc_) pc_->begin_step();
 
     plan_.reset();
-    plan_.spec_is_tree = tree_;
+    plan_.spec_is_tree = false;
     step_prefill_tok_ = 0;
     step_decode_tok_ = 0;
     mixed_target_prefill_planned_ = 0;
@@ -2985,12 +3003,21 @@ const RadBatch* Scheduler::step(int* status) {
             const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
             if (cfg_.draft_suffix && can_spec) {
                 int32_t buf[RAD_SCHED_MAX_SPEC];
-                const int np = suffix_propose(s, buf);
-                if (np > 0) {
-                    std::copy(buf, buf + np, s.draft);
-                    s.n_draft = np;
+                float exp_acc = 0.0f;
+                const int np = suffix_propose(s, buf, nullptr, &exp_acc);
+                const int smax = std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC);
+                const int use_n = std::min(np, smax);
+                const float min_exp = suffix_min_expect();
+                if ((use_n >= 4 && exp_acc >= min_exp) || (use_n >= 2 && s.n_draft <= 1)) {
+                    std::copy(buf, buf + use_n, s.draft);
+                    s.n_draft = use_n;
                     s.draft_tree = false;
                     suffix = true;
+                    /* Lookahead: keep suffix_hot (skipping MTP rounds 2..9 behind this step) ONLY
+                     * if the verbatim run continues past this verify window (+4 tokens). */
+                    s.suffix_hot = (np >= smax + 4 && exp_acc >= min_exp + 2.0f);
+                } else {
+                    s.suffix_hot = false;
                 }
             }
             if (suffix) ngram = true;
@@ -3157,6 +3184,7 @@ const RadBatch* Scheduler::step(int* status) {
         /* A tree drafter's parents, unless prompt lookup replaced its proposal with a chain. */
         e.draft_parent = (!prefill && s.draft_tree && !e.ngram) ? s.draft_par : nullptr;
         r.draft_parent = e.n_spec ? e.draft_parent : nullptr;
+        if (tree_ && e.draft_parent && e.n_spec > 0) plan_.spec_is_tree = true;
         e.produces_token = (r.n_computed + want >= target);
         /* The snapshot a hit resumes from, consumed once: the state is in the slot for the whole
          * sequence after this, and restoring it again on a later chunk would rewind it. */
@@ -3684,7 +3712,7 @@ void Scheduler::draft_cycle() {
 }
 
 /* ------------------------------------------------------------------ the next step */
-void Scheduler::expect_draft(uint64_t id, int n) {
+void Scheduler::expect_draft(uint64_t id, int n, bool is_tree) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return;
@@ -3697,6 +3725,7 @@ void Scheduler::expect_draft(uint64_t id, int n) {
         if (n > cap) n = cap;
     }
     s.draft_next = n > 0 ? n : 0;
+    s.draft_next_tree = is_tree && s.draft_next > 0;
 }
 
 const RadBatch* Scheduler::step_next() {
@@ -3705,7 +3734,7 @@ const RadBatch* Scheduler::step_next() {
     if (!b)
         for (const StepEntry& e : plan_.e)
             if (e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot])
-                reqs_[(size_t)e.slot]->draft_next = 0;
+                { reqs_[(size_t)e.slot]->draft_next = 0; reqs_[(size_t)e.slot]->draft_next_tree = false; }
     return b;
 }
 
@@ -3770,7 +3799,7 @@ const RadBatch* Scheduler::step_next_locked() {
     }
 
     plan_next_.reset();
-    plan_next_.spec_is_tree = tree_;
+    plan_next_.spec_is_tree = false;
     for (const StepEntry& e : plan_.e) {
         if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
         SchedReq& s = *reqs_[(size_t)e.slot];
@@ -3816,7 +3845,8 @@ const RadBatch* Scheduler::step_next_locked() {
         n.conv_cursor    = s.conv_cursor;
         n.draft          = s.draft;    /* published before this step commits (set_draft) */
         /* And the tree drafter's parents, which the card verifies by (ADV_BTAKE took them). */
-        n.draft_parent   = tree_ ? s.draft_par : nullptr;
+        n.draft_parent   = (tree_ && s.draft_next_tree) ? s.draft_par : nullptr;
+        if (tree_ && s.draft_next_tree && d > 0) plan_next_.spec_is_tree = true;
         n.n_draft        = d;
         n.is_prefill     = false;
         n.produces_token = true;
@@ -3862,11 +3892,14 @@ void Scheduler::promote_next() {
         s.entry      = (int32_t)i;
         s.entry_next = -1;
         s.draft_next = 0;
+        s.draft_next_tree = false;
         s.sched_tokens = plan_.e[i].n_tokens;
+        const int32_t* dp = (tree_ && s.draft_tree && plan_.e[i].n_spec) ? s.draft_par : nullptr;
+        plan_.e[i].draft_parent = dp;
         if (s.req) {
             s.req->n_draft = plan_.e[i].n_spec;
             s.req->draft = s.draft;
-            s.req->draft_parent = tree_ && plan_.e[i].n_spec ? s.draft_par : nullptr;
+            s.req->draft_parent = dp;
         }
     }
     ++m_.steps_decode;
@@ -3887,6 +3920,37 @@ void Scheduler::promote_next() {
 }
 
 /* ------------------------------------------------------------------ commit */
+void Scheduler::early_push_prefill(const int32_t* rows, int32_t n_rows,
+                                   const int32_t* first_row, int n_seq,
+                                   std::vector<uint8_t>* early_pushed,
+                                   std::vector<uint8_t>* early_overflow) {
+    if (!rows || n_rows <= 0 || !first_row || !early_pushed || !early_overflow) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!step_open_ || n_seq != (int)plan_.e.size()) return;
+    const int64_t pushed_ns = server::sink_now_ns();
+    const int64_t now_us    = mono_us();
+    early_pushed->assign((size_t)n_seq, 0);
+    early_overflow->assign((size_t)n_seq, 0);
+    for (int i = 0; i < n_seq; ++i) {
+        const StepEntry& e = plan_.e[(size_t)i];
+        if (!e.is_prefill || !e.produces_token || e.n_spec != 0) continue;
+        const int32_t fr = first_row[i];
+        if (fr < 0 || fr >= n_rows) continue;
+        SchedReq& s = *reqs_[(size_t)e.slot];
+        Request& r = *s.req;
+        if (r.state != ReqState::Running || r.embed || r.sp.n_probs >= 0) continue;
+        if (r.n_computed + e.n_tokens < (int64_t)r.prompt.size()) continue;
+        if (server::sink_cancelled(r.sink)) continue;
+        if (!s.first_tok_us) s.first_tok_us = now_us;
+        server::sink_prompt_progress(r.sink, r.n_computed + e.n_tokens,
+                                     (int32_t)r.prompt.size(), r.n_cached);
+        server::sink_prompt_stats(r.sink, (int32_t)r.prompt.size(), r.n_cached);
+        const bool ok = server::sink_push(r.sink, rows[fr], nullptr, pushed_ns);
+        (*early_pushed)[(size_t)i]   = 1;
+        (*early_overflow)[(size_t)i] = ok ? 0 : 1;
+    }
+}
+
 /* This may run while the card still runs the drafter's passes behind the step (Engine::StepOut::
  * early). It therefore issues no device work and allocates nothing: what it releases (KV blocks,
  * StepSlot cards, prefix-cache publications) may still be read by those passes, and is reused only
@@ -3968,18 +4032,21 @@ int Scheduler::commit(StepResult& res) {
             }
         }
 
+        const bool was_early = res.early_pushed && res.early_pushed[i] != 0;
         if (e.is_prefill) {
             r.n_computed += e.n_tokens;
             /* The chunk is committed: a window group returns its blocks below the window now,
              * not at this sequence's next ensure(), which may be steps away. */
             kv_->trim_window(r.id, r.n_computed);
             step_prefill_tok_ += e.n_tokens;
-            server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(),
-                                         r.n_cached);
+            if (!was_early)
+                server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(),
+                                             r.n_cached);
             /* Once, when the prompt is fully placed: the usage block's admission accounting.
              * `n_cached` is what the prefix cache supplied. */
             if (r.n_computed >= (int64_t)r.prompt.size()) {
-                server::sink_prompt_stats(r.sink, (int32_t)r.prompt.size(), r.n_cached);
+                if (!was_early)
+                    server::sink_prompt_stats(r.sink, (int32_t)r.prompt.size(), r.n_cached);
                 /* From here a decode step reads the ring, and the engine checks the resolve's
                  * overflow. */
                 last_prefill_ids_.push_back(r.id);
@@ -3994,11 +4061,15 @@ int Scheduler::commit(StepResult& res) {
             } else if (e.produces_token && res.token) {
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
                 r.output.push_back(res.token[i]);
-                const TokenLogprobs* lp =
-                    res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
-                        ? &res.lp[res.first_row[i]] : nullptr;
-                if (lp && lp->token < 0) lp_failed = true;
-                else overflowed = !server::sink_push(r.sink, res.token[i], lp, pushed_ns);
+                if (was_early) {
+                    if (res.early_overflow && res.early_overflow[i]) overflowed = true;
+                } else {
+                    const TokenLogprobs* lp =
+                        res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
+                            ? &res.lp[res.first_row[i]] : nullptr;
+                    if (lp && lp->token < 0) lp_failed = true;
+                    else overflowed = !server::sink_push(r.sink, res.token[i], lp, pushed_ns);
+                }
                 /* The conv window absorbed this chunk; the cursor advances one committed
                  * position, as in decode. */
                 s.conv_cursor = (int32_t)((s.conv_cursor + 1) % (W ? W : 1));
@@ -4102,6 +4173,9 @@ int Scheduler::commit(StepResult& res) {
                     ++m_.suffix_steps;
                     m_.suffix_rows += e.n_spec;
                     m_.suffix_accepted += a;
+                    s.suffix_streak = (a >= 6) ? (s.suffix_streak + 1) : 0;
+                } else {
+                    s.suffix_streak = 0;
                 }
                 /* --draft-min-accept: the block drafter's steps only; a prompt-lookup or suffix
                  * proposal is accepted on different text by a different rule. */
@@ -4149,7 +4223,10 @@ int Scheduler::commit(StepResult& res) {
         /* --draft-suffix: does the history now end in a pattern that recurred? (step_next_locked) */
         if (cfg_.draft_suffix && e.produces_token && r.state == ReqState::Running) {
             int32_t buf[RAD_SCHED_MAX_SPEC];
-            s.suffix_hot = r.may_speculate && suffix_propose(s, buf) > 0;
+            float exp_acc = 0.0f;
+            const int np = r.may_speculate ? suffix_propose(s, buf, nullptr, &exp_acc) : 0;
+            const int smax = std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC);
+            s.suffix_hot = np >= smax + 3 && exp_acc >= suffix_min_expect() + 2.0f;
         } else {
             s.suffix_hot = false;
         }
@@ -4500,6 +4577,46 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
         if (want > 0 && *rounds > want) *rounds = want;
     }
 
+    /* Cap rounds to the largest remaining draft budget across active max_tokens-bounded
+     * sequences. Each producing sequence commits at least 1 token in the in-flight step
+     * (vstart - prompt.size() + 2 output tokens total), and the next verify step always emits
+     * 1 bonus token beyond its drafts, so at most (rem_max - 1) drafts can ever be emitted. */
+    if (may_draft) {
+        int64_t need_max = 0;
+        bool any_unbounded = false;
+        bool any_eligible = false;
+        for (const StepEntry& e : plan_.e) {
+            if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+            SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req || s.req->state != ReqState::Running || !s.running || !s.req->may_speculate)
+                continue;
+            const Request& r = *s.req;
+            if (kv_->has_runtime_window(r.id)) continue;
+            any_eligible = true;
+            if (r.max_tokens <= 0 || r.media) { any_unbounded = true; break; }
+            const int64_t vstart = (int64_t)e.ctx_len + e.n_tokens - 1 - e.n_spec;
+            const int64_t min_out = vstart - (int64_t)r.prompt.size() + 2;
+            const int64_t rem_max = (int64_t)r.max_tokens - min_out;
+            if (rem_max > 1 && rem_max - 1 > need_max) need_max = rem_max - 1;
+        }
+        if (any_eligible && !any_unbounded) {
+            if (need_max <= 0) may_draft = false;
+            else if (*rounds > need_max) *rounds = (int)need_max;
+        }
+    }
+    if (may_draft && cfg_.draft_suffix && *rounds > 1) {
+        bool any_prod = false, all_hot = true;
+        for (const StepEntry& e : plan_.e) {
+            if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+            const SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req || s.req->state != ReqState::Running || !s.running || !s.req->may_speculate)
+                continue;
+            any_prod = true;
+            if (!e.suffix || !s.suffix_hot || s.suffix_streak < 1) { all_hot = false; break; }
+        }
+        if (any_prod && all_hot) *rounds = 1;
+    }
+
     int n_draft_rows = 0;
     int64_t cu = 0;                     /* this entry's first token in the step just run */
     for (size_t i = 0; i < plan_.e.size(); ++i) {
@@ -4525,6 +4642,10 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
          * rewrites slots KVManager::rollback cannot unwind), so a rejected draft would only warn
          * and waste the draft compute. This is the gate kv.cpp's rollback comment states. */
         bool can_draft = may_draft && e.produces_token && draft_spec_eligible(r);
+        if (can_draft && r.max_tokens > 0 && !r.media) {
+            const int64_t rem_max = (int64_t)r.max_tokens - (vstart - (int64_t)r.prompt.size() + 2);
+            if (rem_max <= 1) can_draft = false;
+        }
 
         /* Lookahead KV: round k writes the head's K and V at head + k - 1, past the committed end,
          * so blocks must exist up to the furthest head acceptance could leave. The next verify
@@ -4661,6 +4782,55 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
  * counted; redoing them next step costs one head pass over a few tokens. A history-only row is
  * exact up to where its history reached: n_computed if it covered the verified positions, its
  * host-known end otherwise. */
+int64_t Scheduler::serial_base_pos(int draft_idx) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const SerialSeq& m : serial_)
+        if (m.draft_idx == draft_idx) return m.base_pos;
+    return -1;
+}
+
+const RadBatch* Scheduler::serial_tree_batch(int round, int step, int32_t ctx_len,
+                                             const int32_t* toks, const int32_t* pos,
+                                             const int32_t* par, const int32_t* carry,
+                                             int n_nodes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (round < 2 || n_nodes <= 0 || !toks || !pos || !par || !carry || serial_.empty())
+        return nullptr;
+    const SerialSeq* mp = nullptr;
+    for (const SerialSeq& m : serial_)
+        if (m.draft_idx == 0) { mp = &m; break; }
+    if (!mp) return nullptr;
+    const Request* rq = serial_req(*mp);
+    if (!rq) return nullptr;
+
+    serial_plan_.reset();
+    serial_plan_.phase        = RAD_PHASE_DECODE;
+    serial_plan_.n_spec       = cfg_.n_spec > 0 ? cfg_.n_spec : 0;
+    serial_plan_.draft_pass   = round;
+    serial_plan_.tok_shift    = 1;
+    serial_plan_.spec_is_tree = true;
+
+    StepEntry e;
+    e.req            = rq;
+    e.seq            = mp->seq;
+    e.slot           = mp->slot;
+    e.card           = mp->card;
+    e.n_tokens       = n_nodes;
+    e.ctx_len        = ctx_len;
+    e.n_spec         = 0;
+    e.n_accepted     = 1;
+    e.conv_cursor    = 0;
+    e.is_prefill     = false;
+    e.produces_token = true;
+    e.tree_toks      = toks;
+    e.tree_pos       = pos;
+    e.tree_par       = par;
+    e.tree_carry     = carry;
+    serial_plan_.e.push_back(e);
+    serial_plan_.n_tok = n_nodes;
+    return builder_.build(serial_plan_, *kv_, step);
+}
+
 void Scheduler::serial_end(int rounds_done) {
     std::lock_guard<std::mutex> lk(mu_);
     for (const SerialSeq& m : serial_) {

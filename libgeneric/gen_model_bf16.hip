@@ -75,7 +75,7 @@ __global__ __launch_bounds__(kThreads) void embed_lookup_kernel(
 // software form in r4d_fp8_wmma.h), the scale product rounds once in f32, and f32_to_bf16 rounds
 // to nearest even. An id outside [0, n_vocab) after the offset writes a zero row.
 template <uint32_t V, bool Q>
-__global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
+__device__ __forceinline__ void embed_lookup_q_body(
     const int32_t* __restrict__ tok, const void* __restrict__ wte, const void* __restrict__ sc,
     uint32_t sc_f32, uint32_t sc_row, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd,
     int32_t n_vocab, int32_t vocab_off, uint32_t x_ld) {
@@ -116,6 +116,24 @@ __global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
     } else {
         dst[0] = f32_to_bf16(v[0] * s);
     }
+}
+
+template <uint32_t V, bool Q>
+__global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
+    const int32_t* __restrict__ tok, const void* __restrict__ wte, const void* __restrict__ sc,
+    uint32_t sc_f32, uint32_t sc_row, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd,
+    int32_t n_vocab, int32_t vocab_off, uint32_t x_ld) {
+    embed_lookup_q_body<V, Q>(tok, wte, sc, sc_f32, sc_row, x, M, n_embd, n_vocab, vocab_off, x_ld);
+}
+
+template <uint32_t V, bool Q>
+__global__ __launch_bounds__(kThreads) void r4dchain_embed_lookup_q(
+    const int32_t* __restrict__ tok, const void* __restrict__ wte, const void* __restrict__ sc,
+    uint32_t sc_f32, uint32_t sc_row, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd,
+    int32_t n_vocab, int32_t vocab_off, uint32_t x_ld) {
+    gen_chain_wait();
+    embed_lookup_q_body<V, Q>(tok, wte, sc, sc_f32, sc_row, x, M, n_embd, n_vocab, vocab_off, x_ld);
+    gen_chain_done();
 }
 
 // ---------------------------------------------------------------------------- gather_rows
@@ -649,13 +667,17 @@ static int embed_lookup_bf16_emit(long tok, long wte, long x, int M, int n_embd,
 
 static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, const void* sc,
                                bool sc_f32, bool sc_row, uint16_t* x, long long M, int n_embd,
-                               int n_vocab, int vocab_off, long long x_ld, RadStream stream) {
+                               int n_vocab, int vocab_off, long long x_ld, RadStream stream,
+                               bool chain = false) {
     const bool quad = n_embd % 4 == 0 && x_ld % 4 == 0 && gen_aligned(x, 8) &&
                       gen_aligned(wte, q ? 4 : 8);
     const uint64_t threads = (uint64_t)M * (uint64_t)(quad ? n_embd / 4 : n_embd);
     const dim3 grid((uint32_t)((threads + kThreads - 1) / kThreads));
-    auto* kern = quad ? (q ? embed_lookup_q_kernel<4, true> : embed_lookup_q_kernel<4, false>)
-                      : (q ? embed_lookup_q_kernel<1, true> : embed_lookup_q_kernel<1, false>);
+    auto* kern = chain
+        ? (quad ? (q ? r4dchain_embed_lookup_q<4, true> : r4dchain_embed_lookup_q<4, false>)
+                : (q ? r4dchain_embed_lookup_q<1, true> : r4dchain_embed_lookup_q<1, false>))
+        : (quad ? (q ? embed_lookup_q_kernel<4, true> : embed_lookup_q_kernel<4, false>)
+                : (q ? embed_lookup_q_kernel<1, true> : embed_lookup_q_kernel<1, false>));
     return emit_rc(gen_emit(stream, kern, grid, dim3(kThreads), 0, tok, wte, sc,
                             (uint32_t)(sc_f32 ? 1u : 0u), (uint32_t)(sc_row ? 1u : 0u), x,
                             (uint32_t)M, (uint32_t)n_embd, (int32_t)n_vocab, (int32_t)vocab_off,
@@ -1009,10 +1031,11 @@ extern "C" int gen_rad_embed_lookup_q(const RadArgs* a, RadStream stream) {
     const bool sc_row = sc && n_vocab > 1 && gen_numel(sc) == n_vocab;
     if (sc && gen_numel(sc) > 1 && !sc_row) return GEN_NO(RAD_E_SHAPE);
     if (sc_row && !gen_contig(sc)) return GEN_NO(RAD_E_STRIDE);
+    const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 1024;
     return embed_lookup_q_emit((const int32_t*)gen_addr(tok), (const void*)gen_addr(wte), q,
                                sc ? (const void*)gen_addr(sc) : nullptr,
                                sc && sc->dtype == RAD_F32, sc_row, (uint16_t*)gen_addr(x), M,
-                               (int)n_embd, (int)n_vocab, (int)voff, x_ld, stream) == 0
+                               (int)n_embd, (int)n_vocab, (int)voff, x_ld, stream, ch) == 0
                ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -1103,6 +1126,42 @@ static inline bool cast_dt_ok(uint32_t dt) {
            dt == RAD_I64 || dt == RAD_U8 || dt == RAD_I8;
 }
 
+__device__ __forceinline__ void copy2d_bytes_body(
+    const unsigned char* __restrict__ src, unsigned char* __restrict__ dst,
+    long long x_ld_b, long long y_ld_b, long long row_b, long long M, int vec16) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    if (vec16) {
+        const long long row16 = row_b >> 4;
+        const long long total16 = M * row16;
+        for (long long i = tid; i < total16; i += stride) {
+            const long long r = i / row16;
+            const long long c = i - r * row16;
+            const int4* sp = (const int4*)(src + r * x_ld_b);
+            int4* dp = (int4*)(dst + r * y_ld_b);
+            dp[c] = sp[c];
+        }
+    } else {
+        const long long row2 = row_b >> 1;
+        const long long total2 = M * row2;
+        for (long long i = tid; i < total2; i += stride) {
+            const long long r = i / row2;
+            const long long c = i - r * row2;
+            const uint16_t* sp = (const uint16_t*)(src + r * x_ld_b);
+            uint16_t* dp = (uint16_t*)(dst + r * y_ld_b);
+            dp[c] = sp[c];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void r4dchain_copy2d_bytes(
+    const unsigned char* __restrict__ src, unsigned char* __restrict__ dst,
+    long long x_ld_b, long long y_ld_b, long long row_b, long long M, int vec16) {
+    gen_chain_wait();
+    copy2d_bytes_body(src, dst, x_ld_b, y_ld_b, row_b, M, vec16);
+    gen_chain_done();
+}
+
 extern "C" int gen_rad_cast(const RadArgs* a, RadStream s) {
     const RadTensor* x = gen_opt(a, CS_X), *y = gen_opt(a, CS_Y);
     if (!x || !y) return GEN_NO(RAD_E_INVAL);
@@ -1145,9 +1204,26 @@ extern "C" int gen_rad_cast(const RadArgs* a, RadStream s) {
     }
     if (M <= 0 || Mx < M) return GEN_NO(RAD_E_SHAPE);
     if (x->dtype == y->dtype && (x->dtype == RAD_BF16 || x->dtype == RAD_F32 || x->dtype == RAD_I32)) {
-        const size_t es = x->dtype == RAD_BF16 ? 2u : 4u;
-        return hipMemcpy2DAsync(gen_wp(y), (size_t)y_ld * es, gen_p(x), (size_t)x_ld * es,
-                                (size_t)n * es, (size_t)M, hipMemcpyDeviceToDevice,
+        const long long es = x->dtype == RAD_BF16 ? 2LL : 4LL;
+        const long long row_b = n * es;
+        const long long x_ld_b = x_ld * es;
+        const long long y_ld_b = y_ld * es;
+        if (gen_geti_or(a, "chain", 0) != 0 && M * row_b <= 1048576LL) {
+            const long xa = gen_addr(x), ya = gen_addr(y);
+            const int vec16 = ((xa & 15) == 0 && (ya & 15) == 0 && (row_b & 15) == 0 &&
+                               (x_ld_b & 15) == 0 && (y_ld_b & 15) == 0) ? 1 : 0;
+            const long long elems = vec16 ? (M * (row_b >> 4)) : (M * (row_b >> 1));
+            int nb = (int)((elems + 255) / 256);
+            if (nb < 1) nb = 1;
+            if (nb > 64) nb = 64;
+            const int rc = GEN_EMIT(s, r4dchain_copy2d_bytes, dim3(nb), dim3(256), 0,
+                                    (const unsigned char*)xa, (unsigned char*)ya,
+                                    x_ld_b, y_ld_b, row_b, M, vec16);
+            if (rc != RAD_OK) return rc;
+            return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+        }
+        return hipMemcpy2DAsync(gen_wp(y), (size_t)y_ld_b, gen_p(x), (size_t)x_ld_b,
+                                (size_t)row_b, (size_t)M, hipMemcpyDeviceToDevice,
                                 (hipStream_t)s) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
     return gen_emit(s, cast_generic_kernel, dim3((uint32_t)M), dim3(kThreads), 0,

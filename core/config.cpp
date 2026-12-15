@@ -1241,11 +1241,16 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::draft_depth_adaptive, "adaptive", "fixed", "fixed or adaptive"),
         opt_int_z("--draft-depth-max", "N", "--draft-depth adaptive: the deepest chain (default 0 =\nnum-speculative-tokens)",
                 &Config::draft_depth_max, 0, 16, "auto"),
+        opt_int_z("--draft-depth-max-greedy", "N", "--draft-depth adaptive: deepest chain for greedy (T=0) rows\n(default 0 = same as --draft-depth-max)",
+                &Config::draft_depth_max_greedy, 0, 16, "auto"),
         opt_int("--draft-depth-min", "N", "--draft-depth adaptive: rounds that always run (default 1)",
                 &Config::draft_depth_min, 1, 16),
         opt_prob("--draft-depth-stop", "P",
                 "--draft-depth adaptive: the chain goes on while its confidence\nis at least P (default 0.85)",
                 &Config::draft_depth_stop, "a probability"),
+        opt_prob("--draft-depth-stop-greedy", "P",
+                "--draft-depth adaptive: stop threshold for greedy (T=0) rows\n(default 0.75)",
+                &Config::draft_depth_stop_greedy, "a probability"),
         opt_int("--draft-depth-lag", "K",
                 "--draft-depth adaptive: rounds the decision trails the chain,\n"
                 "0 or 1 (default 1: the host decides while the next round runs)", &Config::draft_depth_lag, 0, 1),
@@ -1307,15 +1312,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "cut the suffix chain where its path score (the product of the\n"
                 "follower frequencies along it, SuffixDecoding's D) falls under D\n(default 0.3)",
                 &Config::draft_suffix_min_score, "a number"),
-        opt_custom("--draft-model", "PATH", "NOT IMPLEMENTED -- merge the drafter at convert time",
-                [](const char*, const char*, Config*, ParseCtx*) {
-                    RAD_ERR("--draft-model is not implemented. This engine loads its drafter from the "
-                            "model container, not from a second one: merge it at conversion time with "
-                            "`rad-convert --draft-model DIR` and pass the container to --model. "
-                            "An MTP head that ships inside the target checkpoint needs neither flag.");
-                    return false;
-                },
-                [](const Config&) { return std::string("not implemented (the container's own drafter)"); }),
+        opt_str("--draft-head-vocab", "SPEC",
+                "2-bit MTP draft-head shortlist spec (e.g. \"81920,65536\" or \"bal:98304\")",
+                &Config::draft_head_vocab, "full"),
+        opt_str("--draft-model", "PATH",
+                "draft sidecar (.rad) written by rad-sidecar --draft-dir",
+                &Config::draft_model, "container"),
 
         opt_str("--host", "ADDR", "listen address", &Config::host),
         opt_int("--port", "N", "listen port", &Config::port, 0, 65535),

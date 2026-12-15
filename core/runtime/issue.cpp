@@ -453,6 +453,7 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
                                           operand));
         }
     }
+    if (t.full || !t.pend.empty()) --wtab_dirty_;
     t.full = false;
     t.pend.clear();
     if (wt_time) {
@@ -493,8 +494,15 @@ void Ctx::sync_residency() {
             WeightTable& t = wtabs_[(size_t)wmemb_[(size_t)m].slot];
             /* Unissued or already-full tables resolve every entry at their next issue. */
             if (!t.checked || t.full) continue;
-            if ((int64_t)t.pend.size() >= t.n) { t.full = true; t.pend.clear(); continue; }
+            const bool was_dirty = !t.pend.empty();
+            if ((int64_t)t.pend.size() >= t.n) {
+                t.full = true;
+                t.pend.clear();
+                if (!was_dirty) ++wtab_dirty_;
+                continue;
+            }
             t.pend.push_back(wmemb_[(size_t)m].entry);
+            if (!was_dirty) ++wtab_dirty_;
         }
     }
     residency_->clear_changes();
@@ -528,6 +536,7 @@ void Ctx::free_weight_tables() {
     }
     wtabs_.clear();
     wtab_of_.clear();
+    wtab_dirty_ = 0;
     if (wtab_host_) rad_dev_free(wtab_host_, RAD_MEM_HOST_PINNED);
     if (wtab_dev_)  rad_dev_free(wtab_dev_,  RAD_MEM_DEVICE);
     wtab_host_ = wtab_dev_ = nullptr;
@@ -1312,7 +1321,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
 
     if (dom == RAD_DOMAIN_HOST) {
         rad_dev_host_wrote();
-    } else if (touches_host) {
+    } else if (touches_host && host_op_count_.load(std::memory_order_relaxed) > 0) {
         const int l = lane_;
         if (!host_touch_ev_[l]) {
             const int ec = rad_event_create(&host_touch_ev_[l]);
@@ -1633,6 +1642,9 @@ int             rad_slot(RadCtx* c)       { return c ? static_cast<rad::Ctx*>(c)
 int             rad_world_size(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->world_size() : 1; }
 int             rad_ctx_wgp_count(RadCtx* c) {
     return c ? static_cast<rad::Ctx*>(c)->wgp_count() : 32;
+}
+int             rad_ctx_op_domain(RadCtx* c, rad_op op) {
+    return c ? static_cast<rad::Ctx*>(c)->op_domain(op) : RAD_E_INVAL;
 }
 RadStream       rad_stream(RadCtx* c)     { return c ? static_cast<rad::Ctx*>(c)->stream() : nullptr; }
 
