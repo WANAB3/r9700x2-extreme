@@ -1,0 +1,72 @@
+# Radiance 2.9.0 (mod/r9700-extreme) — Strictly-Lossless 2x Radeon AI PRO R9700 Config
+# Target hardware: 2x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM x 2, TP=2)
+#                  + 128 GiB DDR5-5600 + PCIe Gen5 NVMe (for 103 GiB disk Engram table)
+# Target model:    DeepSeek-V4.1-Flash-1214 Uncensored (Unsloth UD-IQ1_S + Piecrust rank-2
+#                  + compact IQ3_XXS/Q5_K DSpark, ~233 GB total)
+#
+# Lossless invariants:
+#   - tp-wire: exact            (exact FP32-accumulated 2-rank all-reduce, no wire quantization)
+#   - kv-cache-dtype: bf16      (unquantized BF16 KV cache)
+#   - exact-integer BF16 WMMA   (0.5 BF16 ULP, 742,590/742,590 PASS in r4d_ggml_wmma_device_test)
+#   - RADIANCE_DS41_CHAIN=1     (default ON, 97.6% AQL chained; 5/5 bit-identical SHA-256 vs =0)
+#   - dspark-walk: on           (exact speculative verification + adaptive K=0..5 cutoff tau=0.720;
+#                                set RADIANCE_DSPARK_CUTOFF=0 to disable adaptive cutoff)
+#
+# Verified B=1 throughput (2x R9700, TP=2, Wave 4 final + calm mover):
+#   - Prod20 mean (T=0.6, top_p=0.95, 5 tasks x 4 seeds): 99.33 tok/s DEC (median 94.70, seed=101 avg 103.83;
+#                                                          edit 121.57 / math 112.04 [peak 128.3] / jp 95.22 / code 86.86 / prose 80.94)
+#   - Prod5 (T=0.6, top_p=0.95, 256 tok):                 96.83 tok/s DEC (27.6 ms/step; code 115.96 / edit 94.71 / math 87.72 / jp 85.92 / prose 68.97)
+#   - Greedy (T=0.0, 256 tok):                            93.53 tok/s DEC (30.3 ms/step, +39.0% vs v2.9.0 baseline 67.29)
+#   - Prefill 16K (18,578 tok):                           1,296.5 tok/s (14.33 s)
+#
+# Usage:
+#   export RADIANCE_API_KEY="your-secret-key"
+#   export HIP_VISIBLE_DEVICES=0,1
+#   export RADIANCE_HOME="$PWD/build/radiance_home"
+#   # Calm heat-mover & step-trim tuning (cuts PCIe mover DMA -56%, keeps ~87.8% routed hits):
+#   export RADIANCE_DS41_STEP_TRIM=5
+#   export RADIANCE_HEAT_PROFILE_PRIOR=32
+#   export RADIANCE_PLACE_SHADOW=4
+#   export RADIANCE_HEAT_MOVES=4
+#   export RADIANCE_HEAT_HYST=2.20
+#   export RADIANCE_HEAT_MIN_GAIN=4.00
+#   export RADIANCE_HEAT_DECAY=0.992
+#   ./build/bin/radiance --config configs/r9700-x2-ds41-uncensored-lossless.yaml
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  api-key-env: RADIANCE_API_KEY
+
+memory:
+  gpu-headroom-mib: 4
+  queue-reserve: 2
+
+models:
+  ds41-1214-uncensored:
+    aliases:
+      - deepseek-v4.1-flash-1214-uncensored
+      - deepseek-v4.1-flash
+    model: /path/to/ds41-1214-iq1s-uncensored-dspark-iq3.rad
+    tp: 2
+    tp-wire: exact
+    kv-cache-dtype: bf16
+    placement: expert_tiered
+    # Replicate token_embd.weight in pinned host RAM (0 extra VRAM, eliminates op_embed_ar)
+    embedding-placement: ram
+    # Keep the 103 GiB IQ4_NL Engram table on NVMe (read via O_DIRECT + io_uring + AVX-512 parallel gather)
+    ngram-placement: disk
+    # Size host-pool-mib to fit non-resident routed experts + copyless resident mirrors in 128 GiB DDR5
+    host-pool-mib: 98000
+    copyless-residents: true
+    # Optional: pass a TP=2 hot-expert profile generated from your workload for faster warmup
+    # expert-profile: /path/to/ds41-profile-tp2.json
+    # Single-stream B=1 peak decode throughput:
+    max-num-seqs: 1
+    max-model-len: 32768
+    # Keep small batch cap (128) to maximize resident expert slab slots on 2x 32 GiB VRAM
+    max-num-batched-tokens: 128
+    num-speculative-tokens: 5
+    dspark-walk: on
+    temp: 0.6
+    top-p: 0.95

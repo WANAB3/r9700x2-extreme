@@ -2,9 +2,9 @@
 
 [English](README.md) | 日本語
 
-**2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** および **1× R9700（`TP=1`）AVX-512 ハイブリッド MoE** 上で **Qwen3.8-Flash-Next IQR-V4（113.32 GiB）** のシングルストリーム投機的デコードを**完全無劣化**のまま極限まで高速化する最適化フォークです。デフォルト（`Lv 0`）は 100% 完全無劣化を維持しつつ、軽微な品質緩和を許容できる用途向けに任意のスピードプリセット（`Lv 1` / `Lv 2`）も備えています。
+**2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** および **1× R9700（`TP=1`）AVX-512 ハイブリッド MoE** 上で、**DeepSeek-V4.1-Flash-1214（UD-IQ1_S + DSpark, 233 GB）** および **Qwen3.8-Flash-Next IQR-V4（113.32 GiB）** のシングルストリーム投機的デコードを**完全無劣化**のまま極限まで高速化する最適化フォークです。Flash-Next 向けにはデフォルト（`Lv 0`）を 100% 完全無劣化に維持しつつ、軽微な品質緩和を許容できる用途向けの任意スピードプリセット（`Lv 1` / `Lv 2`）も備えています。
 
-**[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)**（`v2.4.0` + `v2.4.1` kvstream 修正）をベースとしており、**Apache License 2.0**（[`LICENSE`](LICENSE), [`NOTICE`](NOTICE)）の下で配布されています。Radiance の一般的なドキュメントや他モデル・他 GPU 向け情報については、上流リポジトリまたは [`docs/`](docs/) を参照してください。
+**[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)**（`v2.9.0`）をベースとしており、**Apache License 2.0**（[`LICENSE`](LICENSE), [`NOTICE`](NOTICE)）の下で配布されています。Radiance の一般的なドキュメントや他モデル・他 GPU 向け情報については、上流リポジトリまたは [`docs/`](docs/) を参照してください。
 
 ## ベンチマーク
 
@@ -20,6 +20,20 @@
 | Stock IQR-V4 からの品質劣化 | 基準 | **0.00%**（`5/5` Greedy SHA-256 ビット完全一致） | 完全無劣化 |
 
 ラウンド別の検証ログ・Roofline 物理限界解析・却下した実験の一覧は [`docs/R9700_BENCHMARKS.md`](docs/R9700_BENCHMARKS.md) を参照してください。
+
+> **`v2.9.0` + `advance.hip` Flash-Next 検証結果**（`v2.9.0` ベースライン `343.96 / 338.98 / 576.61 tok/s` に対し **`9/9` SHA-256 ビット完全一致**）: 標準有効の Greedy シリアル MTP H2D スキップにより Greedy **`344.28 tok/s`**（`489.35 / 287.34 / 256.15`）、Prod 6-seed **`339.56 tok/s`**（`477.95 / 276.32 / 264.41`）、Edit **`577.25 tok/s`**（`590.23 / 564.26`）を達成。オプトインの `RADIANCE_AHEAD_SAMPLE=1` では GPU 側 `ADV_SAMPLE_PREP` + `StepBurstRec` チェーニングが `1,117` ステップ実動し、`9/9` SHA-256 完全一致を確認済みです。
+
+### DeepSeek-V4.1-Flash-1214（2× R9700, TP=2, 完全無劣化）
+
+2× Radeon AI PRO R9700（`COMPUTE` DPM、無低電圧、VRAM 64 GiB）· Ryzen 9 9950X3D · 128 GiB DDR5-5600 · PCIe Gen5 x8/x8 · Gen5 NVMe（103 GiB ディスク Engram）· `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `placement=expert_tiered`, `copyless-residents=true`, `dspark-walk=on`（`UD-IQ1_S` + Piecrust rank-2 + コンパクト `IQ3_XXS`/`Q5_K` DSpark、計 233 GB）。
+
+| ワークロード | `v2.9.0` クリーン基準（`4a29f624`） | `r9700x2-extreme` Wave 4 最終（`cc252b4a`） | 向上幅 |
+|---|---:|---:|---:|
+| Prod20 平均（`T=0.6, p=0.95`, 5 タスク × 4 シード） | — | **`99.33 tok/s`**（中央値 `94.70`、`seed=101` 平均 **`103.83`**；edit `121.57` / math `112.04` [最大 `128.3`] / jp `95.22` / code `86.86` / prose `80.94`） | — |
+| Prod5（`T=0.6, p=0.95`, 256 tok） | `72.46 tok/s`（`39.4 ms/step`） | **`96.83 tok/s`**（`27.6 ms/step`；code `115.96` / edit `94.71` / math `87.72` / jp `85.92` / prose `68.97`） | **`+24.37 tok/s` (+33.6%)** |
+| Greedy（`T=0.0`, 256 tok） | `67.29 tok/s`（`42.8 ms/step`） | **`93.53 tok/s`**（`30.3 ms/step`；edit `93.25` / code `90.85` / jp `88.07` / math `85.97` / prose `68.82`） | **`+26.24 tok/s` (+39.0%)** |
+| 16K Prefill（`18,578 tok`, `max-num-batched-tokens=128`） | — | **`1,296.5 tok/s`**（`14.33 s`） | — |
+| 品質・数値整合性 | 基準 | **厳密整数 BF16 WMMA**（`0.5 BF16 ULP`, `742,590/742,590` PASS）· `DS41_CHAIN=0/1` 間で `5/5` SHA-256 ビット完全一致 · ルーテッドヒット率 `87.85%` | 完全無劣化 |
 
 ### 1× R9700（TP=1）完全無劣化 AVX-512 ハイブリッド MoE
 
@@ -80,7 +94,9 @@
   - エントロピー連動の検証許容幅（`RADIANCE_VERIFY_TOL` + `RADIANCE_VERIFY_ENTROPY=1`, `abi/rad_mtp_traversal.h`, `plugin/spechub/spechub.{h,hip}`, `core/sample/sampler.cpp`）: 高確信度トークン（`p1 >= 0.85`：コード構文・数値・固有名詞）では許容幅を `0.50×` に厳格化し、迷いやすい箇所（`p1 <= 0.60`）でのみ緩和。あわせて `libr4d/r4d_sample_stages_f32.hip` に 1 パス `k=2..4` レジスタ高速パスを追加。
   - 実行時 QSA top-k 上書き（`RADIANCE_QSA_TOPK`, `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`）および Greedy + Sampled 投機ツリー（`gtree=1`、`core/engine_draft.cpp` の `serial_graft_st_u_` 初期化漏れ修正を含む）。
 - **VRAM & ランタイム**: ホスト RAM 上の `token_embd.weight` 複製（追加 VRAM 0 で `op_embed_ar` を完全削除）、使用頻度プロファイル順の起動時貸出スロット先読み、Prefill 後の高速なアリーナ再貸出、デコード / MTP バッチ転送の圧縮、PLE gather の直接 VRAM 書き出し。
-- **設定 & OS チューニング補助**: 無劣化設定ファイル [`configs/r9700-x2-flashnext-lossless.yaml`](configs/r9700-x2-flashnext-lossless.yaml) と可逆な Linux OS チューニングスクリプト [`scripts/tune-os-r9700.sh`](scripts/tune-os-r9700.sh) を同梱。
+- **DeepSeek-V4.1-Flash-1214 & `v2.9.0` RDNA4 高速化**: TP=2 GGML エキスパート分割（`gg_split`）、`Q5_K`/`Q6_K`（`Mp <= 2 -> MR = 2` 占有率改善含む）および MoE `IQ1_S`/`IQ3_XXS` 向け厳密整数 BF16 WMMA カーネル（LDS LUT ＋ 5-wave 単一パス `K=1280` `iqw_moe_k5_kernel`）、DSpark・最終 mHC/AR 融合パス、RAM 複製埋め込み（`embed_replicated`）、既定有効の `RADIANCE_DS41_CHAIN`（AQL チェーニング率 `97.6%`, `kGenChainMaxRows = 48`）、AVX-512 並列 Engram ギャザー（`kParM = 16`）、無劣化 DSpark top-2 マージン動的打ち切り（`tau=0.720`, `RADIANCE_DSPARK_CUTOFF=0` で無効化可）、および Calm ヒートムーバー調整（mover DMA `-56%`）。
+- **GPU 側 `advance.hip` サンプル準備 & バースト記録（`91fe7626`）**: AQL チェーン化 `ADV_SAMPLE_PREP` カーネル（`SamplePrepArgs <= 768 B`）、EOG/`stop_pos` ラッチ付き `StepBurstRec` バースト記録、シリアル MTP ドラフト周回 `rd >= 2` 向け標準有効の `Sampler::run_greedy` H2D スキップ、およびオプトインの `RADIANCE_AHEAD_SAMPLE=1`（ゼロ H2D `Sampler::run_burst` 検証チェーニング）。
+- **設定 & OS チューニング補助**: 無劣化設定ファイル [`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml)・[`configs/r9700-x2-flashnext-lossless.yaml`](configs/r9700-x2-flashnext-lossless.yaml) と可逆な Linux OS チューニングスクリプト [`scripts/tune-os-r9700.sh`](scripts/tune-os-r9700.sh) を同梱。
 
 ## クイックスタート
 
@@ -156,6 +172,24 @@ export RADIANCE_HOME="$PWD/build/radiance_home"
 ```
 
 末尾の 3 つのサイズ指定は変換グラフの検証用であり、実行時の上限ではありません。[`configs/r9700-x2-qwen4-35b-fp8.yaml`](configs/r9700-x2-qwen4-35b-fp8.yaml) の `model:` に生成した `.rad` を設定し、`RADIANCE_API_KEY` を設定した上で、Flash-Next の `Lv 1` / `Lv 2` 環境変数が入っていないシェルから `build/bin/radiance --config` で起動してください。元の FP8 チェックポイント・厳密な TP 通信・BF16 KV キャッシュ・FP32 再帰状態を基準に動作し、GQA8 は 4 トークンページ、20B パラメータの n-gram テーブルはホスト RAM に配置されます。
+
+### 2× R9700 での DeepSeek-V4.1-Flash-1214
+
+[`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml) 内の `model:`（および任意の `expert-profile:`）を編集し、Calm ヒートムーバー・ステップトリム環境変数を指定して起動します（Wave 1–4 の RDNA4 カーネル、`gg_split`、`DS41_CHAIN`、DSpark 動的打ち切りはすべてデフォルト有効です）:
+
+```bash
+export RADIANCE_API_KEY="change-me"
+export HIP_VISIBLE_DEVICES=0,1
+export RADIANCE_HOME="$PWD/build/radiance_home"
+export RADIANCE_DS41_STEP_TRIM=5
+export RADIANCE_HEAT_PROFILE_PRIOR=32
+export RADIANCE_PLACE_SHADOW=4
+export RADIANCE_HEAT_MOVES=4
+export RADIANCE_HEAT_HYST=2.20
+export RADIANCE_HEAT_MIN_GAIN=4.00
+export RADIANCE_HEAT_DECAY=0.992
+./build/bin/radiance --config configs/r9700-x2-ds41-uncensored-lossless.yaml
+```
 
 ## ライセンスと謝辞
 

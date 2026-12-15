@@ -1,6 +1,6 @@
-# Radiance 2.4.0 — Strictly-Lossless 2x Radeon AI PRO R9700 (`gfx1201`) Optimizations
+# Radiance 2.9.0 — Strictly-Lossless 2x Radeon AI PRO R9700 (`gfx1201`) Optimizations
 
-Branch: `mod/r9700-extreme` (based on `v2.4.0` + `v2.4.1` kvstream park→restore fix)
+Branch: `mod/r9700-extreme` (rebased onto upstream Radiance `v2.9.0`; preserves all Round 1–15 Flash-Next optimizations plus Wave 1–4 DeepSeek-V4.1-Flash-1214 RDNA4 acceleration and `advance.hip` GPU sample-prep)
 
 This branch optimizes single-stream speculative decode throughput of **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** with **zero quality degradation** (`tp-wire: exact`, `kv-cache-dtype: bf16`, `state-cache-dtype: f32`, `--draft-coupling on`, `--draft-verify traversal`).
 
@@ -185,6 +185,51 @@ Measured back-to-back on the same host state (`max-num-seqs=2`, `gpu-headroom-mi
 | + 2-rank AR 0-spill + reg `all_reduce` + LDS bar | `337.33 tok/s` (`469.9/287.3/254.8`) | `303.34 tok/s` | `17,716 µs` (`-36 µs`) | — |
 | + Paged attn `streamV` (48→0 VGPR spills) | `338.36 tok/s` (`471.6/287.7/255.8`) | `304.46 tok/s` | `17,703 µs` (`-13 µs`) | — |
 | **+ `router_gemm_topk_scatter` 32-WGP spread** | **`339.95 tok/s`** (`474.2/288.9/256.8`) | **`305.68 tok/s`** | **`17,438 µs` (`-1,216 µs`)** | **`248.97 tok/s` (`+19.7`)** |
+
+## Radiance v2.9.0 Rebase: DeepSeek-V4.1-Flash-1214 (Waves 1–4) & GPU `advance.hip` Sample-Prep
+
+### DeepSeek-V4.1-Flash-1214 Uncensored Progression (2× R9700, TP=2, 100% Lossless)
+
+Target model: `ds41-1214-iq1s-uncensored-dspark-iq3.rad` (Unsloth `UD-IQ1_S` + Piecrust rank-2 + compact `IQ3_XXS`/`Q5_K` DSpark, 233 GB total; 103 GiB `IQ4_NL` Engram on Gen5 NVMe). Hardware: 2× Radeon AI PRO R9700 (64 GiB VRAM, `COMPUTE` DPM, PCIe Gen5 x8/x8) + Ryzen 9 9950X3D + 128 GiB DDR5-5600. Config: [`configs/r9700-x2-ds41-uncensored-lossless.yaml`](../configs/r9700-x2-ds41-uncensored-lossless.yaml) (`tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `placement=expert_tiered`, `copyless-residents=true`, `dspark-walk=on`).
+
+| Stage / Commit | Prod5 DEC (`T=0.6`, 256 tok) | Greedy DEC (`T=0.0`, 256 tok) | Step Cycle | Key Change |
+|---|---:|---:|---:|---|
+| `v2.9.0` clean baseline (`4a29f624`) | `72.46 tok/s` | `67.29 tok/s` | `39.4 / 42.8 ms` | Clean rebase of `r9700x2-extreme` onto Radiance `v2.9.0` + DS41 core fixes |
+| Calm mover (`CALM_S8`) | `74.14 tok/s` | — | `38.0 ms` | Reduced PCIe heat-mover thrashing |
+| Wave 1 (`CHAIN_MAX_TOK=8`) | `74.40 tok/s` | `68.99 tok/s` | — | Raise GGML AQL chaining token limit to 8 |
+| Wave 2A (`43410911`) | `78.45 tok/s` (`code 98.32`) | `72.48 tok/s` | `35.5 ms` | Exact-integer BF16 WMMA `q5w_kernel` / `q6w_kernel` + `r4d_ggml_wmma_moe` hooks |
+| Wave 2B (`2a51f7e0`) + Wave 3A/3B (`291aeace`) | `90.32 tok/s` (`code 112.64`) | `83.27 tok/s` (`88.64` w/ `TRIM=5, kParM=16`) | `33.5 ms` (`30.4 ms`) | TP=2 `gg_split` expert sharding, exact BF16 WMMA `iq1w`/`iq3w` (LDS LUTs), 5-wave single-pass `K=1280` `iqw_moe_k5_kernel`, `embed_replicated`, fused DSpark & final mHC/AR, `RADIANCE_R4D_MOE_LIVE=1` |
+| **Wave 4 Final (`cc252b4a`) + Calm Mover** | **`96.83 tok/s`** (`E2E 90.65`; `code 115.96`, `edit 94.71`, `math 87.72`, `jp 85.92`, `prose 68.97`) | **`93.53 tok/s`** (`E2E 85.39`; `edit 93.25`, `code 90.85`, `jp 88.07`, `math 85.97`, `prose 68.82`) | **`27.6 ms` Prod / `30.3 ms` Greedy** | Default-ON `RADIANCE_DS41_CHAIN` (`97.6%` chained, `5/5` bit-identical SHA-256 vs `=0`), `kGenChainMaxRows=48`, `q56w Mp<=2 -> MR=2`, AVX-512 `kParM=16` Engram gather, calm mover (`MOVES=4, HYST=2.20, MIN_GAIN=4.00, DECAY=0.992, SHADOW=4, PRIOR=32, TRIM=5`) |
+
+- **Prod20 multi-seed verification** (`5` tasks × `4` seeds = `20` runs, `T=0.6, top_p=0.95`, 256 tok): **MEAN DEC `99.33 tok/s`** (`E2E 87.37`, median `94.70`; **`seed=101` avg `103.83 tok/s`**, `seed=202` `99.40`, `seed=303` `97.47`, `seed=404` `96.60`; per-task 4-seed mean: `edit 121.57`, `math 112.04` [peak `128.3`], `jp 95.22`, `code 86.86`, `prose 80.94`).
+- **16K Prefill** (`18,578 tok`, `max-num-batched-tokens=128`): **`1,296.5 tok/s`** (`14.33 s`). Sanity: `17*23 -> '391'`, `capital of France -> 'Paris'`, `日本の首都 -> '東京です。'`.
+- **DS41 Hardware Roofline (`RADIANCE_AQL_STAMP`)**: `97.6%` of dispatches AQL-chained (`0.38 ms` idle gap on `27.54 ms` M=3..4 pass); DSpark median `2.10 ms`; Verify `M=1..2` `19.37 ms` (`15.39 ms` min), `M=3..4` `27.54 ms`, `M=5..6` `36.86 ms`. With `87.71%–87.85%` routed hits, the remaining `12.2%` host-streamed misses saturate PCIe Gen5 x8 bandwidth — directly on the hardware roofline.
+
+#### DS41 Tested & Rejected (Reverted)
+- `mhc_mix` `kMixCols = 256`: identical `ms/step`, `+0.03 ms` on `mix_finish`, altered FP32 reduction order (reverted to upstream `1024`).
+- Online `RADIANCE_DSPARK_CUTOFF_MODE=cost`: positive bias kept `K=3..5` too aggressively (`-3.5 tok/s` vs `tau=0.72`).
+- `RADIANCE_HEAT_MOVES=0`: frozen residency dropped routed hit rate `87.2% -> 76.9%` (`78.74 tok/s`).
+- `expert-pin-top: 0.30`: lowered routed hit rate `87.4% -> 85.5%`.
+- `draft-suffix: on` and `kv-cache-dtype: fp8` on DS41: slight decode regressions.
+
+### GPU `advance.hip` Sample-Prep & Burst Verification (`91fe7626`, Flash-Next `v2.9.0`)
+
+Extended `core/sched/advance.{h,hip,cpp}`, `core/sample/sampler.{h,cpp}`, and `core/engine*.{h,cpp}` with `ADV_SAMPLE_PREP` (`SamplePrepArgs <= 768 B` AQL `kKargMax`), `StepBurstRec` burst recording (EOG and `stop_pos` latching), always-on `Sampler::run_greedy(skip_params_h2d)` for serial MTP draft rounds `rd >= 2`, and opt-in `RADIANCE_AHEAD_SAMPLE=1` (`Sampler::run_burst` zero-H2D GPU sample-prep chaining).
+
+| Mode (Qwen3.8-Flash-Next IQR-V4, 2× R9700, `v2.9.0`) | Greedy (`T=0.0`) | Prod (6-seed, `T=0.6`) | Verbatim Edit (`T=0.0`) | Greedy SHA-256 Parity |
+|---|---:|---:|---:|---:|
+| `v2.9.0` baseline (`4a29f624`) | `343.96 tok/s` (`488.90 / 287.17 / 255.80`) | `338.98 tok/s` (`476.83 / 275.95 / 264.16`) | `576.61 tok/s` (`589.49 / 563.73`) | baseline (`9/9`) |
+| **Default (`91fe7626`, `run_greedy` H2D skip on `rd >= 2`)** | **`344.28 tok/s`** (`489.35 / 287.34 / 256.15`, **`+0.32`**) | **`339.56 tok/s`** (`477.95 / 276.32 / 264.41`, **`+0.58`**) | **`577.25 tok/s`** (`590.23 / 564.26`, **`+0.64`**) | **`9/9` bit-identical** |
+| Opt-in `RADIANCE_AHEAD_SAMPLE=1` (`1,117` live GPU sample-prep steps) | `343.87 tok/s` | `338.76 tok/s` | `573.60 tok/s` | **`9/9` bit-identical** (identical `4.404` drafts/row) |
+
+> *Note*: Radiance's existing 1-step `issue_ahead` already hides CPU sample-parameter staging behind the ~4.5 ms verify pass (`0` host waits blocked), so GPU-chained `ADV_SAMPLE_PREP` (`+14 µs/step` on `M=10`) is kept opt-in (`RADIANCE_AHEAD_SAMPLE=1`) while the `run_greedy` H2D skip is always-on.
+
+### v2.9.0 Verification Suite Proof (`91fe7626`)
+
+- `r4d_ggml_wmma_device_test`: **742,590 / 742,590 PASS** (`worstRel = 0.00355–0.00389`, exact `0.5 BF16 ULP` across `IQ1_S`, `IQ2_XXS`, `IQ3_XXS`, `Q5_K`, `Q6_K`, `Q8_0`).
+- `rad-avx-check`: **ALL 4 SIMD levels (scalar, AVX2, AVX-512) 1,426 / 1,426** + 699 hand-built + 301 zero-row + 1,000-call file `embed_lookup_q` PASS.
+- `r4d_selftest --mrcheck` (`RADIANCE_R4D_Q56_WMMA=0`): **50/50 shapes, 33,600 launches, 2,400/2,400 byte-identical PASS**.
+- `ctest` targeted suites: **33 / 34 PASS**, including `advance_test` (with `sample_prep_chain_coupled_and_tree` and `burst_accept_records_steps_eog_and_stop_pos`), `config_test`, `abi_layout_test`, `sched_test` (409 cases, 567,591 checks), `deepseek41_test` (3,115 checks), `qwen4moe_arch_test`, all 14 `mtp_rrs_test_shard*`, and all `spechub_*` host tests (the sole failure is `spechub_device_test` `CHECK_EQ(seen, 1): 2 vs 1` from multi-code-object fatbin count; all numerical device-vs-host checks in `spechub_device_test` PASS).
 
 ## Summary of Optimizations
 

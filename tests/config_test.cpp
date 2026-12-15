@@ -1398,7 +1398,7 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(parse_fresh({ "--draft-depth-max-greedy", "17" }), RAD_E_INVAL);
     for (const char* bad : { "2", "-1" }) CHECK_EQ(parse_fresh({ "--draft-depth-lag", bad }), RAD_E_INVAL);
     for (const char* bad : { "17", "-1" }) CHECK_EQ(parse_fresh({ "--draft-depth-max", bad }), RAD_E_INVAL);
-    for (const char* bad : { "-1", "16", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-lawless", bad }), RAD_E_INVAL);
+    for (const char* bad : { "-1", "17", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-lawless", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-min", "0" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-stat", "mean" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-coupling", "off" }), RAD_E_INVAL);

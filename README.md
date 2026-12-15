@@ -2,9 +2,9 @@
 
 English | [日本語](README.ja.md)
 
-Strictly-lossless single-stream speculative decode optimizations for **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** and **1× R9700 (`TP=1`) AVX-512 hybrid MoE** — plus optional opt-in speed presets (`Lv 1` / `Lv 2`) when mild quality relaxation is acceptable (default `Lv 0` remains 100% strictly lossless).
+Strictly-lossless single-stream speculative decode optimizations for **DeepSeek-V4.1-Flash-1214 (UD-IQ1_S + DSpark, 233 GB)** and **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** and **1× R9700 (`TP=1`) AVX-512 hybrid MoE** — plus optional opt-in speed presets (`Lv 1` / `Lv 2`) for Flash-Next when mild quality relaxation is acceptable (default `Lv 0` remains 100% strictly lossless).
 
-Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (`v2.5.0`), licensed under **Apache License 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). For general Radiance documentation and other models/GPUs, see upstream or [`docs/`](docs/).
+Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (`v2.9.0`), licensed under **Apache License 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). For general Radiance documentation and other models/GPUs, see upstream or [`docs/`](docs/).
 
 ## Benchmarks
 
@@ -20,6 +20,20 @@ Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)
 | Quality loss vs stock IQR-V4 | baseline | **0.00%** (`5/5` bit-identical greedy SHA-256) | Lossless |
 
 Full round-by-round logs and tested rejections: [`docs/R9700_BENCHMARKS.md`](docs/R9700_BENCHMARKS.md).
+
+> **`v2.9.0` + `advance.hip` Flash-Next check** (`9/9` bit-identical greedy SHA-256 vs `v2.9.0` baseline `343.96 / 338.98 / 576.61 tok/s`): default greedy serial-MTP H2D skip achieves **`344.28 tok/s`** Greedy (`489.35 / 287.34 / 256.15`), **`339.56 tok/s`** Prod 6-seed (`477.95 / 276.32 / 264.41`), and **`577.25 tok/s`** Edit (`590.23 / 564.26`). Opt-in `RADIANCE_AHEAD_SAMPLE=1` chains `ADV_SAMPLE_PREP` + `StepBurstRec` on GPU (`1,117` live steps verified, `9/9` SHA-256 identical).
+
+### DeepSeek-V4.1-Flash-1214 (2× R9700, TP=2, Strictly Lossless)
+
+2× Radeon AI PRO R9700 (`COMPUTE` DPM, no undervolt, 64 GiB VRAM) · Ryzen 9 9950X3D · 128 GiB DDR5-5600 · PCIe Gen5 x8/x8 · Gen5 NVMe (103 GiB disk Engram) · `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `placement=expert_tiered`, `copyless-residents=true`, `dspark-walk=on` (`UD-IQ1_S` + Piecrust rank-2 + compact `IQ3_XXS`/`Q5_K` DSpark, 233 GB total).
+
+| Workload | `v2.9.0` Clean Baseline (`4a29f624`) | `r9700x2-extreme` Wave 4 Final (`cc252b4a`) | Gain |
+|---|---:|---:|---:|
+| Prod20 mean (`T=0.6, p=0.95`, 5 tasks × 4 seeds) | — | **`99.33 tok/s`** (median `94.70`, `seed=101` avg **`103.83`**; edit `121.57`, math `112.04` [peak `128.3`], jp `95.22`, code `86.86`, prose `80.94`) | — |
+| Prod5 (`T=0.6, p=0.95`, 256 tok) | `72.46 tok/s` (`39.4 ms/step`) | **`96.83 tok/s`** (`27.6 ms/step`; code `115.96` / edit `94.71` / math `87.72` / jp `85.92` / prose `68.97`) | **`+24.37 tok/s` (+33.6%)** |
+| Greedy (`T=0.0`, 256 tok) | `67.29 tok/s` (`42.8 ms/step`) | **`93.53 tok/s`** (`30.3 ms/step`; edit `93.25` / code `90.85` / jp `88.07` / math `85.97` / prose `68.82`) | **`+26.24 tok/s` (+39.0%)** |
+| 16K Prefill (`18,578 tok`, `max-num-batched-tokens=128`) | — | **`1,296.5 tok/s`** (`14.33 s`) | — |
+| Quality / Numerical Integrity | baseline | **Exact-integer BF16 WMMA** (`0.5 BF16 ULP`, `742,590/742,590` PASS) · `5/5` bit-identical SHA-256 across `DS41_CHAIN=0/1` · `87.85%` routed hits | Lossless |
 
 ### Single-GPU (1× R9700, TP=1) Strictly-Lossless AVX-512 Hybrid MoE
 
@@ -80,7 +94,9 @@ When mild quality relaxation is acceptable, opt-in presets `Lv 1` (balanced) and
   - Entropy-aware relaxed speculative verification (`RADIANCE_VERIFY_TOL` + `RADIANCE_VERIFY_ENTROPY=1` in `abi/rad_mtp_traversal.h`, `plugin/spechub/spechub.{h,hip}`, `core/sample/sampler.cpp`): tightens tolerance to `0.50×` on high-confidence tokens (`p1 >= 0.85`, preserving syntax/math/facts) and relaxes only on uncertain positions (`p1 <= 0.60`), paired with a 1-pass `k=2..4` register fastpath in `libr4d/r4d_sample_stages_f32.hip`.
   - Runtime QSA top-k override (`RADIANCE_QSA_TOPK` in `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`) and greedy+sampled tail-grafted MTP tree (`gtree=1`, including the `serial_graft_st_u_` state-reset fix in `core/engine_draft.cpp`).
 - **VRAM & runtime**: replicated RAM `token_embd.weight` (eliminates `op_embed_ar` at `0` extra VRAM), startup lent-slot expert prefill by profile share, fast post-prefill arena re-loan, compact decode/MTP batch upload, and direct-to-VRAM PLE gather.
-- **Config & OS helper**: ready-to-use lossless config [`configs/r9700-x2-flashnext-lossless.yaml`](configs/r9700-x2-flashnext-lossless.yaml) and reversible Linux tuner [`scripts/tune-os-r9700.sh`](scripts/tune-os-r9700.sh).
+- **DeepSeek-V4.1-Flash-1214 & `v2.9.0` RDNA4 acceleration**: TP=2 GGML expert sharding (`gg_split`), exact-integer BF16 WMMA kernels for `Q5_K`/`Q6_K` (with `Mp <= 2 -> MR = 2` occupancy fix) and MoE `IQ1_S`/`IQ3_XXS` with LDS LUTs + 5-wave single-pass `K=1280` `iqw_moe_k5_kernel`, fused DSpark & final mHC/AR paths, replicated RAM embedding (`embed_replicated`), default-ON `RADIANCE_DS41_CHAIN` (`97.6%` AQL chained, `kGenChainMaxRows = 48`), AVX-512 parallel Engram gather (`kParM = 16`), lossless DSpark top-2 margin adaptive cutoff (`tau=0.720`, `RADIANCE_DSPARK_CUTOFF=0` to opt out), and calm heat-mover tuning (`-56%` mover DMA).
+- **GPU-side `advance.hip` sample-prep & burst (`91fe7626`)**: `ADV_SAMPLE_PREP` chained AQL kernel (`SamplePrepArgs <= 768 B`), `StepBurstRec` burst recording with EOG/`stop_pos` latching, always-on `Sampler::run_greedy` H2D skip on serial MTP draft rounds `rd >= 2`, and opt-in `RADIANCE_AHEAD_SAMPLE=1` (`Sampler::run_burst` zero-H2D verify chaining).
+- **Config & OS helper**: ready-to-use lossless configs [`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml), [`configs/r9700-x2-flashnext-lossless.yaml`](configs/r9700-x2-flashnext-lossless.yaml), and reversible Linux tuner [`scripts/tune-os-r9700.sh`](scripts/tune-os-r9700.sh).
 
 ## Quick Start
 
@@ -172,6 +188,24 @@ repeat the conversion above with `--recipe data/recipes/qwen4-35b-a3b-fp8-draft-
 This adds one 132.6 MiB U2 projection. The shortlist is rescored with the original BF16
 head; the target still verifies the proposal. Leave `RADIANCE_DRAFT_HEAD_VOCAB` unset
 for the full vocabulary. Compare accepted drafts and end-to-end decode, not just head size.
+
+### DeepSeek-V4.1-Flash-1214 on two R9700s
+
+Edit `model:` (and optional `expert-profile:`) in [`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml), then launch with the calm heat-mover and step-trim tuning (all core Wave 1–4 RDNA4 kernels, `gg_split`, `DS41_CHAIN`, and DSpark adaptive cutoff are enabled by default):
+
+```bash
+export RADIANCE_API_KEY="change-me"
+export HIP_VISIBLE_DEVICES=0,1
+export RADIANCE_HOME="$PWD/build/radiance_home"
+export RADIANCE_DS41_STEP_TRIM=5
+export RADIANCE_HEAT_PROFILE_PRIOR=32
+export RADIANCE_PLACE_SHADOW=4
+export RADIANCE_HEAT_MOVES=4
+export RADIANCE_HEAT_HYST=2.20
+export RADIANCE_HEAT_MIN_GAIN=4.00
+export RADIANCE_HEAT_DECAY=0.992
+./build/bin/radiance --config configs/r9700-x2-ds41-uncensored-lossless.yaml
+```
 
 ## License & Attribution
 
