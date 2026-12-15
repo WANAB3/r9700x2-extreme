@@ -114,7 +114,6 @@ __device__ __forceinline__ float h2f(uint32_t h) {
     const uint32_t nb = e == 0x1fu ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112u) << 23) | (m << 13));
     return e == 0u ? sub : __uint_as_float(nb);
 }
-__device__ __forceinline__ unsigned bfi(int v) { return __float_as_uint((float)v) >> 16; }
 /* The two tables, built at compile time: 256 grid rows as 8 bf16 (8, 25, 43 are 0x4100, 0x41C8,
  * 0x422C), then 128 sign masks (bit 7 the parity of the 7 sign bits, as ksigns_iq2xs). */
 struct GwTab { uint32_t v[384][4]; };
@@ -871,6 +870,615 @@ int launch(int ty, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y, 
     }
     return RAD_OK;
 }
+
+/* ================================================================== IQ1_S & IQ3_XXS BF16 WMMA MoE */
+__constant__ __attribute__((aligned(16))) uint16_t kIq1sPack[2048] = {
+    0x0000u, 0x0002u, 0x0005u, 0x0008u, 0x000au, 0x0011u, 0x0015u, 0x0020u, 0x0022u, 0x0028u, 0x002au, 0x0045u, 0x0051u, 0x0054u, 0x0056u, 0x0065u,
+    0x0080u, 0x0082u, 0x0088u, 0x008au, 0x0095u, 0x00a0u, 0x00a2u, 0x00a8u, 0x00aau, 0x0104u, 0x0105u, 0x0111u, 0x0114u, 0x0116u, 0x0119u, 0x011au,
+    0x0125u, 0x0141u, 0x0146u, 0x0149u, 0x0152u, 0x0155u, 0x015au, 0x0161u, 0x0164u, 0x0166u, 0x0168u, 0x0185u, 0x0191u, 0x0194u, 0x0196u, 0x01a5u,
+    0x0200u, 0x0202u, 0x0208u, 0x020au, 0x0215u, 0x0220u, 0x0222u, 0x0228u, 0x022au, 0x0245u, 0x0251u, 0x0259u, 0x0264u, 0x0269u, 0x0280u, 0x0282u,
+    0x0288u, 0x028au, 0x0291u, 0x0295u, 0x0299u, 0x02a0u, 0x02a2u, 0x02a8u, 0x02aau, 0x0411u, 0x0414u, 0x0416u, 0x0425u, 0x0441u, 0x0449u, 0x0455u,
+    0x045au, 0x0464u, 0x0465u, 0x0491u, 0x0499u, 0x04a5u, 0x0501u, 0x0504u, 0x0505u, 0x0506u, 0x0515u, 0x0518u, 0x051au, 0x0529u, 0x0540u, 0x0545u,
+    0x054au, 0x0550u, 0x0551u, 0x0554u, 0x0555u, 0x0556u, 0x0559u, 0x0560u, 0x0562u, 0x0565u, 0x0568u, 0x056au, 0x0581u, 0x0591u, 0x0595u, 0x0598u,
+    0x059au, 0x05a1u, 0x05a4u, 0x05a5u, 0x05a6u, 0x05a9u, 0x0614u, 0x0619u, 0x0641u, 0x0644u, 0x0650u, 0x0652u, 0x0655u, 0x0658u, 0x0660u, 0x0661u,
+    0x0666u, 0x0669u, 0x0685u, 0x0691u, 0x0694u, 0x0699u, 0x0800u, 0x0802u, 0x0808u, 0x080au, 0x0815u, 0x0820u, 0x0822u, 0x0828u, 0x082au, 0x0845u,
+    0x0851u, 0x0856u, 0x0865u, 0x0880u, 0x0882u, 0x0888u, 0x088au, 0x0895u, 0x08a0u, 0x08a2u, 0x08a8u, 0x08aau, 0x0905u, 0x0911u, 0x0914u, 0x0919u,
+    0x0924u, 0x0925u, 0x0941u, 0x0950u, 0x0951u, 0x0955u, 0x0961u, 0x0964u, 0x0969u, 0x0991u, 0x0994u, 0x0996u, 0x0999u, 0x09a5u, 0x0a00u, 0x0a02u,
+    0x0a08u, 0x0a0au, 0x0a15u, 0x0a20u, 0x0a22u, 0x0a28u, 0x0a2au, 0x0a45u, 0x0a51u, 0x0a59u, 0x0a61u, 0x0a65u, 0x0a80u, 0x0a82u, 0x0a85u, 0x0a88u,
+    0x0a8au, 0x0a95u, 0x0aa0u, 0x0aa2u, 0x0aa8u, 0x0aaau, 0x1010u, 0x1011u, 0x1014u, 0x1019u, 0x1024u, 0x1025u, 0x1041u, 0x1044u, 0x1050u, 0x1055u,
+    0x1058u, 0x1061u, 0x1064u, 0x1065u, 0x1069u, 0x1091u, 0x1094u, 0x1096u, 0x10a1u, 0x10a5u, 0x1101u, 0x1104u, 0x1106u, 0x1109u, 0x1110u, 0x1112u,
+    0x1115u, 0x1118u, 0x1121u, 0x1124u, 0x1129u, 0x1145u, 0x114au, 0x1150u, 0x1151u, 0x1152u, 0x1154u, 0x1155u, 0x1156u, 0x1159u, 0x1160u, 0x1165u,
+    0x1184u, 0x1192u, 0x1195u, 0x11a1u, 0x11a4u, 0x1211u, 0x1214u, 0x1216u, 0x1225u, 0x1240u, 0x1246u, 0x1249u, 0x1252u, 0x1255u, 0x1258u, 0x125au,
+    0x1264u, 0x1266u, 0x1285u, 0x1291u, 0x1294u, 0x1296u, 0x12a5u, 0x1401u, 0x1406u, 0x1409u, 0x1414u, 0x1415u, 0x1418u, 0x1419u, 0x1421u, 0x1426u,
+    0x1441u, 0x1445u, 0x1446u, 0x1448u, 0x144au, 0x1451u, 0x1454u, 0x1455u, 0x1456u, 0x1459u, 0x1462u, 0x1465u, 0x1468u, 0x1484u, 0x1489u, 0x1490u,
+    0x1494u, 0x1495u, 0x1498u, 0x1499u, 0x149au, 0x14a1u, 0x14a4u, 0x14a5u, 0x14a9u, 0x1502u, 0x1505u, 0x150au, 0x1511u, 0x1514u, 0x1515u, 0x1516u,
+    0x1519u, 0x1520u, 0x1522u, 0x1525u, 0x1528u, 0x152au, 0x1541u, 0x1544u, 0x1545u, 0x1546u, 0x1551u, 0x1552u, 0x1554u, 0x1555u, 0x1556u, 0x1559u,
+    0x155au, 0x1561u, 0x1564u, 0x1565u, 0x1566u, 0x1569u, 0x1580u, 0x1582u, 0x1584u, 0x1585u, 0x1588u, 0x158au, 0x1590u, 0x1591u, 0x1594u, 0x1595u,
+    0x1596u, 0x1599u, 0x159au, 0x15a0u, 0x15a2u, 0x15a5u, 0x1601u, 0x1604u, 0x1605u, 0x1606u, 0x1615u, 0x1616u, 0x1618u, 0x161au, 0x1621u, 0x1626u,
+    0x1640u, 0x1642u, 0x1644u, 0x1645u, 0x1648u, 0x164au, 0x1651u, 0x1655u, 0x1656u, 0x1658u, 0x1659u, 0x1661u, 0x1664u, 0x1665u, 0x1668u, 0x1669u,
+    0x166au, 0x1686u, 0x168au, 0x1692u, 0x1695u, 0x16a4u, 0x16a9u, 0x1811u, 0x1816u, 0x1825u, 0x1841u, 0x1844u, 0x1846u, 0x1849u, 0x1850u, 0x1855u,
+    0x1858u, 0x185au, 0x1860u, 0x1861u, 0x1864u, 0x1866u, 0x1869u, 0x1885u, 0x1891u, 0x1894u, 0x18a5u, 0x1910u, 0x1912u, 0x1915u, 0x191au, 0x1921u,
+    0x1925u, 0x1942u, 0x1944u, 0x1945u, 0x1948u, 0x1951u, 0x1954u, 0x1955u, 0x1956u, 0x1959u, 0x195au, 0x1960u, 0x1965u, 0x196au, 0x1989u, 0x1991u,
+    0x1992u, 0x1995u, 0x1998u, 0x19a1u, 0x19a6u, 0x19a9u, 0x1a09u, 0x1a16u, 0x1a24u, 0x1a26u, 0x1a44u, 0x1a46u, 0x1a49u, 0x1a50u, 0x1a52u, 0x1a55u,
+    0x1a58u, 0x1a61u, 0x1a66u, 0x1a69u, 0x1a85u, 0x1a91u, 0x1a96u, 0x1a9au, 0x2000u, 0x2002u, 0x2008u, 0x200au, 0x2015u, 0x2020u, 0x2022u, 0x2025u,
+    0x2028u, 0x202au, 0x2045u, 0x2051u, 0x2059u, 0x2061u, 0x2065u, 0x2080u, 0x2082u, 0x2088u, 0x208au, 0x2095u, 0x20a0u, 0x20a2u, 0x20a5u, 0x20a8u,
+    0x20aau, 0x2105u, 0x2111u, 0x2114u, 0x2119u, 0x2125u, 0x2142u, 0x2144u, 0x2149u, 0x2155u, 0x2158u, 0x215au, 0x2161u, 0x2164u, 0x2165u, 0x2166u,
+    0x2185u, 0x2190u, 0x2196u, 0x2199u, 0x21a5u, 0x2201u, 0x2208u, 0x220au, 0x2211u, 0x2215u, 0x2220u, 0x2222u, 0x2228u, 0x222au, 0x2245u, 0x2251u,
+    0x2256u, 0x2259u, 0x2265u, 0x2281u, 0x2288u, 0x228au, 0x2291u, 0x2295u, 0x22a0u, 0x22a2u, 0x22a8u, 0x22aau, 0x2405u, 0x2414u, 0x2416u, 0x2419u,
+    0x2425u, 0x2444u, 0x2445u, 0x2446u, 0x2449u, 0x2452u, 0x2455u, 0x2458u, 0x245au, 0x2466u, 0x2485u, 0x2491u, 0x2494u, 0x2499u, 0x24a1u, 0x24a5u,
+    0x2509u, 0x2515u, 0x2521u, 0x2529u, 0x2540u, 0x2545u, 0x2548u, 0x2551u, 0x2554u, 0x2555u, 0x2559u, 0x2562u, 0x2565u, 0x2568u, 0x2589u, 0x2590u,
+    0x2594u, 0x2595u, 0x2598u, 0x259au, 0x25a1u, 0x25a4u, 0x25a6u, 0x25a9u, 0x2605u, 0x2610u, 0x2612u, 0x2619u, 0x2625u, 0x2641u, 0x2649u, 0x2655u,
+    0x2660u, 0x2661u, 0x2669u, 0x2684u, 0x2686u, 0x2690u, 0x269au, 0x2800u, 0x2802u, 0x2808u, 0x280au, 0x2815u, 0x2820u, 0x2822u, 0x2828u, 0x282au,
+    0x2845u, 0x2851u, 0x2854u, 0x2865u, 0x2880u, 0x2882u, 0x2888u, 0x288au, 0x28a0u, 0x28a2u, 0x28a8u, 0x28aau, 0x2909u, 0x2911u, 0x2914u, 0x2919u,
+    0x2925u, 0x2946u, 0x2949u, 0x2952u, 0x2955u, 0x2961u, 0x2964u, 0x2966u, 0x2969u, 0x2985u, 0x2990u, 0x2996u, 0x2999u, 0x29a4u, 0x29a5u, 0x2a00u,
+    0x2a02u, 0x2a08u, 0x2a0au, 0x2a20u, 0x2a22u, 0x2a28u, 0x2a2au, 0x2a45u, 0x2a51u, 0x2a56u, 0x2a59u, 0x2a65u, 0x2a80u, 0x2a82u, 0x2a88u, 0x2a8au,
+    0x2a95u, 0x2aa0u, 0x2aa2u, 0x2aa8u, 0x2aaau, 0x4005u, 0x4011u, 0x4016u, 0x4025u, 0x4049u, 0x4052u, 0x4055u, 0x4058u, 0x405au, 0x4061u, 0x4064u,
+    0x4066u, 0x4094u, 0x4099u, 0x40a1u, 0x40a6u, 0x4100u, 0x4101u, 0x4104u, 0x4106u, 0x4109u, 0x4112u, 0x4115u, 0x4116u, 0x4118u, 0x411au, 0x4121u,
+    0x4126u, 0x4129u, 0x4145u, 0x4148u, 0x414au, 0x4151u, 0x4154u, 0x4155u, 0x4156u, 0x4159u, 0x415au, 0x4165u, 0x4168u, 0x416au, 0x4181u, 0x4184u,
+    0x4186u, 0x4190u, 0x4192u, 0x4195u, 0x41a0u, 0x41a1u, 0x41a2u, 0x4205u, 0x4211u, 0x4214u, 0x4216u, 0x4225u, 0x4241u, 0x4252u, 0x4255u, 0x425au,
+    0x4264u, 0x4269u, 0x4289u, 0x4294u, 0x42a5u, 0x4401u, 0x4415u, 0x4419u, 0x4429u, 0x4445u, 0x4448u, 0x444au, 0x4451u, 0x4454u, 0x4455u, 0x4456u,
+    0x4461u, 0x4462u, 0x4465u, 0x4468u, 0x446au, 0x4481u, 0x4486u, 0x4489u, 0x4490u, 0x4492u, 0x4495u, 0x44a0u, 0x44a1u, 0x44a9u, 0x4501u, 0x4502u,
+    0x4505u, 0x450au, 0x4511u, 0x4514u, 0x4515u, 0x4516u, 0x4519u, 0x4520u, 0x4525u, 0x452au, 0x4541u, 0x4544u, 0x4545u, 0x4546u, 0x4549u, 0x4550u,
+    0x4551u, 0x4554u, 0x4555u, 0x4556u, 0x4558u, 0x4559u, 0x4561u, 0x4564u, 0x4565u, 0x4566u, 0x4569u, 0x4582u, 0x4584u, 0x4585u, 0x4588u, 0x4591u,
+    0x4594u, 0x4595u, 0x4596u, 0x4599u, 0x459au, 0x45a5u, 0x45a8u, 0x45aau, 0x4601u, 0x4605u, 0x4609u, 0x4614u, 0x4615u, 0x4618u, 0x461au, 0x4621u,
+    0x4624u, 0x4629u, 0x4640u, 0x4642u, 0x4645u, 0x4648u, 0x4650u, 0x4651u, 0x4652u, 0x4655u, 0x4656u, 0x4659u, 0x4662u, 0x4665u, 0x4668u, 0x4681u,
+    0x4685u, 0x468au, 0x4694u, 0x4695u, 0x46a1u, 0x46a4u, 0x46a6u, 0x4805u, 0x4811u, 0x4815u, 0x481au, 0x4825u, 0x4842u, 0x4849u, 0x4850u, 0x4855u,
+    0x4858u, 0x4861u, 0x4864u, 0x4866u, 0x4869u, 0x4885u, 0x4891u, 0x4894u, 0x4896u, 0x4899u, 0x48a5u, 0x4901u, 0x4905u, 0x4906u, 0x490au, 0x4910u,
+    0x4914u, 0x4915u, 0x4918u, 0x4921u, 0x4924u, 0x4926u, 0x4940u, 0x4945u, 0x494au, 0x4951u, 0x4952u, 0x4954u, 0x4955u, 0x4956u, 0x4959u, 0x4960u,
+    0x4962u, 0x4965u, 0x4966u, 0x496au, 0x4986u, 0x4989u, 0x4992u, 0x4995u, 0x4996u, 0x4998u, 0x49a1u, 0x49a4u, 0x49a6u, 0x49a9u, 0x4a16u, 0x4a44u,
+    0x4a46u, 0x4a49u, 0x4a55u, 0x4a58u, 0x4a5au, 0x4a64u, 0x4a69u, 0x4a94u, 0x4aa5u, 0x5001u, 0x5004u, 0x5005u, 0x5006u, 0x5009u, 0x5012u, 0x5015u,
+    0x501au, 0x5021u, 0x5024u, 0x5029u, 0x5040u, 0x5045u, 0x5048u, 0x5051u, 0x5054u, 0x5055u, 0x5056u, 0x5059u, 0x5065u, 0x5068u, 0x5086u, 0x5089u,
+    0x5095u, 0x5098u, 0x50a0u, 0x50a1u, 0x50a6u, 0x50a9u, 0x5105u, 0x5108u, 0x5109u, 0x510au, 0x5111u, 0x5114u, 0x5115u, 0x5116u, 0x5118u, 0x5119u,
+    0x5120u, 0x5125u, 0x5126u, 0x5128u, 0x512au, 0x5141u, 0x5144u, 0x5145u, 0x5146u, 0x5149u, 0x5150u, 0x5151u, 0x5152u, 0x5154u, 0x5155u, 0x5156u,
+    0x5158u, 0x5159u, 0x515au, 0x5161u, 0x5164u, 0x5165u, 0x5166u, 0x5169u, 0x5182u, 0x5185u, 0x5191u, 0x5194u, 0x5195u, 0x5196u, 0x5199u, 0x51a0u,
+    0x51a5u, 0x51aau, 0x5201u, 0x5206u, 0x5212u, 0x5215u, 0x521au, 0x5221u, 0x5224u, 0x5242u, 0x5245u, 0x524au, 0x5251u, 0x5254u, 0x5255u, 0x5256u,
+    0x5259u, 0x5262u, 0x5265u, 0x5285u, 0x5290u, 0x5292u, 0x5295u, 0x5299u, 0x529au, 0x52a4u, 0x5404u, 0x5405u, 0x5411u, 0x5414u, 0x5415u, 0x5416u,
+    0x5418u, 0x5419u, 0x5421u, 0x5425u, 0x5428u, 0x542au, 0x5441u, 0x5444u, 0x5445u, 0x5446u, 0x5449u, 0x544au, 0x5450u, 0x5451u, 0x5454u, 0x5455u,
+    0x5456u, 0x5458u, 0x5459u, 0x545au, 0x5461u, 0x5462u, 0x5464u, 0x5465u, 0x5466u, 0x5469u, 0x5480u, 0x5488u, 0x548au, 0x5491u, 0x5494u, 0x5495u,
+    0x5496u, 0x5499u, 0x54a1u, 0x54a4u, 0x54a5u, 0x54aau, 0x5501u, 0x5502u, 0x5504u, 0x5505u, 0x5506u, 0x5509u, 0x5510u, 0x5511u, 0x5512u, 0x5514u,
+    0x5515u, 0x5516u, 0x5519u, 0x551au, 0x5521u, 0x5524u, 0x5525u, 0x5526u, 0x5529u, 0x5540u, 0x5541u, 0x5542u, 0x5544u, 0x5545u, 0x5546u, 0x5548u,
+    0x5549u, 0x5550u, 0x5551u, 0x5552u, 0x5554u, 0x5555u, 0x5556u, 0x5558u, 0x5559u, 0x555au, 0x5560u, 0x5561u, 0x5564u, 0x5565u, 0x5566u, 0x5568u,
+    0x5569u, 0x556au, 0x5581u, 0x5584u, 0x5585u, 0x5589u, 0x558au, 0x5590u, 0x5591u, 0x5594u, 0x5595u, 0x5596u, 0x5598u, 0x5599u, 0x55a1u, 0x55a4u,
+    0x55a5u, 0x55a6u, 0x55a9u, 0x5600u, 0x5601u, 0x5602u, 0x5604u, 0x5606u, 0x5608u, 0x5609u, 0x5611u, 0x5614u, 0x5615u, 0x5618u, 0x5619u, 0x5620u,
+    0x5621u, 0x5622u, 0x5624u, 0x5625u, 0x5626u, 0x5628u, 0x5629u, 0x5641u, 0x5645u, 0x5646u, 0x5648u, 0x5649u, 0x564au, 0x5650u, 0x5651u, 0x5652u,
+    0x5654u, 0x5655u, 0x5656u, 0x5658u, 0x5659u, 0x565au, 0x5661u, 0x5664u, 0x5665u, 0x5669u, 0x5682u, 0x5685u, 0x5686u, 0x5688u, 0x5689u, 0x568au,
+    0x5691u, 0x5695u, 0x569au, 0x56a2u, 0x56a5u, 0x56a6u, 0x56a8u, 0x56a9u, 0x5804u, 0x5805u, 0x5806u, 0x5809u, 0x5810u, 0x5815u, 0x5818u, 0x5821u,
+    0x582au, 0x5845u, 0x5848u, 0x584au, 0x5851u, 0x5854u, 0x5855u, 0x5856u, 0x5858u, 0x5859u, 0x5860u, 0x5862u, 0x5864u, 0x5865u, 0x5882u, 0x5889u,
+    0x5890u, 0x5892u, 0x5895u, 0x5898u, 0x58a1u, 0x58a9u, 0x5901u, 0x5902u, 0x5905u, 0x590au, 0x5911u, 0x5914u, 0x5915u, 0x5916u, 0x5919u, 0x5925u,
+    0x5941u, 0x5944u, 0x5945u, 0x5946u, 0x5949u, 0x5950u, 0x5951u, 0x5952u, 0x5954u, 0x5955u, 0x5956u, 0x5958u, 0x5959u, 0x595au, 0x5961u, 0x5964u,
+    0x5965u, 0x5966u, 0x5969u, 0x5981u, 0x5985u, 0x5989u, 0x5991u, 0x5994u, 0x5995u, 0x5996u, 0x5998u, 0x5999u, 0x59a5u, 0x5a04u, 0x5a08u, 0x5a15u,
+    0x5a1au, 0x5a20u, 0x5a25u, 0x5a26u, 0x5a29u, 0x5a45u, 0x5a48u, 0x5a49u, 0x5a51u, 0x5a55u, 0x5a56u, 0x5a58u, 0x5a59u, 0x5a62u, 0x5a65u, 0x5a68u,
+    0x5a6au, 0x5a81u, 0x5a8au, 0x5a92u, 0x5a95u, 0x5a96u, 0x5a98u, 0x5a9au, 0x5aa1u, 0x6005u, 0x6014u, 0x6016u, 0x6019u, 0x6025u, 0x6044u, 0x6050u,
+    0x6055u, 0x6056u, 0x6058u, 0x605au, 0x6061u, 0x6064u, 0x6066u, 0x6069u, 0x6081u, 0x6096u, 0x60a5u, 0x6101u, 0x6104u, 0x6106u, 0x6109u, 0x6112u,
+    0x6115u, 0x6121u, 0x6122u, 0x6126u, 0x6129u, 0x6145u, 0x6149u, 0x6151u, 0x6155u, 0x6156u, 0x6159u, 0x6165u, 0x6166u, 0x616au, 0x6184u, 0x618au,
+    0x6192u, 0x6195u, 0x61a1u, 0x61a6u, 0x61a9u, 0x6211u, 0x6216u, 0x6219u, 0x6240u, 0x6241u, 0x6246u, 0x6255u, 0x6256u, 0x6258u, 0x6260u, 0x6285u,
+    0x6291u, 0x6296u, 0x62a5u, 0x6411u, 0x6412u, 0x6415u, 0x6416u, 0x641au, 0x6421u, 0x6426u, 0x6429u, 0x6440u, 0x6442u, 0x6445u, 0x6448u, 0x644au,
+    0x6451u, 0x6454u, 0x6455u, 0x6456u, 0x6459u, 0x645au, 0x6460u, 0x6462u, 0x6465u, 0x6484u, 0x6485u, 0x6489u, 0x6490u, 0x6492u, 0x6494u, 0x6495u,
+    0x6496u, 0x6498u, 0x649au, 0x64a1u, 0x64a4u, 0x64a9u, 0x6505u, 0x6508u, 0x650au, 0x6511u, 0x6515u, 0x6516u, 0x6519u, 0x6544u, 0x6545u, 0x6546u,
+    0x6549u, 0x6550u, 0x6551u, 0x6554u, 0x6555u, 0x6556u, 0x6559u, 0x6561u, 0x6564u, 0x6565u, 0x6566u, 0x6569u, 0x6586u, 0x6589u, 0x658au, 0x6591u,
+    0x6595u, 0x6596u, 0x6599u, 0x659au, 0x65a2u, 0x65a5u, 0x65a6u, 0x65a8u, 0x6602u, 0x6609u, 0x6615u, 0x6620u, 0x6626u, 0x6628u, 0x6629u, 0x6640u,
+    0x6645u, 0x6648u, 0x664au, 0x6651u, 0x6654u, 0x6655u, 0x6656u, 0x6658u, 0x665au, 0x6660u, 0x6665u, 0x6668u, 0x6680u, 0x6682u, 0x6685u, 0x668au,
+    0x6694u, 0x6696u, 0x6698u, 0x6699u, 0x66a0u, 0x66a4u, 0x66a6u, 0x66aau, 0x6816u, 0x6819u, 0x6825u, 0x6841u, 0x6852u, 0x6855u, 0x685au, 0x6861u,
+    0x6869u, 0x6885u, 0x6891u, 0x6898u, 0x68a6u, 0x6901u, 0x6904u, 0x6910u, 0x6915u, 0x6921u, 0x6924u, 0x6926u, 0x6929u, 0x6940u, 0x6941u, 0x6945u,
+    0x6946u, 0x6948u, 0x6951u, 0x6954u, 0x6955u, 0x6956u, 0x6959u, 0x6960u, 0x6965u, 0x696au, 0x6982u, 0x6984u, 0x698au, 0x6995u, 0x69a1u, 0x69a4u,
+    0x69a5u, 0x69a9u, 0x6a11u, 0x6a16u, 0x6a18u, 0x6a41u, 0x6a44u, 0x6a49u, 0x6a50u, 0x6a55u, 0x6a58u, 0x6a5au, 0x6a64u, 0x6a65u, 0x6a69u, 0x6a86u,
+    0x6a94u, 0x6a98u, 0x6a9au, 0x6aa6u, 0x8000u, 0x8002u, 0x8008u, 0x800au, 0x8020u, 0x8022u, 0x8028u, 0x802au, 0x8045u, 0x8050u, 0x8051u, 0x8054u,
+    0x8056u, 0x8059u, 0x8065u, 0x8080u, 0x8082u, 0x8088u, 0x808au, 0x8095u, 0x80a0u, 0x80a2u, 0x80a8u, 0x80aau, 0x8105u, 0x8111u, 0x8114u, 0x8116u,
+    0x8119u, 0x8125u, 0x8141u, 0x8144u, 0x8149u, 0x8150u, 0x8152u, 0x8155u, 0x8156u, 0x8158u, 0x8159u, 0x8164u, 0x8166u, 0x8169u, 0x8185u, 0x8189u,
+    0x8194u, 0x8196u, 0x8199u, 0x81a5u, 0x8200u, 0x8202u, 0x8208u, 0x820au, 0x8215u, 0x8220u, 0x8222u, 0x8228u, 0x822au, 0x8251u, 0x8254u, 0x8259u,
+    0x8265u, 0x8280u, 0x8282u, 0x8288u, 0x828au, 0x8295u, 0x82a0u, 0x82a2u, 0x82a8u, 0x82aau, 0x8414u, 0x8419u, 0x8441u, 0x8444u, 0x8451u, 0x8455u,
+    0x845au, 0x8461u, 0x8464u, 0x8469u, 0x8494u, 0x8499u, 0x8501u, 0x8509u, 0x8512u, 0x8515u, 0x851au, 0x8526u, 0x8529u, 0x8540u, 0x8541u, 0x8545u,
+    0x8548u, 0x8551u, 0x8554u, 0x8555u, 0x8556u, 0x8559u, 0x855au, 0x8565u, 0x8566u, 0x8568u, 0x856au, 0x8581u, 0x8584u, 0x8586u, 0x8589u, 0x8590u,
+    0x8592u, 0x8595u, 0x8598u, 0x85a6u, 0x8611u, 0x8616u, 0x8619u, 0x8625u, 0x8641u, 0x8644u, 0x8649u, 0x864au, 0x8650u, 0x8655u, 0x8659u, 0x865au,
+    0x8661u, 0x8666u, 0x866au, 0x8685u, 0x8691u, 0x869au, 0x86a4u, 0x8800u, 0x8802u, 0x8808u, 0x880au, 0x8815u, 0x8820u, 0x8822u, 0x8828u, 0x882au,
+    0x8841u, 0x8845u, 0x8851u, 0x8854u, 0x8859u, 0x8865u, 0x8869u, 0x8880u, 0x8882u, 0x8888u, 0x888au, 0x8895u, 0x88a0u, 0x88a2u, 0x88a8u, 0x88aau,
+    0x8905u, 0x8906u, 0x8911u, 0x8914u, 0x8916u, 0x8925u, 0x8941u, 0x8944u, 0x8946u, 0x8949u, 0x8950u, 0x8952u, 0x8955u, 0x895au, 0x8961u, 0x8964u,
+    0x8985u, 0x8996u, 0x8999u, 0x89a5u, 0x8a00u, 0x8a02u, 0x8a08u, 0x8a0au, 0x8a15u, 0x8a20u, 0x8a22u, 0x8a28u, 0x8a2au, 0x8a45u, 0x8a51u, 0x8a54u,
+    0x8a56u, 0x8a80u, 0x8a82u, 0x8a88u, 0x8a8au, 0x8a95u, 0x8aa0u, 0x8aa2u, 0x8aa8u, 0x8aaau, 0x9005u, 0x9011u, 0x9016u, 0x9018u, 0x9019u, 0x9025u,
+    0x9041u, 0x9046u, 0x9049u, 0x9055u, 0x9058u, 0x905au, 0x9069u, 0x906au, 0x9085u, 0x9091u, 0x9094u, 0x9096u, 0x9099u, 0x90a5u, 0x9101u, 0x9104u,
+    0x9106u, 0x9109u, 0x9110u, 0x9115u, 0x9118u, 0x911au, 0x9121u, 0x9124u, 0x9126u, 0x9129u, 0x9140u, 0x9145u, 0x9150u, 0x9151u, 0x9154u, 0x9155u,
+    0x9156u, 0x9159u, 0x9162u, 0x9165u, 0x9184u, 0x9186u, 0x9192u, 0x9195u, 0x9198u, 0x91a1u, 0x91a4u, 0x91a6u, 0x91a9u, 0x9205u, 0x9211u, 0x9214u,
+    0x9219u, 0x9225u, 0x9244u, 0x9246u, 0x9249u, 0x9250u, 0x9252u, 0x9255u, 0x9258u, 0x9266u, 0x9269u, 0x9285u, 0x9294u, 0x9296u, 0x92a9u, 0x9401u,
+    0x9404u, 0x9406u, 0x9410u, 0x9415u, 0x9418u, 0x9426u, 0x9440u, 0x944au, 0x9451u, 0x9454u, 0x9455u, 0x9456u, 0x9458u, 0x9459u, 0x9460u, 0x9461u,
+    0x9462u, 0x9465u, 0x9484u, 0x9486u, 0x9492u, 0x9494u, 0x9495u, 0x9498u, 0x94a1u, 0x94a9u, 0x9500u, 0x9505u, 0x9508u, 0x950au, 0x9510u, 0x9511u,
+    0x9514u, 0x9515u, 0x9516u, 0x9519u, 0x9521u, 0x9525u, 0x9529u, 0x952au, 0x9541u, 0x9544u, 0x9545u, 0x9546u, 0x9549u, 0x9550u, 0x9551u, 0x9552u,
+    0x9554u, 0x9555u, 0x9556u, 0x9558u, 0x9559u, 0x955au, 0x9561u, 0x9564u, 0x9565u, 0x9566u, 0x9569u, 0x9581u, 0x9585u, 0x9588u, 0x9591u, 0x9592u,
+    0x9594u, 0x9595u, 0x9596u, 0x9599u, 0x959au, 0x95a0u, 0x95a2u, 0x95a5u, 0x95a8u, 0x95aau, 0x9601u, 0x9604u, 0x9610u, 0x9615u, 0x9619u, 0x9620u,
+    0x9626u, 0x9629u, 0x9645u, 0x9648u, 0x9649u, 0x9651u, 0x9652u, 0x9655u, 0x9656u, 0x9659u, 0x9665u, 0x9668u, 0x9682u, 0x9684u, 0x9689u, 0x968au,
+    0x9692u, 0x9694u, 0x9695u, 0x96a4u, 0x96a6u, 0x96a9u, 0x9805u, 0x9816u, 0x9819u, 0x9825u, 0x9841u, 0x9846u, 0x9850u, 0x9852u, 0x9855u, 0x9856u,
+    0x985au, 0x9864u, 0x9865u, 0x9885u, 0x9891u, 0x9896u, 0x9899u, 0x98a5u, 0x9904u, 0x9906u, 0x9909u, 0x9910u, 0x9912u, 0x9915u, 0x9918u, 0x991au,
+    0x9920u, 0x9921u, 0x9924u, 0x9926u, 0x9940u, 0x9942u, 0x9945u, 0x9948u, 0x994au, 0x9951u, 0x9954u, 0x9955u, 0x9956u, 0x9959u, 0x9962u, 0x9965u,
+    0x9966u, 0x996au, 0x9981u, 0x9984u, 0x9990u, 0x9992u, 0x9995u, 0x999au, 0x99a1u, 0x99a6u, 0x9a05u, 0x9a15u, 0x9a25u, 0x9a44u, 0x9a46u, 0x9a49u,
+    0x9a50u, 0x9a55u, 0x9a58u, 0x9a61u, 0x9a85u, 0x9a91u, 0x9a94u, 0x9a95u, 0x9a96u, 0xa000u, 0xa002u, 0xa008u, 0xa00au, 0xa015u, 0xa020u, 0xa022u,
+    0xa028u, 0xa02au, 0xa045u, 0xa051u, 0xa054u, 0xa056u, 0xa059u, 0xa080u, 0xa082u, 0xa088u, 0xa08au, 0xa095u, 0xa0a0u, 0xa0a2u, 0xa0a8u, 0xa0aau,
+    0xa105u, 0xa109u, 0xa111u, 0xa114u, 0xa116u, 0xa119u, 0xa11au, 0xa146u, 0xa149u, 0xa151u, 0xa155u, 0xa158u, 0xa15au, 0xa161u, 0xa164u, 0xa185u,
+    0xa190u, 0xa192u, 0xa196u, 0xa199u, 0xa202u, 0xa208u, 0xa20au, 0xa210u, 0xa219u, 0xa222u, 0xa228u, 0xa22au, 0xa245u, 0xa251u, 0xa256u, 0xa259u,
+    0xa265u, 0xa280u, 0xa282u, 0xa288u, 0xa28au, 0xa295u, 0xa2a0u, 0xa2a2u, 0xa2a8u, 0xa2aau, 0xa419u, 0xa425u, 0xa441u, 0xa444u, 0xa450u, 0xa454u,
+    0xa455u, 0xa458u, 0xa45au, 0xa461u, 0xa465u, 0xa466u, 0xa468u, 0xa469u, 0xa485u, 0xa506u, 0xa509u, 0xa510u, 0xa512u, 0xa515u, 0xa518u, 0xa526u,
+    0xa529u, 0xa542u, 0xa545u, 0xa551u, 0xa554u, 0xa555u, 0xa556u, 0xa559u, 0xa565u, 0xa56au, 0xa581u, 0xa584u, 0xa585u, 0xa586u, 0xa589u, 0xa592u,
+    0xa595u, 0xa598u, 0xa605u, 0xa611u, 0xa616u, 0xa61au, 0xa621u, 0xa625u, 0xa644u, 0xa646u, 0xa64au, 0xa652u, 0xa655u, 0xa656u, 0xa658u, 0xa660u,
+    0xa662u, 0xa686u, 0xa690u, 0xa695u, 0xa696u, 0xa699u, 0xa6a1u, 0xa6a4u, 0xa6a6u, 0xa800u, 0xa802u, 0xa808u, 0xa80au, 0xa820u, 0xa822u, 0xa828u,
+    0xa82au, 0xa851u, 0xa854u, 0xa856u, 0xa859u, 0xa880u, 0xa882u, 0xa888u, 0xa88au, 0xa895u, 0xa8a0u, 0xa8a2u, 0xa8a8u, 0xa8aau, 0xa905u, 0xa914u,
+    0xa919u, 0xa921u, 0xa925u, 0xa941u, 0xa950u, 0xa955u, 0xa95au, 0xa961u, 0xa966u, 0xa969u, 0xa990u, 0xa996u, 0xaa00u, 0xaa02u, 0xaa08u, 0xaa0au,
+    0xaa20u, 0xaa22u, 0xaa28u, 0xaa2au, 0xaa51u, 0xaa54u, 0xaa56u, 0xaa80u, 0xaa82u, 0xaa88u, 0xaa8au, 0xaa95u, 0xaaa0u, 0xaaa2u, 0xaaa8u, 0xaaaau,
+};
+__constant__ __attribute__((aligned(16))) uint32_t kIq1sPair[2][16] = {
+    { 0xbf60bf60u, 0xbf603e00u, 0xbf603f90u, 0xbf600000u, 0x3e00bf60u, 0x3e003e00u, 0x3e003f90u, 0x3e000000u, 0x3f90bf60u, 0x3f903e00u, 0x3f903f90u, 0x3f900000u, 0x0000bf60u, 0x00003e00u, 0x00003f90u, 0x00000000u },
+    { 0xbf90bf90u, 0xbf90be00u, 0xbf903f60u, 0xbf900000u, 0xbe00bf90u, 0xbe00be00u, 0xbe003f60u, 0xbe000000u, 0x3f60bf90u, 0x3f60be00u, 0x3f603f60u, 0x3f600000u, 0x0000bf90u, 0x0000be00u, 0x00003f60u, 0x00000000u },
+};
+__constant__ __attribute__((aligned(16))) u2 kIq3xxsBf16[256] = {
+    {0x40804080u, 0x40804080u}, {0x408041a0u, 0x40804080u}, {0x40804210u, 0x40804080u}, {0x41404140u, 0x40804080u},
+    {0x414041e0u, 0x40804080u}, {0x41404278u, 0x40804080u}, {0x41a04080u, 0x40804080u}, {0x41a041a0u, 0x40804080u},
+    {0x41e04140u, 0x40804080u}, {0x421041a0u, 0x40804080u}, {0x427841e0u, 0x40804080u}, {0x42784230u, 0x40804080u},
+    {0x40804140u, 0x40804140u}, {0x408041e0u, 0x40804140u}, {0x41404080u, 0x40804140u}, {0x414041a0u, 0x40804140u},
+    {0x41a04140u, 0x40804140u}, {0x41a04230u, 0x40804140u}, {0x41e04080u, 0x40804140u}, {0x41e041a0u, 0x40804140u},
+    {0x42104140u, 0x40804140u}, {0x42304210u, 0x40804140u}, {0x42784080u, 0x40804140u}, {0x40804080u, 0x408041a0u},
+    {0x408041a0u, 0x408041a0u}, {0x40804210u, 0x408041a0u}, {0x41404140u, 0x408041a0u}, {0x41a04080u, 0x408041a0u},
+    {0x41a041a0u, 0x408041a0u}, {0x41e04140u, 0x408041a0u}, {0x41e041e0u, 0x408041a0u}, {0x41e04278u, 0x408041a0u},
+    {0x42304140u, 0x408041a0u}, {0x42304278u, 0x408041a0u}, {0x42784230u, 0x408041a0u}, {0x40804140u, 0x408041e0u},
+    {0x40804278u, 0x408041e0u}, {0x41404080u, 0x408041e0u}, {0x414041a0u, 0x408041e0u}, {0x41a04230u, 0x408041e0u},
+    {0x42784080u, 0x408041e0u}, {0x414041e0u, 0x40804210u}, {0x41e04278u, 0x40804210u}, {0x42104210u, 0x40804210u},
+    {0x42304278u, 0x40804210u}, {0x427841e0u, 0x40804210u}, {0x42784230u, 0x40804210u}, {0x40804140u, 0x40804230u},
+    {0x40804278u, 0x40804230u}, {0x41e041a0u, 0x40804230u}, {0x423041a0u, 0x40804230u}, {0x41e04230u, 0x40804250u},
+    {0x42504210u, 0x40804250u}, {0x41404080u, 0x40804278u}, {0x41404210u, 0x40804278u}, {0x41404250u, 0x40804278u},
+    {0x421041e0u, 0x40804278u}, {0x42504140u, 0x40804278u}, {0x40804140u, 0x41404080u}, {0x408041e0u, 0x41404080u},
+    {0x41404080u, 0x41404080u}, {0x414041a0u, 0x41404080u}, {0x41a04140u, 0x41404080u}, {0x41a041e0u, 0x41404080u},
+    {0x41e04080u, 0x41404080u}, {0x41e041a0u, 0x41404080u}, {0x41e04210u, 0x41404080u}, {0x42104278u, 0x41404080u},
+    {0x42304080u, 0x41404080u}, {0x40804080u, 0x41404140u}, {0x408041a0u, 0x41404140u}, {0x41404140u, 0x41404140u},
+    {0x41a04080u, 0x41404140u}, {0x41a041a0u, 0x41404140u}, {0x40804140u, 0x414041a0u}, {0x408041e0u, 0x414041a0u},
+    {0x41404080u, 0x414041a0u}, {0x414041a0u, 0x414041a0u}, {0x41a04140u, 0x414041a0u}, {0x41e04080u, 0x414041a0u},
+    {0x427841a0u, 0x414041a0u}, {0x40804080u, 0x414041e0u}, {0x408041a0u, 0x414041e0u}, {0x41a04080u, 0x414041e0u},
+    {0x41e04140u, 0x414041e0u}, {0x42104250u, 0x414041e0u}, {0x42504250u, 0x414041e0u}, {0x40804140u, 0x41404210u},
+    {0x40804230u, 0x41404210u}, {0x42304080u, 0x41404210u}, {0x41a04080u, 0x41404230u}, {0x41a04210u, 0x41404230u},
+    {0x42104250u, 0x41404230u}, {0x42784140u, 0x41404230u}, {0x40804230u, 0x41404250u}, {0x41a041a0u, 0x41404278u},
+    {0x42104080u, 0x41404278u}, {0x40804080u, 0x41a04080u}, {0x408041a0u, 0x41a04080u}, {0x41404140u, 0x41a04080u},
+    {0x414041e0u, 0x41a04080u}, {0x41a04080u, 0x41a04080u}, {0x41a041a0u, 0x41a04080u}, {0x41a04250u, 0x41a04080u},
+    {0x41e04140u, 0x41a04080u}, {0x421041a0u, 0x41a04080u}, {0x40804140u, 0x41a04140u}, {0x408041e0u, 0x41a04140u},
+    {0x40804230u, 0x41a04140u}, {0x41404080u, 0x41a04140u}, {0x414041a0u, 0x41a04140u}, {0x41a04140u, 0x41a04140u},
+    {0x41e04080u, 0x41a04140u}, {0x425041e0u, 0x41a04140u}, {0x42504278u, 0x41a04140u}, {0x42784080u, 0x41a04140u},
+    {0x40804080u, 0x41a041a0u}, {0x408041a0u, 0x41a041a0u}, {0x41404140u, 0x41a041a0u}, {0x41404278u, 0x41a041a0u},
+    {0x41a04080u, 0x41a041a0u}, {0x41a041a0u, 0x41a041a0u}, {0x41e04278u, 0x41a041a0u}, {0x42104080u, 0x41a041a0u},
+    {0x42304230u, 0x41a041a0u}, {0x40804140u, 0x41a041e0u}, {0x41404080u, 0x41a041e0u}, {0x41404210u, 0x41a041e0u},
+    {0x42784080u, 0x41a041e0u}, {0x42784210u, 0x41a041e0u}, {0x41e04230u, 0x41a04210u}, {0x423041e0u, 0x41a04210u},
+    {0x408041e0u, 0x41a04230u}, {0x41a04278u, 0x41a04230u}, {0x42104140u, 0x41a04230u}, {0x42784210u, 0x41a04230u},
+    {0x40804140u, 0x41a04278u}, {0x408041e0u, 0x41a04278u}, {0x41404250u, 0x41a04278u}, {0x42104230u, 0x41a04278u},
+    {0x40804140u, 0x41e04080u}, {0x41404080u, 0x41e04080u}, {0x414041a0u, 0x41e04080u}, {0x41a04140u, 0x41e04080u},
+    {0x41a041e0u, 0x41e04080u}, {0x42304080u, 0x41e04080u}, {0x42504230u, 0x41e04080u}, {0x427841a0u, 0x41e04080u},
+    {0x40804080u, 0x41e04140u}, {0x408041a0u, 0x41e04140u}, {0x41a04080u, 0x41e04140u}, {0x41e04140u, 0x41e04140u},
+    {0x42104210u, 0x41e04140u}, {0x42104250u, 0x41e04140u}, {0x40804140u, 0x41e041a0u}, {0x408041e0u, 0x41e041a0u},
+    {0x41404080u, 0x41e041a0u}, {0x41a04230u, 0x41e041a0u}, {0x423041a0u, 0x41e041a0u}, {0x427841a0u, 0x41e041a0u},
+    {0x41404140u, 0x41e041e0u}, {0x41e041e0u, 0x41e041e0u}, {0x41e04080u, 0x41e04210u}, {0x42104278u, 0x41e04210u},
+    {0x427841a0u, 0x41e04210u}, {0x40804080u, 0x41e04230u}, {0x40804250u, 0x41e04230u}, {0x41a041a0u, 0x41e04230u},
+    {0x42304230u, 0x41e04230u}, {0x41404210u, 0x41e04250u}, {0x41e04250u, 0x41e04250u}, {0x425041e0u, 0x41e04250u},
+    {0x41e041e0u, 0x41e04278u}, {0x42504080u, 0x41e04278u}, {0x40804210u, 0x42104080u}, {0x41404278u, 0x42104080u},
+    {0x41e04230u, 0x42104080u}, {0x41e04278u, 0x42104080u}, {0x423041e0u, 0x42104080u}, {0x42304278u, 0x42104080u},
+    {0x42784210u, 0x42104140u}, {0x41a04080u, 0x421041a0u}, {0x41e04278u, 0x421041a0u}, {0x42104080u, 0x421041a0u},
+    {0x42504080u, 0x421041a0u}, {0x42504250u, 0x421041a0u}, {0x40804278u, 0x421041e0u}, {0x42104230u, 0x421041e0u},
+    {0x40804210u, 0x42104210u}, {0x42304140u, 0x42104210u}, {0x42504210u, 0x42104210u}, {0x41a04230u, 0x42104230u},
+    {0x421041e0u, 0x42104230u}, {0x42784080u, 0x42104230u}, {0x40804230u, 0x42104278u}, {0x41404080u, 0x42104278u},
+    {0x414041a0u, 0x42104278u}, {0x41e04080u, 0x42104278u}, {0x414041a0u, 0x42304080u}, {0x42104140u, 0x42304080u},
+    {0x42784080u, 0x42304080u}, {0x40804080u, 0x42304140u}, {0x40804250u, 0x42304140u}, {0x41a04250u, 0x42304140u},
+    {0x42304230u, 0x42304140u}, {0x41404210u, 0x423041a0u}, {0x41e041a0u, 0x423041a0u}, {0x427841a0u, 0x423041a0u},
+    {0x408041a0u, 0x423041e0u}, {0x423041e0u, 0x423041e0u}, {0x41404080u, 0x42304210u}, {0x41a041e0u, 0x42304210u},
+    {0x41a04278u, 0x42304210u}, {0x427841a0u, 0x42304210u}, {0x408041a0u, 0x42304230u}, {0x41e04140u, 0x42304230u},
+    {0x42304080u, 0x42304250u}, {0x41a04210u, 0x42304278u}, {0x421041a0u, 0x42304278u}, {0x41a04210u, 0x42504080u},
+    {0x42104210u, 0x42504080u}, {0x42104250u, 0x42504080u}, {0x42504210u, 0x42504080u}, {0x41a04140u, 0x42504140u},
+    {0x42504140u, 0x42504140u}, {0x41404278u, 0x425041a0u}, {0x42504210u, 0x425041a0u}, {0x41e04080u, 0x425041e0u},
+    {0x41e04250u, 0x425041e0u}, {0x42104210u, 0x42504210u}, {0x40804230u, 0x42504230u}, {0x423041a0u, 0x42504230u},
+    {0x41e041e0u, 0x42504250u}, {0x408041e0u, 0x42504278u}, {0x41a04140u, 0x42504278u}, {0x408041e0u, 0x42784080u},
+    {0x40804230u, 0x42784080u}, {0x40804278u, 0x42784080u}, {0x41404080u, 0x42784080u}, {0x41e041a0u, 0x42784080u},
+    {0x423041a0u, 0x42784080u}, {0x41a04250u, 0x42784140u}, {0x42104080u, 0x42784140u}, {0x414041a0u, 0x427841a0u},
+    {0x42104230u, 0x427841a0u}, {0x423041a0u, 0x427841a0u}, {0x40804080u, 0x427841e0u}, {0x41404230u, 0x427841e0u},
+    {0x41e041e0u, 0x427841e0u}, {0x42504080u, 0x427841e0u}, {0x41a04140u, 0x42784210u}, {0x42104140u, 0x42784210u},
+    {0x40804080u, 0x42784230u}, {0x408041a0u, 0x42784230u}, {0x41a04210u, 0x42784230u}, {0x41e04080u, 0x42784250u},
+};
+template <int MR, bool UL = false>
+__device__ __forceinline__ v8f iq1w_tile(const uint8_t* __restrict__ row,
+                                         const __hip_bfloat16* __restrict__ xr, int K, int wave, int kw, int h,
+                                         const uint16_t* __restrict__ s_iq1, const uint32_t* __restrict__ s_pair,
+                                         bool dead = false) {
+    v8f acc;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.f;
+    const v8f zero = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int nb = K >> 8;
+    u2 qs_v[2] = {};
+    u2 qh_v = {};
+    uint32_t dv = 0;
+    auto load = [&](int b) {
+        const uint8_t* blk = row + (size_t)b * 50;
+        dv = *(const u16a2*)blk;
+        qs_v[0] = *(gu2a2)(const void*)(blk + 2 + 16 * h);
+        qs_v[1] = *(gu2a2)(const void*)(blk + 10 + 16 * h);
+        qh_v    = *(gu2a2)(const void*)(blk + 34 + 8 * h);
+    };
+    if (wave < nb) load(wave);
+    for (int b = wave; b < nb; b += kw) {
+        const u2 own_qs0 = qs_v[0], own_qs1 = qs_v[1], own_qh = qh_v;
+        const float d = h2f(dv);
+        if (b + kw < nb) load(b + kw);
+        const u2 rcv_qs0 = { swap16(own_qs0.x), swap16(own_qs0.y) };
+        const u2 rcv_qs1 = { swap16(own_qs1.x), swap16(own_qs1.y) };
+        const u2 rcv_qh  = { swap16(own_qh.x),  swap16(own_qh.y)  };
+        const uint32_t qs_lo[4] = { own_qs0.x, own_qs0.y, own_qs1.x, own_qs1.y };
+        const uint32_t qs_hi[4] = { rcv_qs0.x, rcv_qs0.y, rcv_qs1.x, rcv_qs1.y };
+        const uint32_t qh_lo[4] = { own_qh.x & 0xffffu, own_qh.x >> 16, own_qh.y & 0xffffu, own_qh.y >> 16 };
+        const uint32_t qh_hi[4] = { rcv_qh.x & 0xffffu, rcv_qh.x >> 16, rcv_qh.y & 0xffffu, rcv_qh.y >> 16 };
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const bool mine = (u >> 2) == h;
+            const uint32_t qsu = mine ? qs_lo[u & 3] : qs_hi[u & 3];
+            const uint32_t qhu = mine ? qh_lo[u & 3] : qh_hi[u & 3];
+            const float dl = d * (float)(int)(2 * ((qhu >> 12) & 7u) + 1);
+            const uint32_t* lut = s_pair + (((qhu >> 15) & 1u) << 4);
+            v8f dd;
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int G = 2 * s + h;
+                const unsigned gi = ((qsu >> (8 * G)) & 255u) | (((qhu >> (3 * G)) & 7u) << 8);
+                const unsigned pk = s_iq1[gi];
+                const u4 bw = { lut[pk & 15u], lut[(pk >> 4) & 15u], lut[(pk >> 8) & 15u], lut[(pk >> 12) & 15u] };
+                const v4f bf = __builtin_bit_cast(v4f, bw);
+                v4f a = {0.f, 0.f, 0.f, 0.f};
+                if constexpr (UL) {
+                    a = *(const v4f*)(xr + b * 256 + u * 32 + s * 16 + h * 8);
+                    if (dead) a = v4f{0.f, 0.f, 0.f, 0.f};
+                } else if (xr) a = *(const v4f*)(xr + b * 256 + u * 32 + s * 16 + h * 8);
+                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
+            }
+#pragma unroll
+            for (int j = 0; j < MR; ++j) acc[j] = __builtin_fmaf(dd[j], dl, acc[j]);
+        }
+    }
+    return acc;
+}
+
+template <int MR, bool UL = false>
+__device__ __forceinline__ v8f iq3w_tile(const uint8_t* __restrict__ row,
+                                         const __hip_bfloat16* __restrict__ xr, int K, int wave, int kw, int h,
+                                         const u2* __restrict__ s_iq3, bool dead = false) {
+    v8f acc;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.f;
+    const v8f zero = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int nb = K >> 8;
+    u2 cv[4] = {};
+    u2 av[2] = {};
+    uint32_t dv = 0;
+    auto load = [&](int b) {
+        const uint8_t* blk = row + (size_t)b * 98;
+        dv = *(const u16a2*)blk;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) cv[i] = *(gu2a2)(const void*)(blk + 2 + 8 * (4 * h + i));
+        av[0] = *(gu2a2)(const void*)(blk + 66 + 16 * h);
+        av[1] = *(gu2a2)(const void*)(blk + 74 + 16 * h);
+    };
+    if (wave < nb) load(wave);
+    for (int b = wave; b < nb; b += kw) {
+        u2 own_c[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) own_c[i] = cv[i];
+        const u2 own_a0 = av[0], own_a1 = av[1];
+        const float d = h2f(dv);
+        if (b + kw < nb) load(b + kw);
+        u2 rcv_c[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { rcv_c[i].x = swap16(own_c[i].x); rcv_c[i].y = swap16(own_c[i].y); }
+        const u2 rcv_a0 = { swap16(own_a0.x), swap16(own_a0.y) };
+        const u2 rcv_a1 = { swap16(own_a1.x), swap16(own_a1.y) };
+        const uint32_t a_lo[4] = { own_a0.x, own_a0.y, own_a1.x, own_a1.y };
+        const uint32_t a_hi[4] = { rcv_a0.x, rcv_a0.y, rcv_a1.x, rcv_a1.y };
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const bool mine = (u >> 2) == h;
+            const u2 cw = mine ? own_c[u & 3] : rcv_c[u & 3];
+            const uint32_t aux = mine ? a_lo[u & 3] : a_hi[u & 3];
+            const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+            v8f dd;
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int G = 2 * s + h;
+                const uint32_t cword = s ? cw.y : cw.x;
+                const unsigned gi0 = (cword >> (16 * h)) & 255u;
+                const unsigned gi1 = (cword >> (16 * h + 8)) & 255u;
+                const unsigned sx = (aux >> (7 * G)) & 127u;
+                const u2 g0 = s_iq3[gi0], g1 = s_iq3[gi1];
+                const u4 bw = {
+                    g0.x ^ gw_sign_word(sx, 0), g0.y ^ gw_sign_word(sx, 1),
+                    g1.x ^ gw_sign_word(sx, 2), g1.y ^ gw_sign_word(sx, 3)
+                };
+                const v4f bf = __builtin_bit_cast(v4f, bw);
+                v4f a = {0.f, 0.f, 0.f, 0.f};
+                if constexpr (UL) {
+                    a = *(const v4f*)(xr + b * 256 + u * 32 + s * 16 + h * 8);
+                    if (dead) a = v4f{0.f, 0.f, 0.f, 0.f};
+                } else if (xr) a = *(const v4f*)(xr + b * 256 + u * 32 + s * 16 + h * 8);
+                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
+            }
+#pragma unroll
+            for (int j = 0; j < MR; ++j) acc[j] = __builtin_fmaf(dd[j], db, acc[j]);
+        }
+    }
+    return acc;
+}
+
+template <int TY>
+__device__ __forceinline__ void iqw_load_lds(uint16_t* s_iq1, uint32_t* s_pair, u2* s_iq3, int tid, int nt) {
+    if constexpr (TY == 4) {
+        for (int i = tid; i < 512; i += nt)
+            ((u2*)s_iq1)[i] = ((const u2*)(const void*)kIq1sPack)[i];
+        if (tid < 32) s_pair[tid] = ((const uint32_t*)(const void*)kIq1sPair)[tid];
+    } else if constexpr (TY == 5) {
+        for (int i = tid; i < 256; i += nt) s_iq3[i] = kIq3xxsBf16[i];
+    }
+}
+
+/* Single-pass 5-wave kernel for nb == 5 (K == 1280, DeepSeek-V4.1 TP=2 even down projection):
+ * 5 waves (160 threads) = 1 N-tile/WG, 1 block/wave, zero K-loop, zero double-buffering registers.
+ * Works identically for IQ2_XXS (TY=1), IQ1_S (TY=4), and IQ3_XXS (TY=5). */
+template <int TY, class CH>
+__global__ __launch_bounds__(5 * 32) void iqw_moe_k5_kernel(const uint8_t* __restrict__ W,
+        const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
+        long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
+        int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int BB = (TY == 1) ? 66 : (TY == 4) ? 50 : 98;
+    __shared__ float sP[2][5][16][16];
+    __shared__ unsigned s_has[kGwNe / 32];
+    __shared__ int s_pass[kGwListMax];
+    __shared__ int s_np;
+    __shared__ uint16_t s_iq1[TY == 4 ? 2048 : 1];
+    __shared__ uint32_t s_pair[TY == 4 ? 32 : 1];
+    __shared__ u2 s_iq3[TY == 5 ? 256 : 1];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int c = lane & 15, h = lane >> 4;
+    const int n0 = (int)blockIdx.x * 16;
+    const bool live = n0 < N;
+    const int L = ne < T ? ne : T;
+    iqw_load_lds<TY>(s_iq1, s_pair, s_iq3, tid, 160);
+    for (int wi = wave; wi * 32 < ne; wi += 5) {
+        const int e = wi * 32 + lane;
+        bool has = false;
+        if (e < ne) {
+            int a = off[e], b = off[e + 1];
+            a = a < 0 ? 0 : (a > T ? T : a);
+            b = b < a ? a : (b > T ? T : b);
+            has = b > a;
+        }
+        const unsigned bal = (unsigned)__ballot(has);
+        if (lane == 0) s_has[wi] = bal;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int skip = (int)blockIdx.y, k = 0, np = 0;
+        for (int wi = 0; wi * 32 < ne && k < L; ++wi)
+            for (unsigned m = s_has[wi]; m && k < L; m &= m - 1u) {
+                ++k;
+                if (skip) { --skip; continue; }
+                skip = (int)gridDim.y - 1;
+                const int e = wi * 32 + __builtin_ctz(m);
+                int r0 = off[e], r1 = off[e + 1];
+                r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
+                r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
+                for (int p0 = r0; p0 < r1 && np < kGwListMax; p0 += 16)
+                    s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < 16 ? r1 - p0 : 16) - 1) << 20);
+            }
+        s_np = np;
+    }
+    __syncthreads();
+    const int np = __builtin_amdgcn_readfirstlane(s_np);
+    for (int q = 0; q < np; ++q) {
+        const int pk = __builtin_amdgcn_readfirstlane(s_pass[q]);
+        const int e = pk & 1023, p0 = (pk >> 10) & 1023, Mp = (pk >> 20) + 1;
+        const uint8_t* we = Wtab ? Wtab[e] : W + (size_t)e * w_es;
+        const uint8_t* row = we + (size_t)(live ? n0 + c : c) * 5 * BB;
+        const __hip_bfloat16* xr = x;
+        bool dead = false;
+        if (c < Mp) {
+            const int i = p0 + c, flat = sorted[i];
+            const int tok = flat < 0 ? -1 : (a_sorted ? i : flat / top_k);
+            if (tok >= 0 && tok < AR) xr = x + (size_t)tok * x_ld;
+            else dead = true;
+        }
+        v8f acc;
+        if constexpr (TY == 1)
+            acc = iq2w_tile<8, true, true>(row, xr, 1280, wave, 5, h, dead);
+        else if constexpr (TY == 4)
+            acc = iq1w_tile<8, true>(row, xr, 1280, wave, 5, h, s_iq1, s_pair, dead);
+        else
+            acc = iq3w_tile<8, true>(row, xr, 1280, wave, 5, h, s_iq3, dead);
+        float (*sp)[16][16] = sP[q & 1];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sp[wave][h * 8 + j][c] = acc[j];
+        __syncthreads();
+        for (int idx = tid; idx < 256 && live; idx += 160) {
+            const int r = idx >> 4, cc = idx & 15;
+            if (r >= Mp) continue;
+            float sum = sp[0][r][cc] + sp[1][r][cc] + sp[2][r][cc] + sp[3][r][cc] + sp[4][r][cc];
+            y[(size_t)(p0 + r) * y_ld + n0 + cc] = __float2bfloat16(sum);
+        }
+    }
+    if (blockIdx.y == 0 && live && wave == 0 && h == 0) {
+        int lo0 = __builtin_amdgcn_readfirstlane(off[0]);
+        int hi0 = __builtin_amdgcn_readfirstlane(off[ne]);
+        lo0 = lo0 < 0 ? 0 : (lo0 > T ? T : lo0);
+        hi0 = hi0 < lo0 ? lo0 : (hi0 > T ? T : hi0);
+        const __hip_bfloat16 z = __float2bfloat16(0.f);
+        for (int r = 0; r < lo0; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+        for (int r = hi0; r < T; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+template <int TY, class CH>
+__global__ __launch_bounds__(KW * 32) void iqw_moe_kernel(const uint8_t* __restrict__ W,
+        const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
+        long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
+        int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int BB = (TY == 4) ? 50 : 98;
+    __shared__ float sP[2][KW][16][16];
+    __shared__ unsigned s_has[kGwNe / 32];
+    __shared__ uint16_t s_iq1[TY == 4 ? 2048 : 1];
+    __shared__ uint32_t s_pair[TY == 4 ? 32 : 1];
+    __shared__ u2 s_iq3[TY == 5 ? 256 : 1];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int c = lane & 15, h = lane >> 4;
+    const int kw = iq2w_kw(K), tile = blockIdx.x * (KW / kw) + wave / kw;
+    const bool live = tile * 16 < N;
+    const int n0 = (live ? tile : 0) * 16;
+    const int L = ne < T ? ne : T;
+    iqw_load_lds<TY>(s_iq1, s_pair, s_iq3, tid, KW * 32);
+    for (int wi = wave; wi * 32 < ne; wi += KW) {
+        const int e = wi * 32 + lane;
+        bool has = false;
+        if (e < ne) {
+            int a = off[e], b = off[e + 1];
+            a = a < 0 ? 0 : (a > T ? T : a);
+            b = b < a ? a : (b > T ? T : b);
+            has = b > a;
+        }
+        const unsigned bal = (unsigned)__ballot(has);
+        if (lane == 0) s_has[wi] = bal;
+    }
+    __syncthreads();
+    int skip = (int)blockIdx.y, k = 0, pp = 0;
+    for (int wi = 0; wi * 32 < ne && k < L; ++wi) {
+        for (unsigned m = (unsigned)__builtin_amdgcn_readfirstlane((int)s_has[wi]); m && k < L; m &= m - 1u) {
+            ++k;
+            if (skip) { --skip; continue; }
+            skip = (int)gridDim.y - 1;
+            const int e = wi * 32 + __builtin_ctz(m);
+            int r0 = __builtin_amdgcn_readfirstlane(off[e]), r1 = __builtin_amdgcn_readfirstlane(off[e + 1]);
+            r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
+            r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
+            const uint8_t* we = Wtab ? Wtab[e] : W + (size_t)e * w_es;
+            const uint8_t* row = we + (size_t)(n0 + c) * (K >> 8) * BB;
+            for (int p0 = r0; p0 < r1; p0 += 16, ++pp) {
+                const int Mp = r1 - p0 < 16 ? r1 - p0 : 16;
+                const __hip_bfloat16* xr = x;
+                bool dead = false;
+                if (c < Mp) {
+                    const int i = p0 + c, flat = sorted[i];
+                    const int tok = flat < 0 ? -1 : (a_sorted ? i : flat / top_k);
+                    if (tok >= 0 && tok < AR) xr = x + (size_t)tok * x_ld;
+                    else dead = true;
+                }
+                const v8f acc = (TY == 4)
+                    ? iq1w_tile<8, true>(row, xr, K, wave % kw, kw, h, s_iq1, s_pair, dead)
+                    : iq3w_tile<8, true>(row, xr, K, wave % kw, kw, h, s_iq3, dead);
+                tile_out<__hip_bfloat16>(sP[pp & 1], acc, wave, kw, c, h, Mp,
+                                         [&](int r) { return y + (size_t)(p0 + r) * y_ld; }, n0, live);
+            }
+        }
+    }
+    if (blockIdx.y == 0 && live && (wave % kw) == 0 && h == 0) {
+        int lo0 = __builtin_amdgcn_readfirstlane(off[0]);
+        int hi0 = __builtin_amdgcn_readfirstlane(off[ne]);
+        lo0 = lo0 < 0 ? 0 : (lo0 > T ? T : lo0);
+        hi0 = hi0 < lo0 ? lo0 : (hi0 > T ? T : hi0);
+        const __hip_bfloat16 z = __float2bfloat16(0.f);
+        for (int r = 0; r < lo0; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+        for (int r = hi0; r < T; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+template <int TY, class CH>
+__global__ __launch_bounds__(KW * 32) void iqw_moe_sa_kernel(const uint8_t* __restrict__ W,
+        const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
+        long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
+        int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int BB = (TY == 4) ? 50 : 98;
+    __shared__ float sP[2][KW][16][16];
+    __shared__ unsigned s_has[kGwNe / 32];
+    __shared__ int s_pass[kGwListMax];
+    __shared__ int s_np;
+    __shared__ uint16_t s_iq1[TY == 4 ? 2048 : 1];
+    __shared__ uint32_t s_pair[TY == 4 ? 32 : 1];
+    __shared__ u2 s_iq3[TY == 5 ? 256 : 1];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int c = lane & 15, h = lane >> 4;
+    const int kw = iq2w_kw(K), tile = blockIdx.x * (KW / kw) + wave / kw;
+    const bool live = tile * 16 < N;
+    const int n0 = (live ? tile : 0) * 16;
+    const int L = ne < T ? ne : T;
+    iqw_load_lds<TY>(s_iq1, s_pair, s_iq3, tid, KW * 32);
+    for (int wi = wave; wi * 32 < ne; wi += KW) {
+        const int e = wi * 32 + lane;
+        bool has = false;
+        if (e < ne) {
+            int a = off[e], b = off[e + 1];
+            a = a < 0 ? 0 : (a > T ? T : a);
+            b = b < a ? a : (b > T ? T : b);
+            has = b > a;
+        }
+        const unsigned bal = (unsigned)__ballot(has);
+        if (lane == 0) s_has[wi] = bal;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int skip = (int)blockIdx.y, k = 0, np = 0;
+        for (int wi = 0; wi * 32 < ne && k < L; ++wi)
+            for (unsigned m = s_has[wi]; m && k < L; m &= m - 1u) {
+                ++k;
+                if (skip) { --skip; continue; }
+                skip = (int)gridDim.y - 1;
+                const int e = wi * 32 + __builtin_ctz(m);
+                int r0 = off[e], r1 = off[e + 1];
+                r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
+                r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
+                for (int p0 = r0; p0 < r1 && np < kGwListMax; p0 += 16)
+                    s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < 16 ? r1 - p0 : 16) - 1) << 20);
+            }
+        s_np = np;
+    }
+    __syncthreads();
+    const int np = __builtin_amdgcn_readfirstlane(s_np);
+    for (int q = 0; q < np; ++q) {
+        const int pk = __builtin_amdgcn_readfirstlane(s_pass[q]);
+        const int e = pk & 1023, p0 = (pk >> 10) & 1023, Mp = (pk >> 20) + 1;
+        const uint8_t* we = Wtab ? Wtab[e] : W + (size_t)e * w_es;
+        const uint8_t* row = we + (size_t)(n0 + c) * (K >> 8) * BB;
+        const __hip_bfloat16* xr = x;
+        bool dead = false;
+        if (c < Mp) {
+            const int i = p0 + c, flat = sorted[i];
+            const int tok = flat < 0 ? -1 : (a_sorted ? i : flat / top_k);
+            if (tok >= 0 && tok < AR) xr = x + (size_t)tok * x_ld;
+            else dead = true;
+        }
+        const v8f acc = (TY == 4)
+            ? iq1w_tile<8, true>(row, xr, K, wave % kw, kw, h, s_iq1, s_pair, dead)
+            : iq3w_tile<8, true>(row, xr, K, wave % kw, kw, h, s_iq3, dead);
+        tile_out<__hip_bfloat16>(sP[q & 1], acc, wave, kw, c, h, Mp,
+                                 [&](int r) { return y + (size_t)(p0 + r) * y_ld; }, n0, live);
+    }
+    if (blockIdx.y == 0 && live && (wave % kw) == 0 && h == 0) {
+        int lo0 = __builtin_amdgcn_readfirstlane(off[0]);
+        int hi0 = __builtin_amdgcn_readfirstlane(off[ne]);
+        lo0 = lo0 < 0 ? 0 : (lo0 > T ? T : lo0);
+        hi0 = hi0 < lo0 ? lo0 : (hi0 > T ? T : hi0);
+        const __hip_bfloat16 z = __float2bfloat16(0.f);
+        for (int r = 0; r < lo0; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+        for (int r = hi0; r < T; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 }  // namespace
 
 /* 1 when the shape is not served here (the caller runs its own kernel), else RAD_OK or an error.
@@ -919,9 +1527,17 @@ extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab,
                                  const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
                                  int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
                                  int N, int K, RadStream s, int chain) {
-    if (ty != 1) return 1;
+    if (ty != 1 && ty != 4 && ty != 5) return 1;
+    if (ty == 4 || ty == 5) {
+        static const int iq13_on = [] {
+            const char* e = std::getenv("RADIANCE_R4D_IQ13_WMMA");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        if (!iq13_on) return 1;
+    }
     if (T < 1 || ne < 1 || ne > kGwNe || AR < 1 || N < 16 || N % 16 || K < 256 || K % 256) return 1;
-    if (w_ld != (long long)(K / 256) * 66) return 1;
+    const int bb = (ty == 1) ? 66 : (ty == 4) ? 50 : 98;
+    if (w_ld != (long long)(K / 256) * bb) return 1;
     if (((uintptr_t)x & 15u) || (x_ld & 7)) return 1;
     const int L = ne < T ? ne : T;
     const int nb = K / 256, tpb = 8 / (nb >= 8 ? 8 : nb >= 4 ? 4 : nb >= 2 ? 2 : 1);
@@ -934,14 +1550,43 @@ extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab,
      * block.
      * shortcut: an environment switch, measured on one box (3x R9700, tp 3); make it the grid once
      * other shapes and an expert streamed from the host (the block's later experts wait for it) are. */
-    static const int walk = [] { const char* e = std::getenv("RADIANCE_R4D_MOE_LIVE"); return e ? std::atoi(e) : 0; }();
+    static const int walk = [] { const char* e = std::getenv("RADIANCE_R4D_MOE_LIVE"); return (e && *e) ? std::atoi(e) : 1; }();
     unsigned gy = (unsigned)L;
     if (walk > 0 && T < ne) {
         const unsigned fill = (gx + 255u) / gx;
         gy = fill > (unsigned)walk ? fill : (unsigned)walk;
         if (gy > (unsigned)L) gy = (unsigned)L;
     }
+    /* Single-pass 5-wave kernel for nb == 5 (K == 1280, TP=2 even down projection). */
+    static const int k5_on = [] { const char* e = std::getenv("RADIANCE_R4D_IQ_K5"); return (e && *e) ? std::atoi(e) : 1; }();
+    if (k5_on && nb == 5 && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
+        const unsigned gx5 = (unsigned)(N / 16);
+        unsigned gy5 = (unsigned)L;
+        if (walk > 0 && T < ne) {
+            const unsigned fill5 = (gx5 + 255u) / gx5;
+            gy5 = fill5 > (unsigned)walk ? fill5 : (unsigned)walk;
+            if (gy5 > (unsigned)L) gy5 = (unsigned)L;
+        }
+        const dim3 g5(gx5, gy5), b5(5 * 32);
+#define GW_K5(TVAL, CH) R4D_EMIT(s, (iqw_moe_k5_kernel<TVAL, CH>), g5, b5, 0, (const uint8_t*)W,             (const uint8_t* const*)Wtab, w_es, (const __hip_bfloat16*)x, (long)x_ld, sorted, off,             T, ne, top_k, a_sorted, AR, (__hip_bfloat16*)y, (long)y_ld, N, K)
+        if (ty == 1) return chain ? GW_K5(1, r4dchain) : GW_K5(1, R4dUnchained);
+        if (ty == 4) return chain ? GW_K5(4, r4dchain) : GW_K5(4, R4dUnchained);
+        return chain ? GW_K5(5, r4dchain) : GW_K5(5, R4dUnchained);
+#undef GW_K5
+    }
     const dim3 g(gx, gy), b(KW * 32);
+    if (ty == 4 || ty == 5) {
+        if (nb >= 4 && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
+#define GW_IQW_SA(TVAL, CH) R4D_EMIT(s, (iqw_moe_sa_kernel<TVAL, CH>), g, b, 0, (const uint8_t*)W,             (const uint8_t* const*)Wtab, w_es, (const __hip_bfloat16*)x, (long)x_ld, sorted, off,             T, ne, top_k, a_sorted, AR, (__hip_bfloat16*)y, (long)y_ld, N, K)
+            if (ty == 4) return chain ? GW_IQW_SA(4, r4dchain) : GW_IQW_SA(4, R4dUnchained);
+            return chain ? GW_IQW_SA(5, r4dchain) : GW_IQW_SA(5, R4dUnchained);
+#undef GW_IQW_SA
+        }
+#define GW_IQW(TVAL, CH) R4D_EMIT(s, (iqw_moe_kernel<TVAL, CH>), g, b, 0, (const uint8_t*)W,             (const uint8_t* const*)Wtab, w_es, (const __hip_bfloat16*)x, (long)x_ld, sorted, off,             T, ne, top_k, a_sorted, AR, (__hip_bfloat16*)y, (long)y_ld, N, K)
+        if (ty == 4) return chain ? GW_IQW(4, r4dchain) : GW_IQW(4, R4dUnchained);
+        return chain ? GW_IQW(5, r4dchain) : GW_IQW(5, R4dUnchained);
+#undef GW_IQW
+    }
     /* A one-token launch (T <= top_k) whose rows hold 9 to 14 blocks takes iq2w_moe_dx_kernel, a
      * wave a block; the same bytes. More tokens, or other rows, the kernels below. */
     if (nb > KW && nb <= kGwDxMaxNb && T <= top_k && T <= kGwListMax) {
@@ -956,7 +1601,7 @@ extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab,
      * grid; under RADIANCE_R4D_MOE_LIVE a block walks several experts and its first thread's list
      * costs more than it saves), its rows hold at least 4 blocks (3 measured slower) and its passes
      * fit the list (a pass's first row takes 10 bits); the walking kernel otherwise. */
-    if (nb >= 4 && gy == (unsigned)L && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
+    if (nb >= 4 && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
 #define GW_MOE_SA(CH) R4D_EMIT(s, iq2w_moe_sa_kernel<CH>, g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
                               (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,      \
                               (__hip_bfloat16*)y, (long)y_ld, N, K)

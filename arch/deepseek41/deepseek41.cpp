@@ -431,6 +431,10 @@ struct Model {
     int64_t sh_lo = 0, sh_hi = 0;
     /* This rank's routed experts [ne_base, ne_base + ne_rank) of the model's numbering (rad_expert_split). */
     int64_t ne_rank = 0, ne_base = 0;
+    /* TP=2 GGML expert sharding (RADIANCE_DS41_MOE_TP=1 trunk, =2 trunk+DSpark): even/odd expert
+     * column spans [ff_lo[p], ff_hi[p]) aligned to 256-col GGML superblocks (e.g. 1280/1024). */
+    int moe_tp = 0;
+    int64_t ff_lo[2] = { 0, 0 }, ff_hi[2] = { 0, 0 }, n_ff_exp = 0;
     /* buffers */
     rad_buf h0 = 0, h1 = 0, xcol = 0, xn = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv = 0, kvn = 0, o = 0, oa = 0, attn_out = 0;
@@ -940,8 +944,30 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
     /* The routed experts a rank holds: n_expert / world each, or the expert-split list
      * (RadBuildCtx::expert_split, rad_expert_split.h). Even counts: the grouped GEMM takes two
      * tables by parity. */
+    m.moe_tp = (!m.release && world == 2 && !ctx->expert_split &&
+                (c.n_expert % 2 == 0) && (c.n_ff % 256 == 0) && c.n_ff >= 512) ? 2 : 0;
+    m.n_ff_exp = c.n_ff;
+    if (const char* e = std::getenv("RADIANCE_DS41_MOE_TP"); e && *e) m.moe_tp = std::atoi(e);
+    if (m.moe_tp > 0 && world == 2 && !ctx->expert_split &&
+        (c.n_expert % 2 == 0) && (c.n_ff % 256 == 0) && c.n_ff >= 512) {
+        const int64_t nb = c.n_ff / 256;
+        const int64_t hi_b = (nb + 1) / 2;
+        const int64_t lo_b = nb - hi_b;
+        if (ctx->rank == 0) {
+            m.ff_lo[0] = 0;          m.ff_hi[0] = hi_b * 256;
+            m.ff_lo[1] = 0;          m.ff_hi[1] = lo_b * 256;
+        } else {
+            m.ff_lo[0] = hi_b * 256; m.ff_hi[0] = c.n_ff;
+            m.ff_lo[1] = lo_b * 256; m.ff_hi[1] = c.n_ff;
+        }
+        m.n_ff_exp = hi_b * 256;
+        m.ne_rank = c.n_expert;
+        m.ne_base = 0;
+    } else {
+        m.moe_tp = 0;
+    }
     bool split_given = false;
-    if (!rad_expert_split(c.n_expert, world, ctx->rank, 2, ctx->expert_split, &m.ne_rank, &m.ne_base,
+    if (!m.moe_tp && !rad_expert_split(c.n_expert, world, ctx->rank, 2, ctx->expert_split, &m.ne_rank, &m.ne_base,
                           &split_given)) {
         if (split_given)
             fprintf(stderr, "radiance: deepseek41: expert-split %s does not split %lld experts over "
@@ -1111,8 +1137,8 @@ static int buffers(RadBuilder* b, Model& m) {
         mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_expert }, RAD_BUF_PERSIST);
     }
     mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * c.top_k });
-    mw.egu = bf("expert_gate_up", { T * c.top_k, 2 * c.n_ff });
-    mw.eff.x = bf("expert_ff", { T * c.top_k, c.n_ff });
+    mw.egu = bf("expert_gate_up", { T * c.top_k, 2 * m.n_ff_exp });
+    mw.eff.x = bf("expert_ff", { T * c.top_k, m.n_ff_exp });
     mw.edn = bf("expert_down", { T * c.top_k, D });
     /* the shared expert: this rank's width; none where its slice is empty (shared_slice) */
     if (g.n_ff > 0) {
@@ -1617,7 +1643,11 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.expert_base = m.ne_base;
     s.cfg.probed_expert = s.cfg.expert_base;
     s.cfg.top_k = c.top_k;
-    s.cfg.n_ff_exp = c.n_ff;
+    s.cfg.n_ff_exp = m.n_ff_exp;
+    if (m.moe_tp > 0) {
+        s.cfg.ff_lo[0] = m.ff_lo[0]; s.cfg.ff_hi[0] = m.ff_hi[0];
+        s.cfg.ff_lo[1] = m.ff_lo[1]; s.cfg.ff_hi[1] = m.ff_hi[1];
+    }
     s.cfg.n_ff_shared = g.n_ff;
     s.cfg.shared_lo = m.sh_lo;
     s.cfg.shared_hi = m.sh_hi;
@@ -1690,7 +1720,10 @@ static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const R
      * takes two parity tables), but not necessarily the same count: DeepSeek-V4.1-Flash-1017's 128 over
      * three ranks are 44 / 42 / 42 (the even floor of the share each, then two more to the first ranks
      * until all are placed). The router is replicated, so routing needs no agreement on the split. */
-    {
+    if (m.moe_tp >= 2 && g.world == 2 && d.n_expert % 2 == 0) {
+        d.ne_rank = d.n_expert;
+        d.ne_base = 0;
+    } else {
         const int64_t per = (d.n_expert / g.world) & ~(int64_t)1;
         int64_t rem = d.n_expert - per * g.world, base = 0;
         for (int r = 0; r <= g.rank; ++r) {
@@ -1711,7 +1744,7 @@ static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const R
         d.taps.clear();
         return RAD_OK;
     }
-    if (d.ne_rank * g.world != d.n_expert)
+    if (!(m.moe_tp >= 2 && g.world == 2) && d.ne_rank * g.world != d.n_expert)
         rad_note(b, "DSpark drafter experts split unevenly: rank %d holds %lld of %lld from %lld", g.rank,
                  (long long)d.ne_rank, (long long)d.n_expert, (long long)d.ne_base);
     d.block = blk;
@@ -1863,7 +1896,11 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int stage) {
     s.cfg.expert_base = d.ne_base;
     s.cfg.probed_expert = s.cfg.expert_base;
     s.cfg.top_k = d.top_k;
-    s.cfg.n_ff_exp = c.n_ff;
+    s.cfg.n_ff_exp = (m.moe_tp >= 2) ? m.n_ff_exp : c.n_ff;
+    if (m.moe_tp >= 2) {
+        s.cfg.ff_lo[0] = m.ff_lo[0]; s.cfg.ff_hi[0] = m.ff_hi[0];
+        s.cfg.ff_lo[1] = m.ff_lo[1]; s.cfg.ff_hi[1] = m.ff_hi[1];
+    }
     s.cfg.n_ff_shared = g.n_ff;
     s.cfg.shared_lo = m.sh_lo;
     s.cfg.shared_hi = m.sh_hi;
@@ -1938,8 +1975,9 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     /* Persistent for the same reason as the trunk's (expert_counts above). */
     mw.ecnt = decl_b(b, nm.f("dspark_expert_counts"), RAD_I32, { d.n_expert }, RAD_BUF_PERSIST);
     mw.sorted = decl_b(b, nm.f("dspark_expert_sorted"), RAD_I32, { Q * d.top_k });
-    mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * c.n_ff });
-    mw.eff.x = bf("dspark_expert_ff", { Q * d.top_k, c.n_ff });
+    const int64_t d_n_ff = (m.moe_tp >= 2) ? m.n_ff_exp : c.n_ff;
+    mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * d_n_ff });
+    mw.eff.x = bf("dspark_expert_ff", { Q * d.top_k, d_n_ff });
     mw.edn = bf("dspark_expert_down", { Q * d.top_k, D });
     if (g.n_ff > 0) {
         mw.sgu = bf("dspark_shared_gate_up", { Q, 2 * g.n_ff });
@@ -2472,7 +2510,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         rad_note(b, "KV cache fp8: the compressed latent (E4M3, an E4M3 scale a 16) and the index keys "
                     "(E4M3, a power-of-two scale a 32) as exact entries; the window and the compressor's "
                     "tail stay bf16 / f32");
-    if (g.world > 1 && m.ne_rank * g.world != c.n_expert)
+    if (m.moe_tp > 0)
+        rad_note(b, "routed experts TP=2 sharded (gg_split, mode=%d): rank %d holds [%lld,%lld)/[%lld,%lld) of %lld experts",
+                 m.moe_tp, g.rank, (long long)m.ff_lo[0], (long long)m.ff_hi[0],
+                 (long long)m.ff_lo[1], (long long)m.ff_hi[1], (long long)c.n_expert);
+    else if (g.world > 1 && m.ne_rank * g.world != c.n_expert)
         rad_note(b, "routed experts split unevenly (expert-split): rank %d holds %lld of %lld a layer, from %lld",
                  g.rank, (long long)m.ne_rank, (long long)c.n_expert, (long long)m.ne_base);
     return RAD_OK;
