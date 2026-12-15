@@ -768,7 +768,7 @@ struct MoeQ {
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t /*rows*/) const {
-        if (ar_out && T <= ar_out_rows) return false;
+        if (ar_out && ar_out_rows > 0) return op_ar && T > ar_out_rows;
         return op_ar && !ar_taken(g, T, ar_out, ar_out_take);
     }
     /* `beside` false: the collective runs on its own (a pass that owns it), so it takes the

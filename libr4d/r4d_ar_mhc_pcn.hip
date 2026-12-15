@@ -186,14 +186,16 @@ __device__ __forceinline__ void ar_mhc_pcn_wide_body(R4D_ARMHC_ARGS_DECL) {
     const int r0 = (int)(((long)b * M) / nb), r1 = (int)(((long)(b + 1) * M) / nb);
     const long long gate_word = r4d_ar_link_word(gate, tid);
 
-    r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+    constexpr unsigned int kSeqNbw = (WS == 2) ? 512u : (unsigned int)R4D_AR_WIDE_MAX_BLOCKS;
+    r4d_ar_seq_take(seq_ctrs, kSeqNbw, s_seq, s_slot);
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
 
     int4* ps[NPEERS];
 #pragma unroll
     for (int p = 0; p < NPEERS; ++p)
-        ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+        ps[p] = peers.scratch[p] +
+                ((WS == 2) ? (size_t)parity : ((size_t)parity * WS + rank)) * (size_t)slot_stride16;
     const int wpr = (int)(n >> 3);
     const int4* const in4 = (const int4*)x;
     for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
@@ -202,14 +204,15 @@ __device__ __forceinline__ void ar_mhc_pcn_wide_body(R4D_ARMHC_ARGS_DECL) {
         for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
     }
 
-    r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+    r4d_ar_handshake<WS>(peers, my_flags, b, rank, (WS == 2) ? s : (2u * s), drain, acq, pub);
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
 
     const int4* src4[WS];
 #pragma unroll
     for (int r = 0; r < WS; ++r)
         src4[r] = r == rank ? (const int4*)x
-                            : my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16;
+                            : my_base +
+                              ((WS == 2) ? (size_t)parity : ((size_t)parity * WS + r)) * (size_t)slot_stride16;
     int4* const lds4 = (int4*)x_lds;
     for (int row = r0; row < r1; ++row) {
         int4* const xr4 = (int4*)(x + (size_t)row * n);
@@ -593,11 +596,12 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R4D_AMP_REST_DECL) 
     if (nb > M) nb = M;
     if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
     try {
-        const long slot_bytes = 2L * WS * slot_stride16 * 16;
-        const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+        const long slot_bytes = (WS == 2 ? 2L : 2L * WS) * slot_stride16 * 16;
+        const long flag_bytes = (long)nb * (WS == 2 ? 1L : (long)WS) * (long)sizeof(unsigned int);
+        const long seq_nbw = WS == 2 ? 512L : (long)R4D_AR_WIDE_MAX_BLOCKS;
         r4d_ar_check_extent(my_scratch, slot_bytes, "ar_mhc_post_collapse_rmsnorm", "my_scratch");
         r4d_ar_check_extent(my_flags, flag_bytes, "ar_mhc_post_collapse_rmsnorm", "my_flags");
-        r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+        r4d_ar_check_extent(seq_ctrs, 2L * seq_nbw * (long)sizeof(unsigned int),
                             "ar_mhc_post_collapse_rmsnorm", "seq_ctrs");
         for (int i = 0; i < NPEERS; ++i) {
             r4d_ar_check_extent(ps[i], slot_bytes, "ar_mhc_post_collapse_rmsnorm", "peer scratch");
@@ -611,7 +615,7 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R4D_AMP_REST_DECL) 
     const int thr = r4d_act_threads(M, n);
     const long n16 = ((long)M * n) >> 3;
     const long sh_max = n16 / WS + (n16 % WS ? 1 : 0);
-    if (tail_nbt > 0 && tail_ctr && thr == 1024 && M <= 32 &&
+    if (WS != 2 && tail_nbt > 0 && tail_ctr && thr == 1024 && M <= 32 &&
         tail_nbt + M <= R4D_AR_WIDE_MAX_BLOCKS && 2L * sh_max <= slot_stride16) {
         try {
             r4d_ar_check_extent(my_flags, (long)tail_nbt * WS * (long)sizeof(unsigned int),
@@ -683,6 +687,11 @@ extern "C" int r4d_ar_mhc_pcn_4rank(long peer_scratch0, long peer_scratch1, long
     return ar_mhc_pcn_launch<4>(ps, pf, R4D_AMP_REST_PASS);
 }
 
+extern "C" int r4d_ar_mhc_pcn_2rank(long peer_scratch0, long peer_flags0, R4D_AMP_REST_DECL) {
+    const long ps[1] = { peer_scratch0 };
+    const long pf[1] = { peer_flags0 };
+    return ar_mhc_pcn_launch<2>(ps, pf, R4D_AMP_REST_PASS);
+}
 extern "C" int r4d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,
                                     long peer_flags1, R4D_AMP_REST_DECL) {
     const long ps[2] = { peer_scratch0, peer_scratch1 };

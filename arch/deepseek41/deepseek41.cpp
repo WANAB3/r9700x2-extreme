@@ -847,7 +847,7 @@ static constexpr int64_t kArPcnMaxRows = 32;
 /* The worlds the fused form below runs at: four, and three where opted in on the exact wire (the
  * three-rank row has no lossy form, and its fold is the three-rank all_reduce's). */
 static bool ar_pcn_world(const Model& m) {
-    return m.g.world == 4 || (m.g.world == 3 && m.ar_pcn3 && m.g.wire_exact);
+    return m.g.world == 4 || (m.g.world == 2 && m.g.wire_exact) || (m.g.world == 3 && m.ar_pcn3 && m.g.wire_exact);
 }
 
 /* Four-rank all_reduce fused into mhc_post_collapse_rmsnorm (`in` is read and written): wire 0
@@ -1593,7 +1593,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     /* Three ranks, opted in (ar_pcn_world), the attention's all-reduce goes into it as the MoE's
      * goes into ar_pcn_a. Every rank declares pcn_f, so every rank declares this collective.
      * Not at four ranks, whose program stays the stock one. */
-    if (L.pcn_f && L.ar_attn && g.world == 3)
+    if (L.pcn_f && L.ar_attn && (g.world == 2 || g.world == 3))
         L.ar_pcn_f = ar_post_collapse_norm(b, m, T, 0, L.ffn_norm, m.attn_out, m.h0, m.post,
                                            m.comb, m.h1, m.pre_a, m.xcol, m.act.x);
     if (!L.pcn_f) L.cn_f = collapse_norm(b, m, T, L.ffn_norm, m.h1, m.pre_a, m.xcol, m.act.x);

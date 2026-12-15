@@ -95,15 +95,15 @@ __device__ __forceinline__ void RAD_ARW_F(handshake)(const RAD_ARW_PEERS_T<S, NP
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p)
-        RAD_ARW_F(store_sys_rlx)(&peers.flags[p][(size_t)b * WS + rank], val);
+        RAD_ARW_F(store_sys_rlx)(&peers.flags[p][WS == 2 ? (size_t)b : ((size_t)b * WS + rank)], val);
     } else {
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p)
-        RAD_ARW_F(store_sys_rel)(&peers.flags[p][(size_t)b * WS + rank], val);
+        RAD_ARW_F(store_sys_rel)(&peers.flags[p][WS == 2 ? (size_t)b : ((size_t)b * WS + rank)], val);
     }
   }
   if (tid < NPEERS) {
-    const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
+    const unsigned int* f = &my_flags[WS == 2 ? (size_t)b : ((size_t)b * WS + peers.rank[tid])];
     unsigned long long z = 0;
     while ((int)(RAD_ARW_F(load_sys_rlx)(f) - val) < 0) {
       __builtin_amdgcn_s_sleep(2);
