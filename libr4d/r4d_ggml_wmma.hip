@@ -498,7 +498,7 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
     for (int q = 0; q < np; ++q) {
         const int i = __builtin_amdgcn_readfirstlane(s_pass[q]) >> 10;
         const __hip_bfloat16* xr = x;
-        bool dead = false;   /* a dropped slot */
+        bool dead = c != 0;   /* only matrix-A row 0 (c == 0) feeds dd[0]; dropped slots also zero */
         if (c == 0) {
             const int flat = sorted[i];
             const int tok = flat < 0 ? -1 : (a_sorted ? i : flat / top_k);
@@ -531,7 +531,12 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
                 if (dead) a = v4f{0.f, 0.f, 0.f, 0.f};
                 dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
             }
-            if (h == 0) { s_dd[wave][u][c] = dd[0]; s_db[wave][u][c] = db; }
+            /* Keep all 32 lanes active across the cross-lane Wave32 WMMA: without an
+             * unconditional use of dd[0], LLVM sinks WMMA and its operand setup inside `if (h == 0)`
+             * (`s_and_saveexec_b32`), leaving lanes 16..31 uncomputed and producing -NaN on gfx1201. */
+            float d0 = dd[0];
+            asm volatile("" : "+v"(d0));
+            if (h == 0) { s_dd[wave][u][c] = d0; s_db[wave][u][c] = db; }
         }
         __syncthreads();
         if ((int)threadIdx.x < KW * 16) {   /* partial w of column cc: blocks w, w + 8, unit by unit */
