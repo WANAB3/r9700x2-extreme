@@ -34,6 +34,53 @@ extern "C" int r4d_shape_gemm_nt_ggml(const RadParam* p, int n_p, int operand, R
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_gemm_nt_ggml_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = ds41_ggml_block(p, n_p);
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    const int64_t hd = pi(p, n_p, "head_dim"), rot = pi(p, n_p, "rot"), off = pi(p, n_p, "off");
+    if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk || hd < 2 || rot < 2 || (rot & 1) ||
+        off < 0 || off + rot > hd || N % hd != 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),                       /* a */
+        opd((uint32_t)RAD_F32, N, K),       /* w, the logical form */
+        opd((uint32_t)RAD_F32, M, rot),     /* cos_sin */
+        opd_idx(M, 0, M),                   /* positions */
+        opd(D, M, N),                       /* y */
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_gemm_nt_ggml_g4(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = ds41_ggml_block(p, n_p);
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, 4 * K),                   /* a */
+        opd((uint32_t)RAD_F32, N, K),       /* w0 */
+        opd((uint32_t)RAD_F32, N, K),       /* w1 */
+        opd((uint32_t)RAD_F32, N, K),       /* w2 */
+        opd((uint32_t)RAD_F32, N, K),       /* w3 */
+        opd(D, M, 4 * N),                   /* y */
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_gemm_nt_ggml_swiglu(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = ds41_ggml_block(p, n_p);
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    if (blk <= 0 || M <= 0 || N <= 0 || (N & 1) || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),                       /* a */
+        opd((uint32_t)RAD_F32, N, K),       /* w */
+        opd(D, M, N / 2),                   /* y */
+    };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t blk = ds41_ggml_block(p, n_p);
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
@@ -50,6 +97,23 @@ extern "C" int r4d_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, 
         opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),   /* sorted_tok */
         opd_idx(ne + 1, 0, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX), /* expert_offset */
         opd(D, M * k, N),                                                /* y, sorted order */
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_moe_gemm_ggml_swiglu(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = ds41_ggml_block(p, n_p);
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    const int64_t ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
+    if (blk <= 0 || M <= 0 || N <= 0 || (N & 1) || K <= 0 || K % blk || ne <= 0 || k <= 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),
+        opd((uint32_t)RAD_F32, ne, N, K),
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd_idx(ne + 1, 0, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX),
+        opd(D, M * k, N / 2),
     };
     R4D_PICK(l);
 }

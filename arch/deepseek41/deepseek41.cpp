@@ -28,6 +28,8 @@
 #include <arch/rad_block_moe_q.h>
 #include "rad_deepseek41_chat.h"
 #include <arch/rad_expert_split.h>
+#include <dlfcn.h>
+#include <link.h>
 #include <rad_kv_fp8.h>
 
 #include "ds41_walk_geom.h"
@@ -302,9 +304,9 @@ struct Layer {
     rad_op e_ids = 0, e_emb = 0, e_copy = 0, e_gemm = 0, e_ag = 0, e_gate_op = 0, e_back = 0;
     /* This Engram layer's row ids [T, heads]: one buffer a layer, since step() writes every
      * layer's ids before the first block runs (see there). */
-    rad_buf ids = 0;
+    rad_buf ids = 0, emb = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
-    rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0;
+    rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0, q_b_rope = 0;
     rad_op kv_g = 0, kv_n = 0, kv_rope = 0, kv_q = 0, kv_st = 0;
     rad_op c_gemm = 0, c_work = 0, c_pool = 0, c_norm = 0, c_tab = 0;
     rad_op k_gemm = 0, k_norm = 0, k_rope = 0, k_q = 0, k_st = 0;
@@ -312,8 +314,9 @@ struct Layer {
     rad_op i_q = 0, i_rope = 0, i_qq = 0, i_w = 0, i_score = 0, i_cand = 0, i_topk = 0;
     /* index_score over run p of a step's rows (row_part p); i_runs[0] is i_score. */
     std::vector<rad_op> i_runs;
-    rad_op attn = 0, o_rope = 0, o_q = 0, o_b = 0, post_a = 0, attn_fill = 0, ar_attn = 0;
+    rad_op attn = 0, attn_of = 0, o_rope = 0, o_q = 0, o_b = 0, post_a = 0, attn_fill = 0, ar_attn = 0;
     std::vector<rad_op> o_a;
+    rad_op o_a_g4 = 0;
     /* The fused chains (fused()), each 0 where its chain above is declared instead: kv_n + kv_rope
      * + kv_q, k_norm + k_rope + k_q, o_rope + o_q, l_rope + l_q, i_rope + i_qq, col_a + norm_a,
      * col_f + norm_f. */
@@ -327,7 +330,7 @@ struct Layer {
      * while the row count is inside its cap. */
     rad_op ar_pcn_a = 0;
     /* The same form for pcn_f at three ranks, opted in: the attention's all-reduce with it. */
-    rad_op ar_pcn_f = 0;
+    rad_op ar_pcn_f = 0, ar_moe = 0;
     rad_weight ffn_norm = 0;
     rad_op mix_f = 0, col_f = 0, norm_f = 0, post_f = 0;
     MoeQ moe{};
@@ -376,6 +379,7 @@ struct Dsp {
     rad_buf src = 0, c = 0, c_p = 0, cn = 0, ckv = 0, ckvn = 0;
     int64_t fc_n_r = 0;
     bool mk2_sharded = false;
+    int64_t tail_r0 = 0, tail_T = 0;
     /* the query pass, Q rows */
     rad_buf x = 0, xn = 0, h0 = 0, h1 = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv_ = 0, kvn = 0, o = 0, oa = 0, attn_out = 0, poff = 0, apos = 0;
@@ -439,6 +443,7 @@ struct Model {
     int64_t ff_lo[2] = { 0, 0 }, ff_hi[2] = { 0, 0 }, n_ff_exp = 0;
     /* buffers */
     rad_buf h0 = 0, h1 = 0, xcol = 0, xn = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
+    rad_buf l1_rpart = 0, l1_gs1 = 0, l1_gi1 = 0, l1_ge1 = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv = 0, kvn = 0, o = 0, oa = 0, attn_out = 0;
     rad_buf kvs = 0, stage = 0, page = 0, bpos = 0, nc = 0, pooled = 0, lat = 0, latn = 0,
             ik = 0, ikn = 0;
@@ -483,6 +488,7 @@ struct Model {
     rad_op pcn_fin = 0;  /* the last post_f + contract + fnorm fused, or 0 */
     rad_op ar_pcn_fin = 0;
     bool embed_rep = false;
+    bool lane1_pf = false;
     Dsp dsp{};
     /* The checkpoint is DeepSeek's release (is_release): the name map reads its tensors by
      * inference/model.py's names (ckpt_name), `n_stage` DSpark stages (mtp.*) after the trunk. */
@@ -770,6 +776,13 @@ static rad_op rmsnorm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w,
                 RAD_STR("dtype", "bf16") },
               { w }, { x }, { y });
 }
+static bool ds41_qb_rope_en() {
+    static const int v = []() -> int {
+        const char* e = std::getenv("RADIANCE_QB_ROPE_FUSE");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    return v != 0;
+}
 static rad_op rope_rows(RadBuilder* b, const Model& m, int64_t rows, int64_t heads, int64_t hd,
                         int inverse, rad_buf x, rad_buf cs) {
     return op(b, "ds41_rope_rows",
@@ -858,6 +871,11 @@ static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, ra
 /* Row cap of libr4d's ar_mhc_post_collapse_rmsnorm. Declaration and the row the MoE block hands
  * off share this bound, so a prefill wider than it keeps the separate all-reduce. */
 static constexpr int64_t kArPcnMaxRows = 32;
+/* 2-rank exact ar_mhc_post_collapse_rmsnorm chunk height: keeps P2P IPC scratch tiny (~13 MiB/card
+ * instead of >200 MiB/card at T=8192) while fusing all_reduce + mhc_post_collapse_rmsnorm across
+ * full prefill chunks (byte-identical to separate all_reduce + mhc_post_collapse_rmsnorm). */
+static constexpr int64_t kArPcn2Chunk = 2048;
+static inline bool ar_pcn2_chunked(const Model& m) { return m.g.world == 2 && m.g.wire_exact; }
 
 /* The worlds the fused form below runs at: four, and three where opted in on the exact wire (the
  * three-rank row has no lossy form, and its fold is the three-rank all_reduce's). */
@@ -879,7 +897,7 @@ static rad_op ar_post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows,
                       (m.c.n_embd % 32) != 0))
         return 0;
     if (wire == 0 && ar_wide_write_rows(m.g) < 1) return 0;
-    const int64_t ar_rows = std::min<int64_t>(rows, kArPcnMaxRows);
+    const int64_t ar_rows = ar_pcn2_chunked(m) ? rows : std::min<int64_t>(rows, kArPcnMaxRows);
     if (ar_rows < 1) return 0;
     return fused(b, "ar_mhc_post_collapse_rmsnorm",
                  { RAD_RANGE("M", 1, ar_rows), RAD_INT("n", m.c.n_embd), RAD_INT("hc", m.c.hc),
@@ -1102,7 +1120,7 @@ static int buffers(RadBuilder* b, Model& m) {
         const bool etp_on = !etp || std::strcmp(etp, "0") != 0;
         const int64_t ekv_full = (c.hc + 1) * D;
         if (etp_on && g.world == 2 && !m.release && (ekv_full % (g.world * 16) == 0) &&
-            ((ekv_full / g.world) * 2) % 16 == 0 && (T * (ekv_full / g.world) * 2) <= (16LL << 20)) {
+            ((ekv_full / g.world) * 2) % 16 == 0) {
             m.ekv_n_r = ekv_full / g.world;
             m.ekv_p = bf("engram_kv_part", { T, m.ekv_n_r });
         }
@@ -1149,6 +1167,7 @@ static int buffers(RadBuilder* b, Model& m) {
         mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_expert }, RAD_BUF_PERSIST);
     }
     mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * c.top_k });
+    mw.inv = decl_b(b, nm.f("expert_inv"), RAD_I32, { T * c.top_k });
     mw.egu = bf("expert_gate_up", { T * c.top_k, 2 * m.n_ff_exp });
     mw.eff.x = bf("expert_ff", { T * c.top_k, m.n_ff_exp });
     mw.edn = bf("expert_down", { T * c.top_k, D });
@@ -1159,7 +1178,7 @@ static int buffers(RadBuilder* b, Model& m) {
     }
     mw.sout = bf("shared_out", { T, D });
     mw.sgate = bf("shared_one", { T, 1 });
-    m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, D }, RAD_BUF_PERSIST);
+    m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, D });
     m.logit_input = bf("logit_input", { g.max_logit_rows, D });
     m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
     return rad_declare_logits(b, m.logits);
@@ -1308,6 +1327,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
          * block, far ahead of this layer's gather. */
         L.ids = decl_b(b, nm.f("blk.%d.engram_ids", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
                        RAD_DOMAIN_HOST);
+        L.emb = decl_b(b, nm.f("blk.%d.engram_emb", l), RAD_BF16, { T, H * c.ple_dim }, RAD_BUF_PERSIST,
+                       RAD_DOMAIN_HOST);
+        if (!L.emb) return RAD_E_INVAL;
         L.e_ids = op(b, "ngram_ids",
                      { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("ngram", c.ngram),
                        RAD_INT("eos", c.pad) },
@@ -1322,21 +1344,23 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 ep.push_back(RAD_INT("group1", m.ple_group1));
                 ew.push_back(m.ple_scale1);
             }
-            L.e_emb = op(b, "embed_lookup_planes", ep, ew, { L.ids }, { m.emb });
+            L.e_emb = op(b, "embed_lookup_planes", ep, ew, { L.ids }, { L.emb });
         }
         else
             L.e_emb = op(b, "embed_lookup",
                          { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
                            RAD_INT("n_vocab", c.ple_rows), RAD_STR("dtype", "bf16") },
-                         { m.ple_table }, { L.ids }, { m.emb });
+                         { m.ple_table }, { L.ids }, { L.emb });
         L.e_copy = op(b, "cast",
                       { RAD_RANGE("M", 1, T), RAD_INT("n", H * c.ple_dim), RAD_STR("from", "bf16"),
                         RAD_STR("to", "bf16") },
-                      {}, { m.emb }, { m.embd });
+                      {}, { L.emb }, { m.embd });
         if (m.ekv_n_r > 0) {
             L.e_gemm = linear(b, m, T, L.e_kv, m.ekv_n_r, H * c.ple_dim, m.embd, m.ekv_p);
+            const int64_t ekv_ag_rows = std::min<int64_t>(T, 768);
             L.e_ag = op(b, "all_gather",
-                        { RAD_INT("world_size", g.world), RAD_INT("numel", T * m.ekv_n_r),
+                        { RAD_INT("world_size", g.world),
+                          RAD_RANGE("numel", m.ekv_n_r, ekv_ag_rows * m.ekv_n_r),
                           RAD_STR("dtype", "bf16"), RAD_INT("row", m.ekv_n_r) },
                         {}, { m.ekv_p }, { m.ekv });
             if (!L.e_ag) return RAD_E_INVAL;
@@ -1449,6 +1473,20 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         L.q_b = linear(b, m, T, L.wq_b, HD, c.q_lora, m.qrn, m.q);
         const rad_buf cs = L.r > 0 ? m.cs_b : m.cs_a;
         L.q_rope = rope_rows(b, m, T, g.n_head, hd, 0, m.q, cs);
+        const auto qb_it = m.wty.find(L.wq_b);
+        if (qb_it != m.wty.end() && rad_op_declared(b, "gemm_nt_ggml_rope") &&
+            (!std::strcmp(qb_it->second, "q6_K") || !std::strcmp(qb_it->second, "q5_K") ||
+             !std::strcmp(qb_it->second, "q8_0")) &&
+            HD >= 256 && (HD % 256) == 0 && c.q_lora >= 64 && (c.q_lora % 64) == 0 &&
+            hd >= 16 && (hd & 7) == 0 && c.rope >= 8 && (c.rope & 7) == 0 &&
+            (hd - c.rope) >= 0 && ((hd - c.rope) & 7) == 0) {
+            L.q_b_rope = op(b, "gemm_nt_ggml_rope",
+                            { RAD_RANGE("M", m_lo(T), T), RAD_INT("N", HD), RAD_INT("K", c.q_lora),
+                              RAD_STR("type", qb_it->second), RAD_STR("dtype", "bf16"),
+                              RAD_INT("head_dim", hd), RAD_INT("rot", c.rope),
+                              RAD_INT("off", hd - c.rope) },
+                            { L.wq_b }, { m.qrn, cs }, { m.q });
+        }
         L.wkv = lw(b, m, nm.f("blk.%d.attn_kv.weight", l), hd, D, grp);
         L.kv_norm = w("blk.%d.attn_kv_a_norm.weight", RAD_F32, { hd });
         L.kv_g = linear(b, m, T, L.wkv, hd, D, m.xn, m.kv);
@@ -1611,6 +1649,13 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                           : std::initializer_list<rad_buf>{ m.q },
                     { m.o });
         L.o_f = rope_rt(b, m, T, g.n_head, hd, 1, 32, "fp8_e4m3", "ue8m0", m.o, cs);
+        if (L.o_f && rad_op_declared(b, "attn_sparse_sink_o_f")) {
+            L.attn_of = op(b, "attn_sparse_sink_o_f", aps,
+                           { L.sinks },
+                           r > 0 ? std::initializer_list<rad_buf>{ m.q, m.sel, cs }
+                                 : std::initializer_list<rad_buf>{ m.q, cs },
+                           { m.o });
+        }
         if (!L.o_f) {
             L.o_rope = rope_rows(b, m, T, g.n_head, hd, 1, m.o, cs);
             L.o_q = roundtrip(b, T, HD, 32, "fp8_e4m3", "ue8m0", m.o);
@@ -1626,18 +1671,37 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             if (!L.wo_a.back()) return RAD_E_INVAL;
             L.o_a.push_back(linear(b, m, T, L.wo_a.back(), c.o_rank, gd, m.o, m.oa));
         }
+        if (m.gr == 4 && rad_op_declared(b, "gemm_nt_ggml_g4") &&
+            c.o_rank >= 256 && (c.o_rank % 256) == 0 && gd >= 64 && (gd % 64) == 0) {
+            const auto it0 = m.wty.find(L.wo_a[0]);
+            bool same_gg = (it0 != m.wty.end() &&
+                            (!std::strcmp(it0->second, "q6_K") || !std::strcmp(it0->second, "q5_K") ||
+                             !std::strcmp(it0->second, "q8_0")));
+            for (int j = 1; j < 4 && same_gg; ++j) {
+                const auto itj = m.wty.find(L.wo_a[(size_t)j]);
+                if (itj == m.wty.end() || std::strcmp(itj->second, it0->second) != 0) same_gg = false;
+            }
+            if (same_gg) {
+                L.o_a_g4 = op(b, "gemm_nt_ggml_g4",
+                              { RAD_RANGE("M", m_lo(T), T), RAD_INT("N", c.o_rank), RAD_INT("K", gd),
+                                RAD_STR("type", it0->second), RAD_STR("dtype", "bf16") },
+                              { L.wo_a[0], L.wo_a[1], L.wo_a[2], L.wo_a[3] }, { m.o }, { m.oa });
+            }
+        }
         const int64_t ok = m.gr * c.o_rank;
         L.wo_b = lw(b, m, nm.f("blk.%d.attn_output_b.weight", l), D, ok, grp, RAD_SHARD_COL,
                     m.ar * ok, (m.ar + 1) * ok);
         L.o_b = linear(b, m, T, L.wo_b, D, ok, m.oa, m.attn_out);
     }
     /* The heads' partial outputs (zeros on an attention-zero rank) summed over every rank. */
-    if (g.world > 1)
+    if (g.world > 1) {
+        const int64_t ar_max_r = ar_pcn2_chunked(m) ? std::min<int64_t>(T, kArPcn2Chunk) : T;
         L.ar_attn = op(b, "all_reduce",
-                       { RAD_INT("world_size", g.world), RAD_RANGE("numel", D, T * D),
+                       { RAD_INT("world_size", g.world), RAD_RANGE("numel", D, ar_max_r * D),
                          RAD_STR("dtype", "bf16"), RAD_INT("exact", g.wire_exact),
                          RAD_INT("min_bytes", g.wire_min_bytes) },
                        {}, { m.attn_out }, { m.attn_out });
+    }
     L.post_a = op(b, "mhc_post", hcp, {}, { m.attn_out, m.h0, m.post, m.comb }, { m.h1 });
 
     /* ---- the ffn connection and the MoE */
@@ -1685,7 +1749,25 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = m.shared_one != 0;
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
+    if (ar_pcn2_chunked(m) && L.ar_pcn_f) {
+        s.cfg.no_reduce = 1;
+        if (l + 1 < c.n_layer && c.ple_index(l + 1) >= 0) {
+            const int64_t ar_max_r = std::min<int64_t>(T, kArPcn2Chunk);
+            L.ar_moe = op(b, "all_reduce",
+                          { RAD_INT("world_size", g.world), RAD_RANGE("numel", D, ar_max_r * D),
+                            RAD_STR("dtype", "bf16"), RAD_INT("exact", g.wire_exact),
+                            RAD_INT("min_bytes", g.wire_min_bytes) },
+                          {}, { m.act.x }, { m.act.x });
+        }
+    }
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
+    L.moe.lane1_overlap = m.lane1_pf;
+    if (m.lane1_pf) {
+        if (m.l1_rpart) L.moe.glm_router.split.part = m.l1_rpart;
+        if (m.l1_gs1) L.moe.b_gg_sorted1 = m.l1_gs1;
+        if (m.l1_gi1) L.moe.b_gg_inv1 = m.l1_gi1;
+        if (m.l1_ge1) L.moe.b_gg_eoff1 = m.l1_ge1;
+    }
     DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));
     /* The coded routed gate_up fills the card on its own at decode, so the shared gate_up and
      * mix_f go under the router's projection instead (MoeQ::sh_router_rows). The fused collapse's
@@ -1937,6 +2019,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int stage) {
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = d.shared_one != 0;
+    if (ar_pcn2_chunked(m) && L.ar_pcn_f) s.cfg.no_reduce = 1;
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
     DS_TRY(L.moe.declare(b, nm, g, l, d.mw, s, false, false));
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });
@@ -1971,7 +2054,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     const bool dsp_tp_on = !dsp_tp_env || std::strcmp(dsp_tp_env, "0") != 0;
     d.c = bf("dspark_main", { T, D });
     if (dsp_tp_on && g.world == 2 && !m.zero && !m.release && D >= 512 &&
-        (D % (g.world * 16) == 0) && (T * (D / g.world) * 2 <= (16LL << 20))) {
+        (D % (g.world * 16) == 0)) {
         d.fc_n_r = D / g.world;
         d.c_p = bf("dspark_main_part", { T, d.fc_n_r });
     }
@@ -2012,6 +2095,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         mw.ecnt = decl_b(b, nm.f("dspark_expert_counts"), RAD_I32, { d.n_expert }, RAD_BUF_PERSIST);
     }
     mw.sorted = decl_b(b, nm.f("dspark_expert_sorted"), RAD_I32, { Q * d.top_k });
+    mw.inv = decl_b(b, nm.f("dspark_expert_inv"), RAD_I32, { Q * d.top_k });
     const int64_t d_n_ff = (m.moe_tp >= 2) ? m.n_ff_exp : c.n_ff;
     mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * d_n_ff });
     mw.eff.x = bf("dspark_expert_ff", { Q * d.top_k, d_n_ff });
@@ -2084,8 +2168,10 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                      {}, {}, { m.cs_a });
         if (d.fc_n_r > 0) {
             d.c_fc = linear(b, m, T, d.fc, d.fc_n_r, nt * D, d.src, d.c_p);
+            const int64_t fc_ag_rows = std::min<int64_t>(T, 768);
             d.c_ag = op(b, "all_gather",
-                        { RAD_INT("world_size", g.world), RAD_INT("numel", T * d.fc_n_r),
+                        { RAD_INT("world_size", g.world),
+                          RAD_RANGE("numel", d.fc_n_r, fc_ag_rows * d.fc_n_r),
                           RAD_STR("dtype", "bf16"), RAD_INT("row", d.fc_n_r) },
                         {}, { d.c_p }, { d.c });
             if (!d.c_ag) return RAD_E_INVAL;
@@ -2362,16 +2448,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      *   (dspark_src, dspark_main, dspark_ctx_kv) are the trunk step's rows and follow T like the
      *   trunk's: the trunk step writes dspark_src and its context pass reads it at the same level. */
     if (real) {
-        m.work = real->work;
+        /* k_gemm and all compressor ops issue at rows = min(m.work, (T+r-1)/r + S) <= T + S,
+         * so at sizing levels m.work safely shrinks to g.max_tok + g.max_seqs (saves ~92 MiB/card at m8192). */
+        m.work = std::min(g.max_tok + g.max_seqs, real->work);
         if (m.dsp.on && real->dsp.on) m.dsp.Q = real->dsp.Q;
     }
-    m.cmax = g.max_ctx / std::max<int64_t>(rmin, 1) + 1;
+    m.cmax = ((g.max_ctx / std::max<int64_t>(rmin, 1) + 1) + 15) & ~15LL;
     index_runs(m);
     /* The indexer's runs too: the real declare names one index_score op a run (iparts of them, at
      * irows rows), and a sizing declare must name the same graph (the core compares the ops). The
      * step splits a step of T rows by the real irows, so a level's plane keeps that height. */
     if (real) {
-        m.irows = real->irows;
+        m.irows = std::min(g.max_tok, real->irows);
         m.iparts = real->iparts;
     }
     DS_TRY(buffers(b, m));
@@ -2410,11 +2498,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The encoder's rows overwrite the lookup before its reduction, so the all-reduce counts
      * each image row once (rank 0 holds them, the others zeros). */
     if (ctx->max_enc_patches > 0) RAD_ARCH_TRY(m.mrows.declare(b, T, D, m.xcol));
-    if (g.world > 1 && !m.embed_rep)
+    if (g.world > 1 && !m.embed_rep) {
+        const int64_t ear_max_r = ar_pcn2_chunked(m) ? std::min<int64_t>(T, kArPcn2Chunk) : T;
         m.embed_ar = op(b, "all_reduce",
-                        { RAD_INT("world_size", g.world), RAD_RANGE("numel", D, T * D),
+                        { RAD_INT("world_size", g.world), RAD_RANGE("numel", D, ear_max_r * D),
                           RAD_STR("dtype", "bf16"), RAD_INT("exact", 1) },
                         {}, { m.xcol }, { m.xcol });
+    }
     m.expand = op(b, "cast",
                   { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_STR("from", "bf16"),
                     RAD_STR("to", "bf16") },
@@ -2512,7 +2602,50 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.calib_lo = ctx->calib_layer_lo;
         m.calib_hi = ctx->calib_layer_hi > ctx->calib_layer_lo ? ctx->calib_layer_hi : (int)c.n_layer;
     }
+    {
+        const char* e1 = std::getenv("RADIANCE_OB_PC2_OVERLAP");
+        const char* e2 = std::getenv("RADIANCE_LANE1_MIX_OVERLAP");
+        const bool any_l1 = (!e1 || std::atoi(e1) != 0) || (!e2 || std::atoi(e2) != 0);
+        m.lane1_pf = any_l1 && g.world == 2 && !m.release &&
+                     c.n_embd == 5120 && m.gr * c.o_rank == 4096;
+    }
+    if (m.lane1_pf) {
+        DS_TRY(rad_buf_concurrent(b, m.attn_out));
+        DS_TRY(rad_buf_concurrent(b, m.act.x));
+        DS_TRY(rad_buf_concurrent(b, m.h0));
+        DS_TRY(rad_buf_concurrent(b, m.h1));
+        DS_TRY(rad_buf_concurrent(b, m.xcol));
+        DS_TRY(rad_buf_concurrent(b, m.xn));
+        DS_TRY(rad_buf_concurrent(b, m.post));
+        DS_TRY(rad_buf_concurrent(b, m.comb));
+        DS_TRY(rad_buf_concurrent(b, m.pre_a));
+        DS_TRY(rad_buf_concurrent(b, m.pre_f));
+        if (m.lane1_pf) {
+            if (g.world >= 2 && c.n_expert % g.world == 0) {
+                m.l1_rpart = decl_b(b, nm.f("l1_router_part"), RAD_F32, { T, c.n_expert / g.world });
+                if (!m.l1_rpart) return RAD_E_INVAL;
+                DS_TRY(rad_buf_concurrent(b, m.l1_rpart));
+            }
+            m.l1_gs1 = decl_b(b, nm.f("l1_gg_sorted1"), RAD_I32, { T * c.top_k });
+            m.l1_gi1 = decl_b(b, nm.f("l1_gg_inv1"), RAD_I32, { T * c.top_k });
+            m.l1_ge1 = decl_b(b, nm.f("l1_gg_eoff1"), RAD_I32, { c.n_expert / 2 + 1 });
+            if (!m.l1_gs1 || !m.l1_gi1 || !m.l1_ge1) return RAD_E_INVAL;
+            DS_TRY(rad_buf_concurrent(b, m.l1_gs1));
+            DS_TRY(rad_buf_concurrent(b, m.l1_gi1));
+            DS_TRY(rad_buf_concurrent(b, m.l1_ge1));
+            if (m.mw.logits) DS_TRY(rad_buf_concurrent(b, m.mw.logits));
+            if (m.mw.ids) DS_TRY(rad_buf_concurrent(b, m.mw.ids));
+            if (m.mw.ew) DS_TRY(rad_buf_concurrent(b, m.mw.ew));
+            if (m.mw.sorted) DS_TRY(rad_buf_concurrent(b, m.mw.sorted));
+            if (m.mw.eoff) DS_TRY(rad_buf_concurrent(b, m.mw.eoff));
+            if (m.mw.inv) DS_TRY(rad_buf_concurrent(b, m.mw.inv));
+        }
+        DS_TRY(rad_lane1_window_begin(b));
+    }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+    if (m.lane1_pf) {
+        DS_TRY(rad_lane1_window_end(b));
+    }
     /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
      * skips its own all-reduce only while the step is inside that form's row cap, so a wide
      * prefill still reduces on its own and the plain post_collapse_norm runs. */
@@ -2594,27 +2727,39 @@ static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
         rad_step_fail(x, "deepseek41: the DSpark cache has no slots on a context pass");
         return;
     }
-    const RadOperand pos = praw(batch->positions, RAD_I32, T);
-    RAD_ISSUE_N(x, d.c_tab, T, pos, brows(m.cs_a, g.max_ctx));
+    const int64_t nt = (int64_t)d.taps.size();
+    const int64_t D = m.c.n_embd;
+    const bool use_tail = (d.tail_r0 > 0 && d.tail_T == T && d.tail_r0 < T &&
+                           batch->n_seq == 1 && batch->n_checkpoints == 0 && batch->ckpt_cut <= 0);
+    const int64_t r0 = use_tail ? d.tail_r0 : 0;
+    const int64_t rn = T - r0;
+    const RadOperand pos = praw(batch->positions + r0, RAD_I32, rn);
+    RAD_ISSUE_N(x, d.c_tab, rn, pos, brows(m.cs_a, g.max_ctx));
+    const RadOperand src_op = use_tail ? brow_slice(d.src, r0, rn, nt * D) : brows(d.src, T);
     if (d.c_ag) {
-        lin_issue(x, m, d.c_fc, T, brows(d.src, T), d.fc, brows(d.c_p, T));
-        RAD_ISSUE(x, d.c_ag, brows(d.c_p, T), brows(d.c, T));
+        lin_issue(x, m, d.c_fc, rn, src_op, d.fc, brows(d.c_p, rn));
+        for (int64_t off = 0; off < rn; off += 768) {
+            const int64_t n = std::min<int64_t>(768, rn - off);
+            RAD_ISSUE_N(x, d.c_ag, n * d.fc_n_r,
+                        brow_slice(d.c_p, off, n, d.fc_n_r),
+                        brow_slice(d.c, off, n, D));
+        }
     } else {
-        lin_issue(x, m, d.c_fc, T, brows(d.src, T), d.fc, brows(d.c, T));
+        lin_issue(x, m, d.c_fc, rn, src_op, d.fc, brows(d.c, rn));
     }
-    RAD_ISSUE_N(x, d.c_norm, T, brows(d.c, T), RAD_W(d.main_norm), brows(d.cn, T));
+    RAD_ISSUE_N(x, d.c_norm, rn, brows(d.c, rn), RAD_W(d.main_norm), brows(d.cn, rn));
     for (const auto& L : d.st) {
-        lin_issue(x, m, L.d_kv, T, brows(d.cn, T), L.wkv, brows(d.ckv, T));
+        lin_issue(x, m, L.d_kv, rn, brows(d.cn, rn), L.wkv, brows(d.ckv, rn));
         if (L.d_kvf) {
-            RAD_ISSUE_N(x, L.d_kvf, T, brows(d.ckv, T), RAD_W(L.kv_norm), brows(d.ckvn, T),
+            RAD_ISSUE_N(x, L.d_kvf, rn, brows(d.ckv, rn), RAD_W(L.kv_norm), brows(d.ckvn, rn),
                         brows(m.cs_a, g.max_ctx), pos);
         } else {
-            RAD_ISSUE_N(x, L.d_kvn, T, brows(d.ckv, T), RAD_W(L.kv_norm), brows(d.ckvn, T));
-            RAD_ISSUE_N(x, L.d_kvrope, T, brows(d.ckvn, T), brows(m.cs_a, g.max_ctx), pos);
-            if (L.d_kvq) RAD_ISSUE_N(x, L.d_kvq, T, brows(d.ckvn, T));
+            RAD_ISSUE_N(x, L.d_kvn, rn, brows(d.ckv, rn), RAD_W(L.kv_norm), brows(d.ckvn, rn));
+            RAD_ISSUE_N(x, L.d_kvrope, rn, brows(d.ckvn, rn), brows(m.cs_a, g.max_ctx), pos);
+            if (L.d_kvq) RAD_ISSUE_N(x, L.d_kvq, rn, brows(d.ckvn, rn));
         }
-        RAD_ISSUE_N(x, L.d_kvst, T, bcol(d.ckvn, 0, hd / 2, T), bcol(d.ckvn, hd / 2, hd / 2, T),
-                    praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l));
+        RAD_ISSUE_N(x, L.d_kvst, rn, bcol(d.ckvn, 0, hd / 2, rn), bcol(d.ckvn, hd / 2, hd / 2, rn),
+                    praw(kb->slot_mapping + r0, RAD_I32, rn), kv_cache(d.kv, L.l));
     }
 }
 
@@ -2843,7 +2988,15 @@ static void step(RadCtx* x, const RadBatch* batch) {
 
     RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.xcol, T));
     m.mrows.step(x, batch, m.xcol, T);
-    if (m.embed_ar) RAD_ISSUE_N(x, m.embed_ar, T * D, brows(m.xcol, T), RAD_NONE);
+    if (m.embed_ar) {
+        if (!ar_pcn2_chunked(m) || T <= kArPcn2Chunk)
+            RAD_ISSUE_N(x, m.embed_ar, T * D, brows(m.xcol, T), RAD_NONE);
+        else
+            for (int64_t off = 0; off < T; off += kArPcn2Chunk) {
+                const int64_t n = std::min<int64_t>(kArPcn2Chunk, T - off);
+                RAD_ISSUE_N(x, m.embed_ar, n * D, brow_slice(m.xcol, off, n, D), RAD_NONE);
+            }
+    }
     for (int64_t i = 0; i < c.hc; ++i)
         RAD_ISSUE_N(x, m.expand, T, brows(m.xcol, T), bcol(m.h0, i * D, D, T));
     RAD_ISSUE_N(x, m.pre0, T, brows(m.pre_f, T));
@@ -2886,6 +3039,88 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         RAD_NONE);
     }
 
+    using Pc2DisarmFn = void (*)();
+    static Pc2DisarmFn ds41_pc2_disarm_fn = []() -> Pc2DisarmFn {
+        Pc2DisarmFn fn = nullptr;
+        dl_iterate_phdr([](struct dl_phdr_info* info, size_t, void* data) -> int {
+            if (!info->dlpi_name || !std::strstr(info->dlpi_name, "libr4d.so")) return 0;
+            void* h = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD);
+            if (h) {
+                *(Pc2DisarmFn*)data = (Pc2DisarmFn)dlsym(h, "r4d_pc2_out_disarm");
+                dlclose(h);
+            }
+            return *(Pc2DisarmFn*)data ? 1 : 0;
+        }, &fn);
+        return fn;
+    }();
+    auto ds41_pc2_out_disarm = [&] { if (ds41_pc2_disarm_fn) ds41_pc2_disarm_fn(); };
+    static const int dsp_tail_en = []() -> int {
+        const char* e = std::getenv("RADIANCE_DS41_DSP_TAIL");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    static const int tail_cone_en = []() -> int {
+        const char* e = std::getenv("RADIANCE_DS41_TAIL_CONE");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    m.dsp.tail_r0 = 0;
+    m.dsp.tail_T = 0;
+    const int64_t dsp_bs = m.dsp.kv_bs > 0 ? m.dsp.kv_bs : 16;
+    const int64_t dsp_win = c.window + m.dsp.block + g.max_spec;
+    const int64_t dsp_keep = std::max<int64_t>(256, ((dsp_win + dsp_bs - 1) / dsp_bs + 2) * dsp_bs);
+    if (dsp_tail_en != 0 && m.dsp.on && !m.zero && batch->n_seq == 1 &&
+        batch->n_checkpoints == 0 && batch->ckpt_cut <= 0 && T > dsp_keep) {
+        m.dsp.tail_r0 = T - dsp_keep;
+        m.dsp.tail_T = T;
+    }
+    /* Exact Causal Light-Cone Pruning for trailing window-only layers (l > last_global):
+     * After the final full-context KV/candidate/Engram layer, layers only write to their local
+     * RAD_KV_WINDOW cache (window=c.window, retained window_blocks<=160). When no mid-chunk
+     * checkpoint is taken, backward induction gives the exact tail row count [T-need_in[l]..T-1]
+     * that can causally reach logits[T-1], any retained window cache slot, or DSpark's window. */
+    const int n_lay = (int)m.layers.size();
+    std::vector<int64_t> cone_in((size_t)n_lay, T), cone_out((size_t)n_lay, T);
+    int cone_first = n_lay;
+    if (tail_cone_en != 0 && !m.zero && batch->n_seq == 1 && batch->n_seq_decode == 0 &&
+        batch->n_spec == 0 && !batch->vl_mask && batch->n_checkpoints == 0 &&
+        batch->ckpt_cut <= 0 && (batch->n_out == 0 || batch->n_out == 1) &&
+        m.ar_pcn_fin != 0 && ar_pcn2_chunked(m) && T > 256) {
+        int last_global = -1;
+        for (int i = 0; i < n_lay; ++i) {
+            const auto& Li = m.layers[(size_t)i];
+            if (Li.src || Li.i_cand || Li.e_ids || !Li.ar_pcn_f || Li.ar_moe ||
+                (i > 0 && !Li.ar_pcn_a))
+                last_global = i;
+        }
+        if (last_global >= 0 && last_global + 1 < n_lay) {
+            const int64_t wbs = m.win_bs > 0 ? m.win_bs : 16;
+            const int64_t win_keep = ((c.window + g.max_spec + wbs - 1) / wbs + 2) * wbs;
+            for (int i = n_lay - 1; i > last_global; --i) {
+                const auto& Li = m.layers[(size_t)i];
+                static const int64_t cone_min_out = []() -> int64_t {
+                    const char* e = std::getenv("RADIANCE_DS41_CONE_MIN_OUT");
+                    return (e && *e) ? std::atoll(e) : 768;
+                }();
+                int64_t nout = (i == n_lay - 1) ? (batch->n_out == 0 ? 0 : std::max<int64_t>(1, cone_min_out))
+                                                : cone_in[(size_t)(i + 1)];
+                if (nout > 0 && nout < cone_min_out) nout = cone_min_out;
+                int64_t nkv = std::max<int64_t>(win_keep, nout > 0 ? (nout + c.window) : win_keep);
+                if (Li.tap && m.dsp.tail_r0 > 0) nkv = std::max<int64_t>(nkv, dsp_keep);
+                nkv = ((nkv + 15) / 16) * 16;
+                if (nkv > T) nkv = T;
+                cone_out[(size_t)i] = std::min<int64_t>(T, nout);
+                cone_in[(size_t)i] = nkv;
+            }
+            for (int i = last_global + 1; i < n_lay; ++i) {
+                if (cone_in[(size_t)i] < T && cone_out[(size_t)i] < T) {
+                    cone_first = i;
+                    break;
+                }
+            }
+        }
+    }
+    const int64_t tap_w = (int64_t)m.dsp.taps.size() * D;
+    int64_t cone_cur_n = T;
+    int64_t cone_sel_g0 = 0;
     for (auto& L : m.layers) {
         const int l = L.l;
         const int64_t r = L.r;
@@ -2895,30 +3130,247 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * read through the ids and rows as flat (rad_block_ple.h does the same). */
             if (m.ple_group > 0 && m.ple_scale1)
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
-                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(m.emb, T), RAD_W(m.ple_scale1));
+                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(L.emb, T), RAD_W(m.ple_scale1));
             else if (m.ple_group > 0)
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
-                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(m.emb, T));
+                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(L.emb, T));
             else
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(m.emb, T));
-            RAD_ISSUE_N(x, L.e_copy, T, brows(m.emb, T), brows(m.embd, T));
-            if (L.e_ag) {
-                lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv, brows(m.ekv_p, T));
-                RAD_ISSUE(x, L.e_ag, brows(m.ekv_p, T), brows(m.ekv, T));
+                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(L.emb, T));
+            static const int epipe_en = []() -> int {
+                const char* e = std::getenv("RADIANCE_LANE1_ENGRAM_PIPE");
+                return (e && *e) ? std::atoi(e) : 1;
+            }();
+            if (m.lane1_pf && epipe_en != 0 && L.e_ag && T >= 2048) {
+                const int64_t ple_w = H * c.ple_dim;
+                const int64_t ekv_w = (c.hc + 1) * c.n_embd;
+                static const int ecopy_pipe_en = []() -> int {
+                    const char* e = std::getenv("RADIANCE_ENGRAM_COPY_PIPE");
+                    return (e && *e) ? std::atoi(e) : 1;
+                }();
+                static const int64_t E_CH = []() -> int64_t {
+                    const char* e = std::getenv("RADIANCE_ENGRAM_CH");
+                    int64_t v = (e && *e) ? std::atoll(e) : 4096;
+                    return v >= 1024 ? v : 4096;
+                }();
+                const int64_t nch = (T + E_CH - 1) / E_CH;
+                auto ch_off = [&](int64_t ci) { return ci * E_CH; };
+                auto ch_len = [&](int64_t ci) { return std::min<int64_t>(E_CH, T - ci * E_CH); };
+                if (ecopy_pipe_en != 0 && nch >= 2) {
+                    const int64_t n0 = ch_len(0);
+                    RAD_ISSUE_N(x, L.e_copy, n0, brow_slice(L.emb, 0, n0, ple_w),
+                                brow_slice(m.embd, 0, n0, ple_w));
+                } else {
+                    RAD_ISSUE_N(x, L.e_copy, T, brows(L.emb, T), brows(m.embd, T));
+                }
+                for (int64_t ci = 0; ci < nch; ++ci) {
+                    const int64_t r0 = ch_off(ci), rn = ch_len(ci);
+                    rad_lane_join(x, 0, 1);
+                    lin_issue(x, m, L.e_gemm, rn, brow_slice(m.embd, r0, rn, ple_w), L.e_kv,
+                              brow_slice(m.ekv_p, r0, rn, m.ekv_n_r));
+                    rad_lane(x, 1);
+                    if (ci > 0) {
+                        const int64_t pr0 = ch_off(ci - 1), prn = ch_len(ci - 1);
+                        for (int64_t off = 0; off < prn; off += 768) {
+                            const int64_t n = std::min<int64_t>(768, prn - off);
+                            RAD_ISSUE_N(x, L.e_ag, n * m.ekv_n_r,
+                                        brow_slice(m.ekv_p, pr0 + off, n, m.ekv_n_r),
+                                        brow_slice(m.ekv, pr0 + off, n, ekv_w));
+                        }
+                    }
+                    if (ecopy_pipe_en != 0 && nch >= 2 && ci + 1 < nch) {
+                        const int64_t nr0 = ch_off(ci + 1), nrn = ch_len(ci + 1);
+                        RAD_ISSUE_N(x, L.e_copy, nrn, brow_slice(L.emb, nr0, nrn, ple_w),
+                                    brow_slice(m.embd, nr0, nrn, ple_w));
+                    }
+                    rad_lane(x, 0);
+                    rad_lane_join(x, 1, 0);
+                }
+                const int64_t lr0 = ch_off(nch - 1), lrn = ch_len(nch - 1);
+                for (int64_t off = 0; off < lrn; off += 768) {
+                    const int64_t n = std::min<int64_t>(768, lrn - off);
+                    RAD_ISSUE_N(x, L.e_ag, n * m.ekv_n_r,
+                                brow_slice(m.ekv_p, lr0 + off, n, m.ekv_n_r),
+                                brow_slice(m.ekv, lr0 + off, n, ekv_w));
+                }
             } else {
-                lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv, brows(m.ekv, T));
+                RAD_ISSUE_N(x, L.e_copy, T, brows(L.emb, T), brows(m.embd, T));
+                if (L.e_ag) {
+                    lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv, brows(m.ekv_p, T));
+                    for (int64_t off = 0; off < T; off += 768) {
+                        const int64_t n = std::min<int64_t>(768, T - off);
+                        RAD_ISSUE_N(x, L.e_ag, n * m.ekv_n_r,
+                                    brow_slice(m.ekv_p, off, n, m.ekv_n_r),
+                                    brow_slice(m.ekv, off, n, (c.hc + 1) * c.n_embd));
+                    }
+                } else {
+                    lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv, brows(m.ekv, T));
+                }
             }
             /* Image-span rows shut the Engram gate (model.py: engram_mask = ~image_mask). */
+            const bool egate_inplace = m.lane1_pf && T >= 256;
+            const rad_buf egate_dst = egate_inplace ? m.h0 : m.h1;
             if (batch->vl_mask)
                 RAD_ISSUE_N(x, L.e_gate_op, T, brows(m.h0, T), bcol(m.ekv, 0, c.hc * D, T),
-                            bcol(m.ekv, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T),
+                            bcol(m.ekv, c.hc * D, D, T), RAD_W(L.e_gate), brows(egate_dst, T),
                             praw(batch->vl_mask, RAD_I32, T));
             else
                 RAD_ISSUE_N(x, L.e_gate_op, T, brows(m.h0, T), bcol(m.ekv, 0, c.hc * D, T),
-                            bcol(m.ekv, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T));
-            RAD_ISSUE_N(x, L.e_back, T, brows(m.h1, T), brows(m.h0, T));
+                            bcol(m.ekv, c.hc * D, D, T), RAD_W(L.e_gate), brows(egate_dst, T));
+            if (!egate_inplace)
+                RAD_ISSUE_N(x, L.e_back, T, brows(m.h1, T), brows(m.h0, T));
         }
-        if (L.tap) RAD_ISSUE_N(x, L.tap, T, brows(m.h0, T), bcol(m.dsp.src, L.tap_col * D, D, T));
+        if (L.tap && l < cone_first) {
+            if (m.dsp.tail_r0 > 0) {
+                const int64_t tr0 = m.dsp.tail_r0, trn = T - tr0;
+                RAD_ISSUE_N(x, L.tap, trn, brow_slice(m.h0, tr0, trn, c.hc * D),
+                            bcol_at(m.dsp.src, tr0, tap_w, L.tap_col * D, D, trn));
+            } else {
+                RAD_ISSUE_N(x, L.tap, T, brows(m.h0, T), bcol(m.dsp.src, L.tap_col * D, D, T));
+            }
+        }
+        /* Exact Causal Light-Cone path for trailing window-only layers [cone_first .. n_lay-1]. */
+        if (l >= cone_first) {
+            const int64_t n_kv = cone_in[(size_t)l];
+            const int64_t n_out = cone_out[(size_t)l];
+            const int64_t g_kv = T - n_kv;
+            const int64_t g_out = T - n_out;
+            const int64_t loc_kv = cone_cur_n - n_kv;
+            const int64_t loc_out = cone_cur_n - n_out;
+            const Layer* nx = (l + 1 < n_lay) ? &m.layers[(size_t)(l + 1)] : nullptr;
+            if (L.tap) {
+                const int64_t trn = (m.dsp.tail_r0 > 0) ? (T - m.dsp.tail_r0) : n_kv;
+                RAD_ISSUE_N(x, L.tap, trn, brow_slice(m.h0, cone_cur_n - trn, trn, c.hc * D),
+                            bcol_at(m.dsp.src, T - trn, tap_w, L.tap_col * D, D, trn));
+            }
+            const rad_buf cs = r > 0 ? m.cs_b : m.cs_a;
+            const RadOperand pos_kv = praw(batch->positions + g_kv, RAD_I32, n_kv);
+            lin_issue(x, m, L.kv_g, n_kv, brow_slice(m.xn, loc_kv, n_kv, D), L.wkv, brows(m.kv, n_kv));
+            if (L.kv_f) {
+                RAD_ISSUE_N(x, L.kv_f, n_kv, brows(m.kv, n_kv), RAD_W(L.kv_norm), brows(m.kvn, n_kv),
+                            brows(cs, g.max_ctx), pos_kv);
+            } else {
+                RAD_ISSUE_N(x, L.kv_n, n_kv, brows(m.kv, n_kv), RAD_W(L.kv_norm), brows(m.kvn, n_kv));
+                RAD_ISSUE_N(x, L.kv_rope, n_kv, brows(m.kvn, n_kv), brows(cs, g.max_ctx), pos_kv);
+                if (L.kv_q) RAD_ISSUE_N(x, L.kv_q, n_kv, brows(m.kvn, n_kv));
+            }
+            RAD_ISSUE_N(x, L.kv_st, n_kv, bcol(m.kvn, 0, hd / 2, n_kv), bcol(m.kvn, hd / 2, hd / 2, n_kv),
+                        praw(wb->slot_mapping + g_kv, RAD_I32, n_kv), kv_cache(m.win, l));
+            if (n_out == 0) break;
+
+            const RadOperand pos_out = praw(batch->positions + g_out, RAD_I32, n_out);
+            RAD_ISSUE_N(x, L.mix_a, n_out, brow_slice(m.h0, loc_out, n_out, c.hc * D), RAD_W(L.hc_a_fn),
+                        RAD_W(L.hc_a_scale), RAD_W(L.hc_a_base), brows(m.pre_a, n_out),
+                        brows(m.post, n_out), brows(m.comb, n_out));
+            lin_issue(x, m, L.q_a, n_out, brow_slice(m.xn, loc_out, n_out, D), L.wq_a, brows(m.qr, n_out));
+            RAD_ISSUE_N(x, L.q_an, n_out, brows(m.qr, n_out), RAD_W(L.q_norm), brows(m.qrn, n_out));
+            if (L.q_b_rope && n_out >= 256 && ds41_qb_rope_en()) {
+                RAD_ISSUE_N(x, L.q_b_rope, n_out, brows(m.qrn, n_out), RAD_W(L.wq_b),
+                            brows(cs, g.max_ctx), pos_out, brows(m.q, n_out));
+            } else {
+                lin_issue(x, m, L.q_b, n_out, brows(m.qrn, n_out), L.wq_b, brows(m.q, n_out));
+                RAD_ISSUE_N(x, L.q_rope, n_out, brows(m.q, n_out), brows(cs, g.max_ctx), pos_out);
+            }
+            if (L.i_score) {
+                lin_issue(x, m, L.i_w, n_out, brow_slice(m.xn, loc_out, n_out, D), L.iproj, brows(m.iw, n_out));
+                lin_issue(x, m, L.i_q, n_out, brows(m.qrn, n_out), L.iq_w, brows(m.iq, n_out));
+                if (L.i_f) {
+                    RAD_ISSUE_N(x, L.i_f, n_out, brows(m.iq, n_out), brows(m.cs_b, g.max_ctx), pos_out);
+                } else {
+                    RAD_ISSUE_N(x, L.i_rope, n_out, brows(m.iq, n_out), brows(m.cs_b, g.max_ctx), pos_out);
+                    if (L.i_qq) RAD_ISSUE_N(x, L.i_qq, n_out, brows(m.iq, n_out));
+                }
+                const int src = c.src_of[(size_t)l];
+                const auto* ib = kv_batch(batch, m.index[r]);
+                const int64_t live = std::min<int64_t>(
+                    g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len + batch->max_q_len) / r + 1);
+                const bool uses = c.cand >= 0 && c.cand < l;
+                for (int64_t off = 0; off < n_out; off += m.irows) {
+                    const int64_t rows = std::min<int64_t>(m.irows, n_out - off);
+                    const int64_t live_p = std::max<int64_t>(
+                        1, std::min<int64_t>(live, ((int64_t)batch->max_ctx_len + g_out + off + rows) / r + 1));
+                    const int64_t kw_p = keep_words(live_p, c.cand_block);
+                    const RadOperand prow = praw(batch->positions + g_out + off, RAD_I32, rows);
+                    RAD_ISSUE_N(x, L.i_runs[0], rows, brow_slice(m.iq, off, rows, c.ih * c.idim),
+                                brow_slice(m.iw, off, rows, c.ih), kv_cache(m.index[r], src),
+                                praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), prow, cu,
+                                bcol(m.score, 0, live_p, rows));
+                    RAD_ISSUE_N(x, L.i_topk, rows, bcol(m.score, 0, live_p, rows),
+                                uses ? bcol_at(m.keep, g_out + off, m.kwords, 0, kw_p, rows) : RAD_NONE,
+                                prow, brow_slice(m.sel, off, rows, c.itopk));
+                }
+                cone_sel_g0 = g_out;
+            }
+            const bool do_aof = (L.attn_of && n_out > 48);
+            if (do_aof) {
+                if (r > 0) {
+                    const int src = c.src_of[(size_t)l];
+                    const auto* cb = kv_batch(batch, m.comp[r]);
+                    RAD_ISSUE_N(x, L.attn_of, n_out, brows(m.q, n_out), kv_cache(m.win, l), wbt, wused,
+                                kv_cache(m.comp[r], src),
+                                praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
+                                brow_slice(m.sel, g_out - cone_sel_g0, n_out, c.itopk), pos_out, cu,
+                                RAD_W(L.sinks), brows(m.o, n_out), brows(cs, g.max_ctx));
+                } else {
+                    RAD_ISSUE_N(x, L.attn_of, n_out, brows(m.q, n_out), kv_cache(m.win, l), wbt, wused,
+                                RAD_NONE, RAD_NONE, RAD_NONE, pos_out, cu, RAD_W(L.sinks),
+                                brows(m.o, n_out), brows(cs, g.max_ctx));
+                }
+            } else {
+                if (r > 0) {
+                    const int src = c.src_of[(size_t)l];
+                    const auto* cb = kv_batch(batch, m.comp[r]);
+                    RAD_ISSUE_N(x, L.attn, n_out, brows(m.q, n_out), kv_cache(m.win, l), wbt, wused,
+                                kv_cache(m.comp[r], src),
+                                praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
+                                brow_slice(m.sel, g_out - cone_sel_g0, n_out, c.itopk), pos_out, cu,
+                                RAD_W(L.sinks), brows(m.o, n_out));
+                } else {
+                    RAD_ISSUE_N(x, L.attn, n_out, brows(m.q, n_out), kv_cache(m.win, l), wbt, wused,
+                                RAD_NONE, RAD_NONE, RAD_NONE, pos_out, cu, RAD_W(L.sinks), brows(m.o, n_out));
+                }
+                if (L.o_f) {
+                    RAD_ISSUE_N(x, L.o_f, n_out, brows(m.o, n_out), brows(cs, g.max_ctx), pos_out);
+                } else {
+                    RAD_ISSUE_N(x, L.o_rope, n_out, brows(m.o, n_out), brows(cs, g.max_ctx), pos_out);
+                    if (L.o_q) RAD_ISSUE_N(x, L.o_q, n_out, brows(m.o, n_out));
+                }
+            }
+            if (L.o_a_g4 && n_out >= 256) {
+                RAD_ISSUE_N(x, L.o_a_g4, n_out, brows(m.o, n_out), RAD_W(L.wo_a[0]), RAD_W(L.wo_a[1]),
+                            RAD_W(L.wo_a[2]), RAD_W(L.wo_a[3]), brows(m.oa, n_out));
+            } else {
+                const int64_t gd = HD / m.gr;
+                for (int j = 0; j < m.gr; ++j)
+                    lin_issue(x, m, L.o_a[(size_t)j], n_out, bcol(m.o, j * gd, gd, n_out),
+                              L.wo_a[(size_t)j], bcol(m.oa, j * c.o_rank, c.o_rank, n_out));
+            }
+            lin_issue(x, m, L.o_b, n_out, brows(m.oa, n_out), L.wo_b, brows(m.attn_out, n_out));
+            RAD_ISSUE_N(x, L.ar_pcn_f, n_out, brows(m.attn_out, n_out),
+                        brow_slice(m.h0, loc_out, n_out, c.hc * D), brows(m.post, n_out),
+                        brows(m.comb, n_out), brows(m.h1, n_out), brows(m.pre_a, n_out),
+                        brows(m.xcol, n_out), RAD_W(L.ffn_norm), brows(m.act.x, n_out));
+            RAD_ISSUE_N(x, L.mix_f, n_out, brows(m.h1, n_out), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale),
+                        RAD_W(L.hc_f_base), brows(m.pre_f, n_out), brows(m.post, n_out),
+                        brows(m.comb, n_out));
+            RadBatch sub_b = *batch;
+            sub_b.n_tok = n_out;
+            sub_b.max_q_len = (int32_t)n_out;
+            MoeQ::Beside bs{};
+            L.moe.step(x, &sub_b, bs);
+            if (nx) {
+                RAD_ISSUE_N(x, nx->ar_pcn_a, n_out, brows(m.act.x, n_out), brows(m.h1, n_out),
+                            brows(m.post, n_out), brows(m.comb, n_out), brows(m.h0, n_out),
+                            brows(m.pre_f, n_out), brows(m.xcol, n_out), RAD_W(nx->attn_norm),
+                            brows(m.xn, n_out));
+                cone_cur_n = n_out;
+                continue;
+            }
+            RAD_ISSUE_N(x, m.ar_pcn_fin, n_out, brows(m.act.x, n_out), brows(m.h1, n_out),
+                        brows(m.post, n_out), brows(m.comb, n_out), brows(m.h0, n_out),
+                        brows(m.pre_f, n_out), brows(m.xcol, n_out), RAD_W(m.final_gain),
+                        brow_slice(m.final_hidden, g_out, n_out, D));
+            break;
+        }
         /* Issue order of the connections' mixes (Ctx::haz_mark: a recorded pass leaves a dispatch
          * unordered when it touches nothing in flight). Each connection's collapse reads the gates
          * the previous connection's mix wrote, never what its own mix writes, and nothing reads a
@@ -2944,10 +3396,28 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
         };
         col_a();
+        static const int l1_mix_en = []() -> int {
+            const char* e = std::getenv("RADIANCE_LANE1_MIX_OVERLAP");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        static const int l1_ob_en = []() -> int {
+            const char* e = std::getenv("RADIANCE_OB_PC2_OVERLAP");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        const bool pf_l1 = m.lane1_pf && !m.zero && T >= 4096 && T <= 32768 && ar_pcn2_chunked(m);
+        const bool do_mix_ov = pf_l1 && l1_mix_en != 0;
+        const bool ar_f = L.ar_pcn_f && (ar_pcn2_chunked(m) || T <= kArPcnMaxRows);
+        const bool do_ob_pc2 = pf_l1 && l1_ob_en != 0 && ar_f && L.o_b;
         if (!late) mix_a();
         if (m.zero) {
             RAD_ISSUE_N(x, L.attn_fill, T, brows(m.attn_out, T));
         } else {
+            if (do_mix_ov && late) {
+                rad_lane_join(x, 0, 1);
+                rad_lane(x, 1);
+                mix_a();
+                rad_lane(x, 0);
+            }
             if (L.norm_a)
                 RAD_ISSUE_N(x, L.norm_a, T, brows(m.xcol, T), RAD_W(L.attn_norm), brows(m.xn, T));
             const rad_buf cs = r > 0 ? m.cs_b : m.cs_a;
@@ -2987,8 +3457,17 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * every op but kv_g waits for the one before. Same kernels on the same operands. */
             const auto q_a = [&] { lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T)); };
             const auto q_an = [&] { RAD_ISSUE_N(x, L.q_an, T, brows(m.qr, T), RAD_W(L.q_norm), brows(m.qrn, T)); };
-            const auto q_b = [&] { lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T)); };
-            const auto q_rope = [&] { RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos); };
+            const bool do_qb_rope = L.q_b_rope && T >= 256 && ds41_qb_rope_en();
+            const auto q_b = [&] {
+                if (do_qb_rope)
+                    RAD_ISSUE_N(x, L.q_b_rope, T, brows(m.qrn, T), RAD_W(L.wq_b),
+                                brows(cs, g.max_ctx), pos, brows(m.q, T));
+                else
+                    lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T));
+            };
+            const auto q_rope = [&] {
+                if (!do_qb_rope) RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos);
+            };
             const auto kv_g = [&] { lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T)); };
             /* The window key's norm, rope and round trip: one op (kv_f) where declared, else
              * kv_n here and kv_rope / kv_q at the next two points. */
@@ -3036,9 +3515,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 if (L.src) RAD_ISSUE_N(x, L.c_tab, rows, bpos, brows(m.cs_b, g.max_ctx));
             };
             const auto k_gemm = [&] {
-                /* At m.work: the GEMM's split rule follows its rows. Rows past the work-item bound hold no
-                 * work item, and nothing bounded reads their keys. */
-                const int64_t kr = ctail ? m.work : rows;
+                static const int64_t kg_min = []() -> int64_t {
+                    if (const char* e = std::getenv("RADIANCE_DS41_KGEMM_MIN"); e && *e) return std::atoll(e);
+                    return 0;
+                }();
+                const int64_t kr = ctail ? (kg_min > 0 ? std::min<int64_t>(m.work, std::max<int64_t>(rows, kg_min)) : rows) : rows;
                 if (L.src) lin_issue(x, m, L.k_gemm, kr, brows(m.lat, kr), L.ik_w, brows(m.ik, kr));
             };
             /* The index key's norm, rope and round trip (k_f where declared); the latent's rope and
@@ -3101,24 +3582,28 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 const auto* ib = kv_batch(batch, m.index[r]);
                 const int64_t live = std::min<int64_t>(
                     g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len + batch->max_q_len) / r + 1);
-                const int64_t kw = keep_words(live, c.cand_block);
                 const bool uses = c.cand >= 0 && c.cand < l;
+                const bool causal_1seq = (S == 1 && !batch->vl_mask && !batch->spec_parent && batch->n_spec == 0);
                 /* Run by run (index_runs()): score R rows into the plane, then select from them
                  * before the next run overwrites it. Rows are independent, so each row's score,
                  * candidates and selection are the whole step's. */
                 const int64_t n = (T + m.irows - 1) / m.irows, R = (T + n - 1) / n;
                 for (int64_t p = 0; p * R < T; ++p) {
                     const int64_t r0 = p * R, rows = std::min(R, T - r0);
+                    const int64_t live_p = causal_1seq
+                        ? std::max<int64_t>(1, std::min<int64_t>(live, ((int64_t)batch->max_ctx_len + r0 + rows) / r + 1))
+                        : live;
+                    const int64_t kw_p = keep_words(live_p, c.cand_block);
                     const RadOperand prow = praw(batch->positions + r0, RAD_I32, rows);
                     RAD_ISSUE_N(x, L.i_runs[(size_t)p], R, brows(m.iq, T), brows(m.iw, T),
                                 kv_cache(m.index[r], src),
                                 praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), pos, cu,
-                                bcol(m.score, 0, live, R));
+                                bcol(m.score, 0, live_p, R));
                     if (L.i_cand)
-                        RAD_ISSUE_N(x, L.i_cand, rows, bcol(m.score, 0, live, rows), prow,
-                                    bcol_at(m.keep, r0, m.kwords, 0, kw, rows));
-                    RAD_ISSUE_N(x, L.i_topk, rows, bcol(m.score, 0, live, rows),
-                                uses ? bcol_at(m.keep, r0, m.kwords, 0, kw, rows) : RAD_NONE, prow,
+                        RAD_ISSUE_N(x, L.i_cand, rows, bcol(m.score, 0, live_p, rows), prow,
+                                    bcol_at(m.keep, r0, m.kwords, 0, kw_p, rows));
+                    RAD_ISSUE_N(x, L.i_topk, rows, bcol(m.score, 0, live_p, rows),
+                                uses ? bcol_at(m.keep, r0, m.kwords, 0, kw_p, rows) : RAD_NONE, prow,
                                 brow_slice(m.sel, r0, rows, c.itopk));
                 }
             };
@@ -3128,17 +3613,21 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * every dispatch in flight; issued after q_b it joins q_b's dispatches and runs under
              * that GEMV instead. The unfused key norm stays beside q_an, which it does not outlast. */
             c_gemm();
-            q_a(); kv_g();
-            i_w(); c_work();
+            q_a();
+            kv_g();
+            i_w();
+            c_work();
             q_an();
             if (!L.kv_f) kv_n();
-            i_q(); c_pool();
+            i_q();
+            c_pool();
             q_b();
             if (L.kv_f) kv_n();
             kv_rope();
             if (!L.src) i_rope();   /* at a source it reads the angles c_tab rewrites */
             c_tail(); c_norm();
-            q_rope(); kv_q();
+            q_rope();
+            kv_q();
             if (!L.src) i_qq();
             k_gemm(); c_tab();
             kv_st();
@@ -3148,7 +3637,24 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (L.src) i_qq();
             l_q(); k_q(); l_st(); k_st(); i_score();
 
-            if (r > 0) {
+            static const int attn_of_en = []() -> int {
+                const char* e = std::getenv("RADIANCE_ATTN_OF_FUSE");
+                return (e && *e) ? std::atoi(e) : 1;
+            }();
+            const bool do_attn_of = L.attn_of && T > 48 && attn_of_en != 0;
+            if (do_attn_of) {
+                if (r > 0) {
+                    const int src = c.src_of[(size_t)l];
+                    const auto* cb = kv_batch(batch, m.comp[r]);
+                    RAD_ISSUE_N(x, L.attn_of, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
+                                kv_cache(m.comp[r], src),
+                                praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch), brows(m.sel, T),
+                                pos, cu, RAD_W(L.sinks), brows(m.o, T), brows(cs, g.max_ctx));
+                } else {
+                    RAD_ISSUE_N(x, L.attn_of, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused, RAD_NONE,
+                                RAD_NONE, RAD_NONE, pos, cu, RAD_W(L.sinks), brows(m.o, T), brows(cs, g.max_ctx));
+                }
+            } else if (r > 0) {
                 const int src = c.src_of[(size_t)l];
                 const auto* cb = kv_batch(batch, m.comp[r]);
                 RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
@@ -3159,33 +3665,97 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused, RAD_NONE,
                             RAD_NONE, RAD_NONE, pos, cu, RAD_W(L.sinks), brows(m.o, T));
             }
-            if (L.o_f) {
+            if (do_attn_of) {
+                /* fused into L.attn_of */
+            } else if (L.o_f) {
                 RAD_ISSUE_N(x, L.o_f, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
             } else {
                 RAD_ISSUE_N(x, L.o_rope, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
                 if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(m.o, T));
             }
-            const int64_t gd = HD / m.gr;
-            for (int j = 0; j < m.gr; ++j)
-                lin_issue(x, m, L.o_a[(size_t)j], T, bcol(m.o, j * gd, gd, T), L.wo_a[(size_t)j],
-                          bcol(m.oa, j * c.o_rank, c.o_rank, T));
-            if (late) mix_a();
-            lin_issue(x, m, L.o_b, T, brows(m.oa, T), L.wo_b, brows(m.attn_out, T));
+            static const int oa_g4_en = []() -> int {
+                const char* e = std::getenv("RADIANCE_OA_G4");
+                return (e && *e) ? std::atoi(e) : 1;
+            }();
+            if (L.o_a_g4 && T >= 256 && oa_g4_en != 0) {
+                RAD_ISSUE_N(x, L.o_a_g4, T, brows(m.o, T), RAD_W(L.wo_a[0]), RAD_W(L.wo_a[1]),
+                            RAD_W(L.wo_a[2]), RAD_W(L.wo_a[3]), brows(m.oa, T));
+            } else {
+                const int64_t gd = HD / m.gr;
+                for (int j = 0; j < m.gr; ++j)
+                    lin_issue(x, m, L.o_a[(size_t)j], T, bcol(m.o, j * gd, gd, T), L.wo_a[(size_t)j],
+                              bcol(m.oa, j * c.o_rank, c.o_rank, T));
+            }
+            if (late && !do_mix_ov) mix_a();
+            if (do_mix_ov && !do_ob_pc2) rad_lane_join(x, 1, 0);
+            if (!do_ob_pc2)
+                lin_issue(x, m, L.o_b, T, brows(m.oa, T), L.wo_b, brows(m.attn_out, T));
         }
-        /* A wider step keeps the separate all-reduce, on every rank alike (kArPcnMaxRows). */
-        const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows;
-        if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
-        if (ar_f)
-            RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
-                        brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
-                        RAD_W(L.ffn_norm), brows(m.act.x, T));
-        else if (L.pcn_f)   /* post_a, col_f and norm_f in one */
+        const auto issue_ar_pcn = [&](rad_op op_h, rad_buf in_b, rad_buf h_b, rad_buf out_b,
+                                      rad_buf pre_b, rad_weight w_h, rad_buf y_b) {
+            static const int pc2_en = []() -> int {
+                const char* e = std::getenv("RADIANCE_AR_PCN_PC2");
+                return (e && *e) ? std::atoi(e) : 1;
+            }();
+            if (!ar_pcn2_chunked(m) || pc2_en != 0 || T <= kArPcn2Chunk) {
+                RAD_ISSUE_N(x, op_h, T, brows(in_b, T), brows(h_b, T), brows(m.post, T),
+                            brows(m.comb, T), brows(out_b, T), brows(pre_b, T), brows(m.xcol, T),
+                            RAD_W(w_h), brows(y_b, T));
+            } else {
+                for (int64_t off = 0; off < T; off += kArPcn2Chunk) {
+                    const int64_t n = std::min<int64_t>(kArPcn2Chunk, T - off);
+                    RAD_ISSUE_N(x, op_h, n, brow_slice(in_b, off, n, D),
+                                brow_slice(h_b, off, n, c.hc * D), brow_slice(m.post, off, n, c.hc),
+                                brow_slice(m.comb, off, n, c.hc * c.hc),
+                                brow_slice(out_b, off, n, c.hc * D), brow_slice(pre_b, off, n, c.hc),
+                                brow_slice(m.xcol, off, n, D), RAD_W(w_h),
+                                brow_slice(y_b, off, n, D));
+                }
+            }
+        };
+        bool attn_router_done = false;
+        bool attn_router_need_ag = false;
+        if (do_ob_pc2) {
+            rad_lane_join(x, 0, 1);
+            lin_issue(x, m, L.o_b, T, brows(m.oa, T), L.wo_b, brows(m.attn_out, T));
+            rad_lane(x, 1);
+            issue_ar_pcn(L.ar_pcn_f, m.attn_out, m.h0, m.h1, m.pre_a, L.ffn_norm, m.act.x);
+            rad_lane(x, 0);
+            static const int attn_rtr_pipe = []() -> int {
+                const char* e = std::getenv("RADIANCE_PC2_ATTN_ROUTER_PIPE");
+                return (e && *e) ? std::atoi(e) : 1;
+            }();
+            static const int pc2_out_en_a = []() -> int {
+                const char* e = std::getenv("RADIANCE_PC2_OUT_PIPE");
+                return (e && *e) ? std::atoi(e) : 1;
+            }();
+            if (attn_rtr_pipe != 0 && pc2_out_en_a != 0 && T >= 4096 && !m.zero && !batch->vl_mask &&
+                L.moe.l1_router_pipe_ok(T, T)) {
+                attn_router_need_ag = L.moe.glm_router.project_part(x, 0, T, 0);
+                attn_router_done = true;
+            }
+            rad_lane_join(x, 1, 0);
+            ds41_pc2_out_disarm();
+        } else {
+            if (L.ar_attn && !ar_f) {
+                if (!ar_pcn2_chunked(m) || T <= kArPcn2Chunk)
+                    RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
+                else
+                    for (int64_t off = 0; off < T; off += kArPcn2Chunk) {
+                        const int64_t n = std::min<int64_t>(kArPcn2Chunk, T - off);
+                        RAD_ISSUE_N(x, L.ar_attn, n * D, brow_slice(m.attn_out, off, n, D), RAD_NONE);
+                    }
+            }
+            if (ar_f)
+                issue_ar_pcn(L.ar_pcn_f, m.attn_out, m.h0, m.h1, m.pre_a, L.ffn_norm, m.act.x);
+            else if (L.pcn_f)   /* post_a, col_f and norm_f in one */
             RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
                         RAD_W(L.ffn_norm), brows(m.act.x, T));
         else
-            RAD_ISSUE_N(x, L.post_a, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
-                        brows(m.comb, T), brows(m.h1, T));
+                RAD_ISSUE_N(x, L.post_a, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
+                            brows(m.comb, T), brows(m.h1, T));
+        }
 
         /* The ffn connection's mix is likewise needed first by the next mhc_post, so the MoE block
          * issues it (MoeQ::Beside) behind its routed and shared gate_up, where a recorded pass
@@ -3202,27 +3772,59 @@ static void step(RadCtx* x, const RadBatch* batch) {
             }
         };
         col_f();
-        MixBeside mb{ &L, &m, T };
-        MoeQ::Beside bs;
-        bs.fn = mix_f_beside;
-        bs.arg = &mb;
-        L.moe.step(x, batch, bs);
-        /* post_f, or post_f with the next collapse + norm (the next layer's pcn_a, or pcn_fin). */
         const Layer* nx = L.l + 1 < c.n_layer ? &m.layers[(size_t)L.l + 1] : nullptr;
+        static const int l1_mixf_in_moe = []() -> int {
+            const char* e = std::getenv("RADIANCE_LANE1_MIXF_IN_MOE");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        if (do_mix_ov && L.mix_f && l1_mixf_in_moe != 0 && T >= 256) {
+            MixBeside mb{ &L, &m, T };
+            MoeQ::Beside bs;
+            bs.fn = mix_f_beside;
+            bs.arg = &mb;
+            bs.router_part_done = attn_router_done;
+            bs.router_need_ag = attn_router_need_ag;
+            L.moe.step(x, batch, bs);
+        } else if (do_mix_ov && L.mix_f) {
+            if (!do_ob_pc2) rad_lane_join(x, 0, 1);
+            rad_lane(x, 1);
+            RAD_ISSUE_N(x, L.mix_f, T, brows(m.h1, T), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale),
+                        RAD_W(L.hc_f_base), brows(m.pre_f, T), brows(m.post, T), brows(m.comb, T));
+            rad_lane(x, 0);
+            MoeQ::Beside bs;
+            bs.router_part_done = attn_router_done;
+            bs.router_need_ag = attn_router_need_ag;
+            L.moe.step(x, batch, bs);
+            rad_lane_join(x, 1, 0);
+        } else {
+            MixBeside mb{ &L, &m, T };
+            MoeQ::Beside bs;
+            bs.fn = mix_f_beside;
+            bs.arg = &mb;
+            bs.router_part_done = attn_router_done;
+            bs.router_need_ag = attn_router_need_ag;
+            L.moe.step(x, batch, bs);
+        }
+        if (L.ar_moe) {
+            if (T <= kArPcn2Chunk)
+                RAD_ISSUE_N(x, L.ar_moe, T * D, brows(m.act.x, T), RAD_NONE);
+            else
+                for (int64_t off = 0; off < T; off += kArPcn2Chunk) {
+                    const int64_t n = std::min<int64_t>(kArPcn2Chunk, T - off);
+                    RAD_ISSUE_N(x, L.ar_moe, n * D, brow_slice(m.act.x, off, n, D), RAD_NONE);
+                }
+        }
+        /* post_f, or post_f with the next collapse + norm (the next layer's pcn_a, or pcn_fin). */
         /* The fused form only while the step fits its cap. A wider prefill keeps the plain op,
          * and the MoE block has not skipped its all-reduce (ar_taken uses the same row bound). */
-        if (nx && nx->ar_pcn_a && T <= kArPcnMaxRows)
-            RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
-                        brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
-                        RAD_W(nx->attn_norm), brows(m.xn, T));
+        if (nx && nx->ar_pcn_a && (ar_pcn2_chunked(m) || T <= kArPcnMaxRows))
+            issue_ar_pcn(nx->ar_pcn_a, m.act.x, m.h1, m.h0, m.pre_f, nx->attn_norm, m.xn);
         else if (nx && nx->pcn_a)
             RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                         RAD_W(nx->attn_norm), brows(m.xn, T));
-        else if (!nx && m.ar_pcn_fin && T <= kArPcnMaxRows)
-            RAD_ISSUE_N(x, m.ar_pcn_fin, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
-                        brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
-                        RAD_W(m.final_gain), brows(m.final_hidden, T));
+        else if (!nx && m.ar_pcn_fin && (ar_pcn2_chunked(m) || T <= kArPcnMaxRows))
+            issue_ar_pcn(m.ar_pcn_fin, m.act.x, m.h1, m.h0, m.pre_f, m.final_gain, m.final_hidden);
         else if (!nx && m.pcn_fin)
             RAD_ISSUE_N(x, m.pcn_fin, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
@@ -3231,6 +3833,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.post_f, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T));
     }
+    /* Restore the last routed layer's prefetched weight-table entries before the step ends. */
+    (void)rad_expert_prefetch_step(x, -1);
     if (m.pcn_fin) {
     } else if (m.cn_fin) {
         RAD_ISSUE_N(x, m.cn_fin, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),

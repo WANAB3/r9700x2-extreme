@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace rad {
 
@@ -28,7 +29,14 @@ constexpr int64_t kDriverDrift = 16 * kMiB;
 /* One buffer of the prefill staging ring: a layer's share of the experts left off the card
  * (`off` of `experts`), the most one step can see, RAD_ALIGN_UNIT-aligned. */
 static int64_t stage_buffer(int64_t off, int64_t experts, int64_t layer_max) {
-    const double f = (double)off / (double)experts;
+    static const double kHeadroom = [] {
+        const char* e = std::getenv("RADIANCE_STAGE_RING_HEADROOM");
+        if (!e || !*e) return 1.0;
+        const double v = std::atof(e);
+        return (v >= 1.0 && v <= 2.0) ? v : 1.0;
+    }();
+    double f = (double)off / (double)experts;
+    if (kHeadroom > 1.0) f = std::min(1.0, f * kHeadroom);
     return ((int64_t)std::ceil(f * (double)layer_max) + RAD_ALIGN_UNIT - 1) / RAD_ALIGN_UNIT *
            RAD_ALIGN_UNIT;
 }

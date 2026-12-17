@@ -135,23 +135,30 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     if (const char* pe = std::getenv("RADIANCE_HEAT_PROFILE_PRIOR"); pe && *pe) {
         const float prior = std::strtof(pe, nullptr);
         if (prior > 0.0f) {
-            float max_sh = 0.0f;
-            for (size_t u = 0; u < n; ++u)
-                if (plan.units[u].movable && plan.units[u].profile_share > max_sh)
-                    max_sh = plan.units[u].profile_share;
-            if (max_sh > 0.0f) {
-                int64_t seeded = 0;
-                for (size_t u = 0; u < n; ++u) {
-                    if (!plan.units[u].movable || plan.units[u].profile_share <= 0.0f) continue;
-                    const int32_t p = pos_[u];
-                    if (p >= 0 && (size_t)p < np) {
-                        heat_[(size_t)p] = prior * (plan.units[u].profile_share / max_sh);
-                        ++seeded;
-                    }
-                }
-                RAD_INFO("heat engine: seeded %lld movable units from profile_share (prior %.2f)",
-                         (long long)seeded, (double)prior);
+            /* Normalize profile_share per slab class so high-concentration draft classes
+             * (e.g. 128-expert DSpark layers with max_sh ~0.18) do not crush 384-expert
+             * trunk classes' initial priors while preserving cross-layer rank within each class. */
+            std::vector<float> max_sh_cls((size_t)n_cls_, 0.0f);
+            for (size_t u = 0; u < n; ++u) {
+                if (!plan.units[u].movable) continue;
+                const int32_t c = cls_[u];
+                if (c >= 0 && c < n_cls_ && plan.units[u].profile_share > max_sh_cls[(size_t)c])
+                    max_sh_cls[(size_t)c] = plan.units[u].profile_share;
             }
+            int64_t seeded = 0;
+            for (size_t u = 0; u < n; ++u) {
+                if (!plan.units[u].movable || plan.units[u].profile_share <= 0.0f) continue;
+                const int32_t c = cls_[u];
+                const float ms = (c >= 0 && c < n_cls_) ? max_sh_cls[(size_t)c] : 0.0f;
+                const int32_t p = pos_[u];
+                if (ms > 0.0f && p >= 0 && (size_t)p < np) {
+                    heat_[(size_t)p] = prior * (plan.units[u].profile_share / ms);
+                    ++seeded;
+                }
+            }
+            if (seeded > 0)
+                RAD_INFO("heat engine: seeded %lld movable units per-class from profile_share (prior %.2f)",
+                         (long long)seeded, (double)prior);
         }
     }
     rank_as_.assign(np, 0u);
@@ -495,12 +502,12 @@ inline void keep_best(Ranked* v, int* n, int k, const Ranked& x, Less less) {
 }
 }  /* namespace */
 
-int HeatEngine::step(std::vector<Swap>* out) {
+int HeatEngine::step(std::vector<Swap>* out, int max_moves) {
     if (!out) return RAD_E_INVAL;
     out->clear();
     if (!enabled_) return RAD_OK;
     if (!warm()) { ++stats_.refused; return RAD_OK; }
-    const int k = params_.moves_per_step;
+    const int k = max_moves >= 0 ? max_moves : params_.moves_per_step;
     if (k <= 0) return RAD_OK;
 
     /* Test the best pair from the layers' ends first. If it fails the guard, every pair does,

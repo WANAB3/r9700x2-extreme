@@ -514,6 +514,13 @@ public:
     int     set_loan(int64_t tokens);
     int64_t loan_tokens() const { return loan_; }
 
+    /* Window-group lending (RAD_KV_WINDOW idle prefill-chunk headroom above max_seqs*window_blocks). */
+    bool    win_lendable(int32_t group) const;
+    int64_t win_spare_tokens() const;
+    int     set_win_loan(int64_t tokens);
+    int64_t win_loan_tokens() const { return win_loan_; }
+    void    set_win_reclaim(std::function<int(int64_t tokens)> f) { win_reclaim_ = std::move(f); }
+
     /* Recall hook. A request needing more blocks than the cache has in hand calls it with the
      * loan it can still afford, and the slab owner drains to that before returning, so admission
      * is decided against the whole carve. Without a hook, lent blocks are not recalled and the
@@ -857,6 +864,8 @@ private:
     std::vector<int64_t>  short_peak_;
     Pool*    pool_ = nullptr;
     int64_t  loan_ = 0;                     /* tokens lent from the top of every lendable group */
+    int64_t  win_loan_ = 0;                 /* tokens lent from the top of every win_lendable group */
+    std::function<int(int64_t)> win_reclaim_;
     int64_t  flex_backed_ = 0;              /* set_flex: the bytes the carve backs at start */
     int64_t  flex_floor_loan_ = 0;          /* the loan the carve started at */
     int64_t  flex_room_ = 0;                /* set_flex_room */
@@ -876,6 +885,9 @@ private:
     int64_t  lent_blocks(size_t i, int64_t tokens) const;
     /* Moves every lendable group's mark to a loan of `tokens`, unchecked (set_loan checks). */
     void     apply_loan(int64_t tokens);
+    int64_t  win_keep_blocks(const KVGroupPlan& p) const;
+    int64_t  win_lent_blocks(size_t i, int64_t tokens) const;
+    void     apply_win_loan(int64_t tokens);
     int  grow_for(int32_t g, int64_t blocks, bool* waiting_for_fleet = nullptr);
     void note_held(int32_t g, int32_t b, int delta);
     bool      configured_ = false;

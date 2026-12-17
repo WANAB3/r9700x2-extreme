@@ -478,6 +478,7 @@ struct MoeQ {
      * it serves; 0 where the pair runs. */
     rad_op     op_sh_gated = 0;
     int64_t    sh_gated_rows = 0;
+    rad_op     op_sh_gu_sw = 0;
     /* Whether the routed gate_up is a trellis weight (moe_gemm_iqr), and the routed rows from
      * which the shared arm's first stage then runs beside the router instead (pass()). */
     bool       gu_trellis = false;
@@ -739,7 +740,8 @@ struct MoeQ {
     rad_buf     b_gg_sorted1 = 0, b_gg_inv1 = 0, b_gg_eoff1 = 0;
     rad_buf     b_gg_egu0 = 0, b_gg_egu1 = 0, b_gg_edn1 = 0, b_gg_out1 = 0;
     ActQ        b_gg_eff0{}, b_gg_eff1{};
-    rad_op      op_scatter1 = 0, op_gu1 = 0, op_dn1 = 0, op_gather1 = 0, op_gg_add = 0;
+    rad_op      op_scatter1 = 0, op_gu1 = 0, op_gu_sw = 0, op_gu1_sw = 0, op_dn1 = 0, op_gather1 = 0, op_gg_add = 0, op_gather_s2 = 0;
+    bool        lane1_overlap = false;
     GateQuant   gq_exp1{};
     /* The CPU tail (rad_cpu_tail_post, core/runtime/cputail.h): this layer's experts are int8
      * rotated at i8a8h for both projections, two parity classes, none protected; its class widths
@@ -766,7 +768,29 @@ struct MoeQ {
     struct Beside {
         void (*fn)(RadCtx*, void*) = nullptr;
         void* arg = nullptr;
+        bool router_part_done = false;
+        bool router_need_ag = false;
     };
+    bool do_sh_gu_sw(int64_t rows) const {
+        static const int en = []() -> int {
+            const char* e = std::getenv("RADIANCE_SH_SWIGLU");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        return en != 0 && op_sh_gu_sw && rows >= 256;
+    }
+    bool l1_router_pipe_ok(int64_t rows, int64_t T) const {
+        static const int l1_moe_en = []() -> int {
+            const char* e = std::getenv("RADIANCE_LANE1_MOE_OVERLAP");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        const bool shared = op_sgate != 0;
+        const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
+        const bool sh_router = shared && T <= sh_router_rows && c.sigmoid_router && !sfused &&
+                               !(glm_router.masked() && vl_mask_);
+        return lane1_overlap && l1_moe_en != 0 && gg_split && shared &&
+               c.sigmoid_router && !sfused && !sh_router && rows >= 256 && rows <= c.rows &&
+               !(glm_router.masked() && vl_mask_);
+    }
     void step(RadCtx* c, const RadBatch* batch, const Beside& beside) const;
     /* The block over the first `T` rows of its buffers, for passes that need fewer rows than the
      * batch (the MTP head's history pass reads its output only at drafting rows). */
@@ -1454,11 +1478,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * list, so it is the last parameter and cut off. */
     const int n_prot = prot_list ? 1 : 0;
     if (gg_split) {
-        b_gg_sorted1 = decl_b(b, nm.f("blk.%d.gg_sorted1", l), RAD_I32, {c.rows * c.top_k});
-        b_gg_eoff1   = decl_b(b, nm.f("blk.%d.gg_eoff1", l),   RAD_I32, {gg_n1 + 1});
+        if (!b_gg_sorted1) b_gg_sorted1 = decl_b(b, nm.f("blk.%d.gg_sorted1", l), RAD_I32, {c.rows * c.top_k});
+        if (!b_gg_eoff1) b_gg_eoff1   = decl_b(b, nm.f("blk.%d.gg_eoff1", l),   RAD_I32, {gg_n1 + 1});
         if (!b_gg_sorted1 || !b_gg_eoff1) return RAD_E_INVAL;
         if (w.inv) {
-            b_gg_inv1 = decl_b(b, nm.f("blk.%d.gg_inv1", l), RAD_I32, {c.rows * c.top_k});
+            if (!b_gg_inv1) b_gg_inv1 = decl_b(b, nm.f("blk.%d.gg_inv1", l), RAD_I32, {c.rows * c.top_k});
             if (!b_gg_inv1) return RAD_E_INVAL;
         }
         const RadParam ps0[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", gg_n0),
@@ -1798,8 +1822,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             b_gg_egu1   = decl_b(b, nm.f("blk.%d.gg_egu1", l), RAD_BF16, {c.rows * c.top_k, gu * gg_w1});
             b_gg_eff1.x = decl_b(b, nm.f("blk.%d.gg_eff1", l), RAD_BF16, {c.rows * c.top_k, gg_w1});
             b_gg_edn1   = decl_b(b, nm.f("blk.%d.gg_edn1", l), RAD_BF16, {c.rows * c.top_k, g.n_embd});
-            b_gg_out1   = decl_b(b, nm.f("blk.%d.gg_out1", l), RAD_BF16, {c.rows, g.n_embd});
-            if (!b_gg_egu0 || !b_gg_eff0.x || !b_gg_egu1 || !b_gg_eff1.x || !b_gg_edn1 || !b_gg_out1)
+            if (!b_gg_egu0 || !b_gg_eff0.x || !b_gg_egu1 || !b_gg_eff1.x || !b_gg_edn1)
                 return RAD_E_INVAL;
             auto grouped_s = [&](int i, int64_t N, int64_t K, int64_t n_e, const char* order, rad_weight* tab) {
                 return rad_decl_op(b, "moe_gemm_ggml",
@@ -1813,14 +1836,39 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                         {w.h.x, w.sorted, w.eoff}, {b_gg_egu0});
             op_gu1 = rw(b, grouped_s(0, gu * gg_w1, g.n_embd, gg_n1, "token", w_gu.data() + gg_n0),
                         {w.h.x, b_gg_sorted1, b_gg_eoff1}, {b_gg_egu1});
+            /* Concurrent marking for shared split.part and gg_sorted1/eoff1/inv1 is done once by caller. */
             Geom gx = g;
             gx.w_bf16 = true;
             if (c.situ_gate_cap > 0) { gq_exp.situ_beta = c.situ_gate_cap; gq_exp1.situ_beta = c.situ_gate_cap; }
             if (c.situ_up_cap > 0) { gq_exp.situ_linear_beta = c.situ_up_cap; gq_exp1.situ_linear_beta = c.situ_up_cap; }
+            if (c.swiglu_limit > 0 && !c.swiglu_step && c.swiglu_alpha == 0.0) {
+                gq_exp.live_eoff  = w.eoff;     gq_exp.live_eoff_n  = gg_n0 + 1;
+                gq_exp1.live_eoff = b_gg_eoff1; gq_exp1.live_eoff_n = gg_n1 + 1;
+            }
             RAD_ARCH_TRY(gq_exp.declare(b, gx, b_gg_egu0, b_gg_eff0, gg_w0, gact, c.rows * c.top_k,
                                         true, false, c.swiglu_limit, c.swiglu_step != 0, c.swiglu_alpha));
             RAD_ARCH_TRY(gq_exp1.declare(b, gx, b_gg_egu1, b_gg_eff1, gg_w1, gact, c.rows * c.top_k,
                                          true, false, c.swiglu_limit, c.swiglu_step != 0, c.swiglu_alpha));
+            if (gu == 2 && c.swiglu_limit > 0 && !c.swiglu_step &&
+                c.swiglu_alpha == 0.0 && c.situ_gate_cap <= 0 && c.situ_up_cap <= 0 &&
+                !c.swiglu_quant && ggml_ty[0] &&
+                (!std::strcmp(ggml_ty[0], "iq1_s") || !std::strcmp(ggml_ty[0], "iq2_xxs")) &&
+                (gg_w0 & 127) == 0 && (gg_w1 & 127) == 0 && (g.n_embd & 255) == 0 &&
+                rad_op_declared(b, "moe_gemm_ggml_swiglu")) {
+                auto grouped_sw = [&](int64_t N, int64_t K, int64_t n_e, rad_weight* tab) {
+                    return rad_decl_op(b, "moe_gemm_ggml_swiglu",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", N),
+                                                  RAD_INT("K", K), RAD_INT("n_expert", n_e),
+                                                  RAD_INT("top_k", c.top_k), RAD_STR("a_order", "token"),
+                                                  RAD_STR("type", ggml_ty[0]), RAD_STR("dtype", "bf16"),
+                                                  RAD_F64("limit", c.swiglu_limit)),
+                                       tab, (int)n_e);
+                };
+                op_gu_sw  = rw(b, grouped_sw(gu * gg_w0, g.n_embd, gg_n0, w_gu.data()),
+                               {w.h.x, w.sorted, w.eoff}, {b_gg_eff0.x});
+                op_gu1_sw = rw(b, grouped_sw(gu * gg_w1, g.n_embd, gg_n1, w_gu.data() + gg_n0),
+                               {w.h.x, b_gg_sorted1, b_gg_eoff1}, {b_gg_eff1.x});
+            }
             op_dn  = rw(b, grouped_s(1, g.n_embd, gg_w0, gg_n0, "sorted", w_dn.data()),
                         {b_gg_eff0.x, w.sorted, w.eoff}, {w.edn});
             op_dn1 = rw(b, grouped_s(1, g.n_embd, gg_w1, gg_n1, "sorted", w_dn.data() + gg_n0),
@@ -2278,6 +2326,20 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     const bool separate_fp32_combine = shared && c.shared_fp32_combine &&
                                        (g.world > 1 || !c.shared_ungated);
     gfold = shared && !separate_fp32_combine;
+    if (gg_split && scatter_inv && rad_op_declared(b, "moe_gather_split2_inv")) {
+        const rad_buf dst0 = separate_fp32_combine ? w.moe : w.h.x;
+        rad_buf grd_s2[7] = { w.edn, b_gg_edn1, w.ew, w.inv, b_gg_inv1, w.sout, w.sgate };
+        rad_buf gwr_s2[1] = { dst0 };
+        op_gather_s2 = RAD_OP(b, "moe_gather_split2_inv",
+                              RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                         RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
+                                         RAD_STR("act", gfold && !c.shared_ungated ? "sigmoid" : "none")),
+                              RAD_NOWEIGHTS);
+        if (op_gather_s2) {
+            rad_op_reads (b, op_gather_s2, grd_s2, gfold ? 7 : 5);
+            rad_op_writes(b, op_gather_s2, gwr_s2, 1);
+        }
+    }
     for (int form = scatter_inv ? 0 : 1; form < 2 && !op_gather; ++form) {
         rad_buf grd[5] = { w.edn, w.ew, form ? w.sorted : w.inv, w.sout, w.sgate };
         rad_buf gwr[1] = { separate_fp32_combine ? w.moe : w.h.x };
@@ -2294,22 +2356,39 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (!op_gather) return RAD_E_INVAL;
     if (gg_split) {
         const rad_buf dst0 = separate_fp32_combine ? w.moe : w.h.x;
-        rad_buf grd1[3] = { b_gg_edn1, w.ew, gather_inv ? b_gg_inv1 : b_gg_sorted1 };
-        rad_buf gwr1[1] = { b_gg_out1 };
-        op_gather1 = RAD_OP(b, gather_inv ? "moe_gather_inv" : "moe_gather",
-                            RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
-                                       RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
-                                       RAD_STR("act", "none")),
-                            RAD_NOWEIGHTS);
-        if (!op_gather1) return RAD_E_INVAL;
-        rad_op_reads (b, op_gather1, grd1, 3);
-        rad_op_writes(b, op_gather1, gwr1, 1);
-        op_gg_add = rw(b, RAD_OP(b, "add",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
-                                            RAD_STR("dtype", g.dtype)),
-                                 RAD_NOWEIGHTS),
-                       {dst0, b_gg_out1}, {dst0});
-        if (!op_gg_add) return RAD_E_INVAL;
+        const bool fuse_gg_add = rad_op_declared(b, "moe_gather_inv") && shared && w.sgate != 0;
+        if (fuse_gg_add) {
+            rad_buf grd1[5] = { b_gg_edn1, w.ew, gather_inv ? b_gg_inv1 : b_gg_sorted1, dst0, w.sgate };
+            rad_buf gwr1[1] = { dst0 };
+            op_gather1 = RAD_OP(b, gather_inv ? "moe_gather_inv" : "moe_gather",
+                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                           RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
+                                           RAD_STR("act", "add_bf16")),
+                                RAD_NOWEIGHTS);
+            if (!op_gather1) return RAD_E_INVAL;
+            rad_op_reads (b, op_gather1, grd1, 5);
+            rad_op_writes(b, op_gather1, gwr1, 1);
+            op_gg_add = 0;
+        } else {
+            b_gg_out1 = decl_b(b, nm.f("blk.%d.gg_out1", l), RAD_BF16, {c.rows, g.n_embd});
+            if (!b_gg_out1) return RAD_E_INVAL;
+            rad_buf grd1[3] = { b_gg_edn1, w.ew, gather_inv ? b_gg_inv1 : b_gg_sorted1 };
+            rad_buf gwr1[1] = { b_gg_out1 };
+            op_gather1 = RAD_OP(b, gather_inv ? "moe_gather_inv" : "moe_gather",
+                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                           RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
+                                           RAD_STR("act", "none")),
+                                RAD_NOWEIGHTS);
+            if (!op_gather1) return RAD_E_INVAL;
+            rad_op_reads (b, op_gather1, grd1, 3);
+            rad_op_writes(b, op_gather1, gwr1, 1);
+            op_gg_add = rw(b, RAD_OP(b, "add",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                                RAD_STR("dtype", g.dtype)),
+                                     RAD_NOWEIGHTS),
+                           {dst0, b_gg_out1}, {dst0});
+            if (!op_gg_add) return RAD_E_INVAL;
+        }
     }
 
     /* ---- the shared expert. Ordinary dense linears over the same normed input. */
@@ -2378,6 +2457,20 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
                                    sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
                                    false, sh_limit, c.swiglu_step != 0));
+        if (!c.situ && !c.shared_situ && !c.swiglu_step && sh_gate_up.ggml &&
+            (!std::strcmp(sh_gate_up.ggml, "q6_K") || !std::strcmp(sh_gate_up.ggml, "q5_K") ||
+             !std::strcmp(sh_gate_up.ggml, "q8_0")) &&
+            gq_sh.want_x && !w.sff.q8_fed && rad_op_declared(b, "gemm_nt_ggml_swiglu") &&
+            c.n_ff_shared >= 128 && (c.n_ff_shared % 128) == 0 &&
+            sh_gate_up.N == 2 * c.n_ff_shared && sh_gate_up.K >= 64 && (sh_gate_up.K % 64) == 0 &&
+            (int64_t)2 * sh_gate_up.N * sh_gate_up.K <= (48LL << 20)) {
+            op_sh_gu_sw = rw(b, RAD_OP(b, "gemm_nt_ggml_swiglu",
+                             RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", sh_gate_up.N),
+                                        RAD_INT("K", sh_gate_up.K), RAD_STR("type", sh_gate_up.ggml),
+                                        RAD_STR("dtype", g.dtype), RAD_F64("limit", sh_limit)),
+                             RAD_WEIGHTS(sh_gate_up.w)),
+                         { w.h.x }, { w.sff.x });
+        }
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
          * quantiser into its epilogue, to 16 rows: one launch a layer less than the pair, which
          * stays declared for longer steps, other encodings and a clamped product. */
@@ -2601,6 +2694,25 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         xp.n_parts = 4;
         xp.parts = xp_parts.data();
         xp.count_at = xp_count_at.data();
+    } else if (act_bf16() && c.expert_ggml && !c.ext_router && c.n_expert_all > 0 && n_reg > 0 && w_router) {
+        const int64_t na = c.n_expert_all;
+        xp_parts.assign((size_t)(na * 2), 0);
+        xp_count_at.assign((size_t)na, -1);
+        for (int64_t s = 0; s < n_reg; ++s) {
+            const int64_t e = label_ids.empty() ? c.expert_base + reg[(size_t)s]
+                                                : c.expert_base + s;
+            if (e < 0 || e >= na) continue;
+            xp_parts[(size_t)(e * 2 + 0)] = w_gu[(size_t)s];
+            xp_parts[(size_t)(e * 2 + 1)] = w_dn[(size_t)s];
+            xp_count_at[(size_t)e] = (int32_t)s;
+        }
+        xp.layer = layer;
+        xp.router = w_router;
+        xp.n_expert = na;
+        xp.top_k = c.top_k;
+        xp.n_parts = 2;
+        xp.parts = xp_parts.data();
+        xp.count_at = xp_count_at.data();
     }
     return RAD_OK;
 }
@@ -2625,9 +2737,13 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
                     RAD_W(sh_gate_up.ws), brow_slice(w.sff.cq(), r0, rows, c.n_ff_shared),
                     brow_slice(w.sff.cs(), r0, rows, c.n_ff_shared / RAD_SCALE_GROUP),
                     gq_sh.want_x ? brow_slice(w.sff.x, r0, rows, c.n_ff_shared) : RAD_NONE);
+    else if (do_sh_gu_sw(rows))
+        RAD_ISSUE_N(c_, op_sh_gu_sw, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_W(sh_gate_up.w), brow_slice(w.sff.x, r0, rows, c.n_ff_shared));
     else
         sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
 }
+
 
 /* One pass of at most `c.rows` tokens. Every op is per row (norm and quantiser within a row,
  * router and top-k per row, per-sorted-row GEMM accumulation, the gather per token), so a pass
@@ -2673,7 +2789,44 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
     const bool sh_router = shared && T <= sh_router_rows && c.sigmoid_router && !sfused &&
                            !(glm_router.masked() && vl_mask_);
-    if (sfused) {
+    static const int l1_moe_en = []() -> int {
+        const char* e = std::getenv("RADIANCE_LANE1_MOE_OVERLAP");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    const bool l1_moe = lane1_overlap && l1_moe_en != 0 && gg_split && shared &&
+                        c.sigmoid_router && !sfused && !sh_router && rows >= 256 &&
+                        !(glm_router.masked() && vl_mask_);
+    if (l1_moe) {
+        const bool need_ag = (beside && beside->router_part_done && r0 == 0 && rows == T)
+            ? beside->router_need_ag
+            : glm_router.project_part(c_, r0, rows, r0);
+        rad_lane_join(c_, 0, 1);
+        shared_up(c_, T, r0, rows, false);
+        rad_lane(c_, 1);
+        if (need_ag) glm_router.project_gather(c_, rows, r0);
+        glm_router.select(c_, rows, r0);
+        const RadOperand ecnt0 = w.ecnt_pitch > 0
+            ? bcol_at(w.ecnt, layer, w.ecnt_pitch, 0, gg_n0, 1)
+            : brow_slice(w.ecnt, 0, gg_n0, 1);
+        const RadOperand ecnt1 = w.ecnt_pitch > 0
+            ? bcol_at(w.ecnt, layer, w.ecnt_pitch, gg_n0, gg_n1, 1)
+            : brow_slice(w.ecnt, gg_n0, gg_n1, 1);
+        if (scatter_inv) {
+            RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
+                        brows(w.sorted, rows * k), brows(w.eoff, gg_n0 + 1), ecnt0,
+                        brows(w.inv, rows * k));
+            RAD_ISSUE_N(c_, op_scatter1, rows, brow_slice(w.ids, r0, rows, k),
+                        brows(b_gg_sorted1, rows * k), brows(b_gg_eoff1, gg_n1 + 1), ecnt1,
+                        brows(b_gg_inv1, rows * k));
+        } else {
+            RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
+                        brows(w.sorted, rows * k), brows(w.eoff, gg_n0 + 1), ecnt0);
+            RAD_ISSUE_N(c_, op_scatter1, rows, brow_slice(w.ids, r0, rows, k),
+                        brows(b_gg_sorted1, rows * k), brows(b_gg_eoff1, gg_n1 + 1), ecnt1);
+        }
+        rad_lane(c_, 0);
+        rad_lane_join(c_, 1, 0);
+    } else if (sfused) {
         glm_router.project(c_, r0, rows, r0);
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
                     RAD_W(glm_router.correction), brow_slice(w.ids, r0, rows, k),
@@ -2707,7 +2860,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
-    if (rfused || sfused) {
+    if (l1_moe || rfused || sfused) {
         /* the fused router wrote all five */
     } else if (c.ext_router && ext_scatter) {
         /* the caller already wrote ids, ew, sorted, eoff and ecnt */
@@ -2763,7 +2916,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * compute-bound at such heights, and with the arm beside it the pair ends later than the two
      * in turn. Flash-Next's 16- and 32-row verify passes on two R9700: 22.1 -> 21.9 ms and
      * 31.6 -> 30.95 ms. Below, the arm fits inside the routed GEMM's time and stays beside it. */
-    const bool sh_first = shared && gu_trellis && rows * k >= kSharedFirstRows;
+    const bool sh_first = shared && gu_trellis && !l1_moe && rows * k >= kSharedFirstRows;
     /* The routed GEMMs' `split` (split_tok), on a pass that is the whole step. */
     const bool split_on = split_tok && r0 == 0 && rows == T;
     const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
@@ -2813,7 +2966,29 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             rad_issue(c_, co.op[which], o, (int)n, rows);
         }
     };
-    if (gg_split) {
+    static const int moe_pf_sw_en = []() -> int {
+        const char* e = std::getenv("RADIANCE_MOE_PF_SWIGLU");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    const bool do_gu_sw = gg_split && op_gu_sw && op_gu1_sw && rows >= 256 && moe_pf_sw_en != 0;
+    const bool sh_sw = do_sh_gu_sw(rows);
+    const bool l1_gq_sh = l1_moe && shared && !sh_sw && !(op_sh_gated && rows <= sh_gated_rows);
+    const bool l1_beside = l1_moe && beside && beside->fn && r0 == 0;
+    if (l1_gq_sh || l1_beside) {
+        rad_lane_join(c_, 0, 1);
+        rad_lane(c_, 1);
+        if (l1_gq_sh) gq_sh.step(c_, w.sgu, T, r0, rows);
+        if (l1_beside) beside->fn(c_, beside->arg);
+        rad_lane(c_, 0);
+    }
+    if (do_gu_sw) {
+        RAD_ISSUE_N(c_, op_gu_sw, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_WTAB(w_gu[0], gg_n0), brows(w.sorted, rows * k), brows(w.eoff, gg_n0 + 1),
+                    brows(b_gg_eff0.x, rows * k));
+        RAD_ISSUE_N(c_, op_gu1_sw, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_WTAB(w_gu[(size_t)gg_n0], gg_n1), brows(b_gg_sorted1, rows * k),
+                    brows(b_gg_eoff1, gg_n1 + 1), brows(b_gg_eff1.x, rows * k));
+    } else if (gg_split) {
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], gg_n0), brows(w.sorted, rows * k), brows(w.eoff, gg_n0 + 1),
                     brows(b_gg_egu0, rows * k));
@@ -2830,17 +3005,23 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (op_gu_bias)
         RAD_ISSUE_N(c_, op_gu_bias, rows, brows(w.egu, rows * k), RAD_W(w_gu_bias),
                     brows(w.eoff, ne + 1));
-    if (shared && !sh_first && !sh_router)
+    if (shared && !sh_first && !sh_router && !l1_moe)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
-    if (beside && beside->fn && r0 == 0 && !sh_router) beside->fn(c_, beside->arg);
-    if (gg_split) {
+    if (beside && beside->fn && r0 == 0 && !sh_router && !l1_beside) beside->fn(c_, beside->arg);
+    if (do_gu_sw) {
+        /* fused into op_gu_sw / op_gu1_sw */
+    } else if (gg_split) {
         gq_exp.step(c_, b_gg_egu0, rows * k, 0, rows * k);
         gq_exp1.step(c_, b_gg_egu1, rows * k, 0, rows * k);
     } else {
         gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     }
-    if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    if (l1_gq_sh || l1_beside) {
+        rad_lane_join(c_, 1, 0);
+    } else if (shared && !sh_sw && !(op_sh_gated && rows <= sh_gated_rows)) {
+        gq_sh.step(c_, w.sgu, T, r0, rows);
+    }
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
      * but the card launches the arm only once every block of the routed GEMM is on it; at a
@@ -2942,18 +3123,35 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * the block's delta into `h.x`. */
     if (gg_split || op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6)) {
         const rad_buf gdst = op_combine ? w.moe : w.h.x;
+        if (op_gather_s2 && rows >= 32) {
+            RAD_ISSUE_N(c_, op_gather_s2, rows, brows(w.edn, rows * k), brows(b_gg_edn1, rows * k),
+                        brow_slice(w.ew, r0, rows, k), brows(w.inv, rows * k),
+                        brows(b_gg_inv1, rows * k),
+                        gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
+                        gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
+                        brow_slice(gdst, r0, rows, g.n_embd));
+        } else {
         RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
                     brows(gather_inv ? w.inv : w.sorted, rows * k),
                     gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
                     gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
                     brow_slice(gdst, r0, rows, g.n_embd));
         if (gg_split) {
-            RAD_ISSUE_N(c_, op_gather1, rows, brows(b_gg_edn1, rows * k), brow_slice(w.ew, r0, rows, k),
-                        brows(gather_inv ? b_gg_inv1 : b_gg_sorted1, rows * k), RAD_NONE, RAD_NONE,
-                        brow_slice(b_gg_out1, r0, rows, g.n_embd));
-            RAD_ISSUE_N(c_, op_gg_add, rows, brow_slice(gdst, r0, rows, g.n_embd),
-                        brow_slice(b_gg_out1, r0, rows, g.n_embd),
-                        brow_slice(gdst, r0, rows, g.n_embd));
+            if (!op_gg_add) {
+                RAD_ISSUE_N(c_, op_gather1, rows, brows(b_gg_edn1, rows * k), brow_slice(w.ew, r0, rows, k),
+                            brows(gather_inv ? b_gg_inv1 : b_gg_sorted1, rows * k),
+                            brow_slice(gdst, r0, rows, g.n_embd),
+                            brow_slice(w.sgate, r0, rows, 1),
+                            brow_slice(gdst, r0, rows, g.n_embd));
+            } else {
+                RAD_ISSUE_N(c_, op_gather1, rows, brows(b_gg_edn1, rows * k), brow_slice(w.ew, r0, rows, k),
+                            brows(gather_inv ? b_gg_inv1 : b_gg_sorted1, rows * k), RAD_NONE, RAD_NONE,
+                            brow_slice(b_gg_out1, r0, rows, g.n_embd));
+                RAD_ISSUE_N(c_, op_gg_add, rows, brow_slice(gdst, r0, rows, g.n_embd),
+                            brow_slice(b_gg_out1, r0, rows, g.n_embd),
+                            brow_slice(gdst, r0, rows, g.n_embd));
+            }
+        }
         }
     }
     if (op_moe_ar)

@@ -1840,7 +1840,7 @@ ROW_DEV_NOTUNE("gemm_nt_f32_bf16", "gemm_nt_f32", "gemm",
     "F32 routing and index gate projection",
     "N<=65536, K<=16384; pitched rows",
     "bf16 input, f32 or bf16 weights, f32 output",
-    GEN_PRIO_ONLY, cGemmNtF32, gen_rad_gemm_nt_f32, nullptr, nullptr, nullptr, gen_shape_gemm_nt_f32),
+    GEN_PRIO_ONLY, cGemmNtF32, gen_rad_gemm_nt_f32, gen_rad_gemm_nt_f32_scratch, nullptr, nullptr, gen_shape_gemm_nt_f32),
 
 ROW_DEV_NOTUNE("swiglu_step_bf16", "swiglu_step", "elem",
     "SwiGLU clipped after the SiLU",

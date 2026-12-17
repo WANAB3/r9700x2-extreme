@@ -552,7 +552,7 @@ public:
      * The fleet is the third lender (docs/MULTIMODEL.md §6.7): VRAM no model of the fleet holds,
      * backed into a range the engine reserved for it and given back when the fleet needs it. */
 
-    enum Lender { kLendKV = 0, kLendArena = 1, kLendFleet = 2, kLenders = 3 };
+    enum Lender { kLendKV = 0, kLendArena = 1, kLendFleet = 2, kLendKVWin = 3, kLenders = 4 };
 
     /* The bytes one stretch must span for lend_from to cut a slot for every unit it would carve
      * one for (each movable unit in the pinned pool), with each slot's alignment and the empty
@@ -678,7 +678,9 @@ public:
     int  stage_units(const std::vector<int32_t>& units, char* dst, int64_t cap, RadEvent after,
                      RadEvent done, std::vector<int32_t>* staged);
     int  stage_units(const std::vector<int32_t>& units, const StageSpan* spans, int n_spans,
-                     RadEvent after, RadEvent done, std::vector<int32_t>* staged);
+                     RadEvent after, RadEvent done, std::vector<int32_t>* staged,
+                     std::vector<int32_t>* overflow = nullptr);
+    void note_stage_overflow(uint64_t n) { stats_.stage_overflow += n; }
     void unstage_units(const std::vector<int32_t>& staged);
     int64_t stage_need(const std::vector<int32_t>& units, int64_t* largest = nullptr) const;
 
@@ -844,6 +846,7 @@ private:
 
     const Program* prog_ = nullptr;
     const Plan*    plan_ = nullptr;
+    int32_t        n_trunk_layers_ = 0;
     MoverConfig    cfg_;
     Residency      res_;
     MoverCounters  stats_;

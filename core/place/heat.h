@@ -266,7 +266,7 @@ public:
      * Every unit in the result is marked busy. The caller must either issue the transfer
      * (set_tier() on publish, set_busy(false) after the quarantine) or abandon() the pair. A
      * dropped proposal leaves both units busy forever, with no counter to show it. */
-    int step(std::vector<Swap>* out);
+    int step(std::vector<Swap>* out, int max_moves = -1);
     void abandon(const Swap& s);
 
     float heat(int32_t unit) const { return heat_[(size_t)pos_[(size_t)unit]]; }

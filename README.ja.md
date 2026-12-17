@@ -27,11 +27,12 @@
 
 2× Radeon AI PRO R9700（`COMPUTE` DPM、無低電圧、VRAM 64 GiB）· Ryzen 9 9950X3D · 128 GiB DDR5-5600 · PCIe Gen5 x8/x8 · Gen5 NVMe（103 GiB ディスク Engram）· `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `placement=expert_tiered`, `copyless-residents=true`, `dspark-walk=on`（`UD-IQ1_S` + Piecrust rank-2 + コンパクト `IQ3_XXS`/`Q5_K` DSpark、計 233 GB）。
 
-| ワークロード | `v2.9.0` クリーン基準（`4a29f624`） | `r9700x2-extreme` Wave 5 最終 | 向上幅 |
+| ワークロード | `v2.9.0` クリーン基準（`4a29f624`） | `r9700x2-extreme` Wave 6 最終（統一 16K 設定） | 向上幅 |
 |---|---:|---:|---:|
-| Prod20 平均（`T=0.6, p=0.95`, 5 タスク × 4 シード） | — | **`106.11 tok/s`**（`E2E 93.66`、中央値 **`100.32`**、`seed=101` 平均 **`111.98`**；edit `132.78` / math `116.67` [最大 `135.2`] / jp `100.76` / code `93.55` / prose `86.80`） | **Wave 4 (`99.33`) 比 `+6.78 tok/s`** |
-| Greedy（`T=0.0`, 256 tok, 5 タスク） | `67.29 tok/s`（`42.8 ms/step`） | **`100.40 tok/s`**（`E2E 87.49`；edit `106.77` / math `102.78` / jp `101.33` / code `99.18` / prose `91.92`；高速追従 `MOVES=4` 時 **`102.32 tok/s`**） | **`+33.11 tok/s` (+49.2%)** |
-| 品質・数値整合性 | 基準 | **厳密整数 BF16 WMMA**（`0.5 BF16 ULP`, `742,590/742,590` PASS）· Wave 4 と **`5/5` SHA-256 ビット完全一致** · ルーテッドヒット率 `88.45%`（短時間）/ `87.36%`（25 回通算）· 静的 VRAM `3.83 GiB/card` | 完全無劣化 |
+| W5 Prod20 平均（`T=0.6, p=0.95`, 5 タスク × 4 シード） | — | **`120.77 tok/s`**（`E2E 106.85`、中央値 **`115.05`**、`seed=101` 平均 **`125.07`**；edit `149.72` / math `131.38` / jp `116.50` / code `107.34` / prose `98.92`） | **Wave 5 (`106.11`) 比 `+14.66 tok/s`** |
+| W5 Greedy（`T=0.0`, 256 tok, 5 タスク） | `67.29 tok/s`（`42.8 ms/step`） | **`110.04 tok/s`**（`E2E 96.65`；math `114.42` / edit `112.22` / jp `110.86` / code `110.19` / prose `102.49`） | **`+42.75 tok/s` (+63.5%)** |
+| 16K ユニークプレフィル（`15,998 tok`, コールド, `EV-100000` 正答） | — | **`5,739.9 tok/s`**（`TTFT 2.79 秒`；`18K-rep` `20,620 tok` も **`3,770.8 tok/s`**, `5.47 秒`, `OK` 正答） | **単一設定で両立** |
+| 品質・数値整合性 | 基準 | **厳密整数 BF16 WMMA**（`742,590/742,590` PASS）· **`10/10` SHA-256 ビット完全一致**（W5 `5/5` + W6 `5/5`）· **`4/4` `DET4` 16K 完全決定性**（対数確率差 `0.000000`）· 静的 VRAM `3.83 GiB/card` | 100% 完全無劣化 |
 
 ### 1× R9700（TP=1）完全無劣化 AVX-512 ハイブリッド MoE
 
@@ -92,7 +93,7 @@
   - エントロピー連動の検証許容幅（`RADIANCE_VERIFY_TOL` + `RADIANCE_VERIFY_ENTROPY=1`, `abi/rad_mtp_traversal.h`, `plugin/spechub/spechub.{h,hip}`, `core/sample/sampler.cpp`）: 高確信度トークン（`p1 >= 0.85`：コード構文・数値・固有名詞）では許容幅を `0.50×` に厳格化し、迷いやすい箇所（`p1 <= 0.60`）でのみ緩和。あわせて `libr4d/r4d_sample_stages_f32.hip` に 1 パス `k=2..4` レジスタ高速パスを追加。
   - 実行時 QSA top-k 上書き（`RADIANCE_QSA_TOPK`, `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`）および Greedy + Sampled 投機ツリー（`gtree=1`、`core/engine_draft.cpp` の `serial_graft_st_u_` 初期化漏れ修正を含む）。
 - **VRAM & ランタイム**: ホスト RAM 上の `token_embd.weight` 複製（追加 VRAM 0 で `op_embed_ar` を完全削除）、使用頻度プロファイル順の起動時貸出スロット先読み、Prefill 後の高速なアリーナ再貸出、デコード / MTP バッチ転送の圧縮、PLE gather の直接 VRAM 書き出し。
-- **DeepSeek-V4.1-Flash-1214 & `v2.9.0` RDNA4 高速化（Waves 1–5）**: TP=2 GGML エキスパート分割（`gg_split`）、`Q5_K`/`Q6_K`（`MR=2/4/6/8`）および MoE `IQ1_S`/`IQ2_XXS`/`IQ3_XXS` 向け厳密整数 BF16 WMMA カーネル（`iqw_moe_sa` ＋ 5-wave `K=1280` `iqw_moe_k5` の半 LDS `M8` & `s_pass[64]` 最適化）、`engram_kv` / `dspark.fc` / `dspark.markov_w2` の TP=2 分割と `dspark.markov_w1` の RAM 配置（静的 VRAM `-120.5 MiB/card` 削減でエキスパートスラブ拡張）、DSpark 込みの `kTrimRouteTable`（`STEP_TRIM=7`）、`dspark_walk_step` の `SINGLE_SEQ`＋LDS `form=1` 化、DSpark・最終 mHC/AR 融合パス、既定有効の `RADIANCE_DS41_CHAIN`（AQL チェーニング率 `97.6%`）、AVX-512 並列 Engram ギャザー（`kParM = 16`）、無劣化 DSpark 動的打ち切り（`tau=0.720, min=1`, `RADIANCE_DSPARK_CUTOFF=0` で無効化可）、および低 DMA ヒートムーバー調整（`MOVES=3, HYST=2.60, MIN_GAIN=5.00, SHADOW=2`）。
+- **DeepSeek-V4.1-Flash-1214 & `v2.9.0` RDNA4 高速化（Waves 1–6、統一 16K デコード＋プレフィル）**: Wave 6 で無劣化プレフィル＆デコード最適化群を追加（`r4d_ds41_ggml_moe_pf.hip` 協調 LDS `IQ1_S`/`IQ2_XXS` WMMA＋融合 SwiGLU、`r4d_ds41_ggml.hip` `40 MiB` 適正スクラッチ BF16 展開密 GEMM＋融合 RoPE/G4/SwiGLU、`r4d_ar_mhc_pcn.hip` リプレイ安全なデバイス常駐カウンタ付き 2-rank パイプライン `PC2`＋`OB_PC2` オーバーラップ、`r4d_ds41_sparse.hip` 2-query `index_score_wm_2q`＋データレース解消済み 2-pass BF16 `index_topk`＋融合 `attn_sparse_sink_o_f`、`gen_glm.hip` Ozaki 3 項 FP32 WMMA、厳密因果ライトコーン枝刈り `TAIL_CONE`（`CONE_MIN_OUT=768`）＋`DSP_TAIL`、KV ウィンドウ貸出 `kLendKVWin`、2D ハザード追跡 `HAZ_2D`、早期 AQL テープリング、`SCR=0` 化 `mix_split_finish_kernel`、`DSPARK_CUTOFF=0.68 / temp=1.0`）。Waves 1–5 の基盤: TP=2 GGML エキスパート分割（`gg_split`）、`Q5_K`/`Q6_K`（`MR=2/4/6/8`）および MoE `IQ1_S`/`IQ2_XXS`/`IQ3_XXS` 向け厳密整数 BF16 WMMA カーネル（`iqw_moe_sa` ＋ 5-wave `K=1280` `iqw_moe_k5` の半 LDS `M8` & `s_pass[64]` 最適化）、`engram_kv` / `dspark.fc` / `dspark.markov_w2` の TP=2 分割と `dspark.markov_w1` の RAM 配置（静的 VRAM `-120.5 MiB/card` 削減でエキスパートスラブ拡張）、DSpark 込みの `kTrimRouteTable`（`STEP_TRIM=7`）、`dspark_walk_step` の `SINGLE_SEQ`＋LDS `form=1` 化、DSpark・最終 mHC/AR 融合パス、既定有効の `RADIANCE_DS41_CHAIN`（AQL チェーニング率 `97.6%`）、AVX-512 並列 Engram ギャザー（`kParM = 16`）、無劣化 DSpark 動的打ち切り（`tau=0.720, min=1`, `RADIANCE_DSPARK_CUTOFF=0` で無効化可）、および低 DMA ヒートムーバー調整（`MOVES=3, HYST=2.60, MIN_GAIN=5.00, SHADOW=2`）。
 - **GPU 側 `advance.hip` サンプル準備 & バースト記録（`91fe7626`）**: AQL チェーン化 `ADV_SAMPLE_PREP` カーネル（`SamplePrepArgs <= 768 B`）、EOG/`stop_pos` ラッチ付き `StepBurstRec` バースト記録、シリアル MTP ドラフト周回 `rd >= 2` 向け標準有効の `Sampler::run_greedy` H2D スキップ、およびオプトインの `RADIANCE_AHEAD_SAMPLE=1`（ゼロ H2D `Sampler::run_burst` 検証チェーニング）。
 - **設定 & OS チューニング補助**: 無劣化設定ファイル [`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml)・[`configs/r9700-x2-flashnext-lossless.yaml`](configs/r9700-x2-flashnext-lossless.yaml) と可逆な Linux OS チューニングスクリプト [`scripts/tune-os-r9700.sh`](scripts/tune-os-r9700.sh) を同梱。
 
@@ -179,13 +180,24 @@ export RADIANCE_HOME="$PWD/build/radiance_home"
 export RADIANCE_API_KEY="change-me"
 export HIP_VISIBLE_DEVICES=0,1
 export RADIANCE_HOME="$PWD/build/radiance_home"
-export RADIANCE_DS41_STEP_TRIM=5
-export RADIANCE_HEAT_PROFILE_PRIOR=32
-export RADIANCE_PLACE_SHADOW=4
-export RADIANCE_HEAT_MOVES=4
-export RADIANCE_HEAT_HYST=2.20
-export RADIANCE_HEAT_MIN_GAIN=4.00
-export RADIANCE_HEAT_DECAY=0.992
+export RADIANCE_DS41_STEP_TRIM=6
+export RADIANCE_PLACE_SHADOW=1
+export RADIANCE_TURNOVER_SLOTS=1
+export RADIANCE_TURNOVER_FLOOR=0
+export RADIANCE_SCRATCH_RESERVE_MIB=16
+export RADIANCE_HEAT_PROFILE_PRIOR=8
+export RADIANCE_HEAT_MOVES=3
+export RADIANCE_HEAT_HYST=2.80
+export RADIANCE_HEAT_MIN_GAIN=5.50
+export RADIANCE_HEAT_DECAY=0.9970
+export RADIANCE_HEAT_PREFILL_MOVES=16
+export RADIANCE_HEAT_CREDIT_CAP=2048
+export RADIANCE_LEND_PROFILE=0
+export RADIANCE_LEND_SKIP_DRAFT=1
+export RADIANCE_DSPARK_CUTOFF=0.68
+export RADIANCE_DSPARK_CUTOFF_TEMP=1.0
+export RADIANCE_DSPARK_CUTOFF_MIN=1
+export RADIANCE_DSPARK_WALK_FORM=1
 ./build/bin/radiance --config configs/r9700-x2-ds41-uncensored-lossless.yaml
 ```
 

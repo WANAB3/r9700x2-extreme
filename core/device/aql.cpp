@@ -3120,6 +3120,18 @@ int a_tape_play(RadTape rt, int from, int to) {
                 run.end();
                 record_adopt(ne, g);
                 ++i;
+            } else {
+                static const int early_ring = [] {
+                    const char* e = std::getenv("RADIANCE_TAPE_EARLY_RING");
+                    return (e && *e) ? std::atoi(e) : 1;
+                }();
+                static const int ring_chunk = [] {
+                    const char* e = std::getenv("RADIANCE_TAPE_RING_CHUNK");
+                    return (e && *e) ? std::atoi(e) : 0;
+                }();
+                if ((early_ring > 0 && i - from + 1 == early_ring && run.unrung >= early_ring) ||
+                    (ring_chunk > 0 && run.unrung >= ring_chunk))
+                    run.ring();
             }
             continue;
         }
@@ -3257,6 +3269,7 @@ int pageable_copy(Stream* s, void* dst, Loc ld, const void* src, Loc ls, int64_t
     return RAD_OK;
 }
 
+int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream rs);
 int a_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream rs) {
     Stream* s = ours(rs);
     if (!s) { device_set_error("rad_memcpy_async: not a stream of this backend"); return RAD_E_INVAL; }
@@ -3275,6 +3288,14 @@ int a_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream rs) {
             return blit_copy(s, (void*)gd, gs, bytes, 0, /*sys_dir=*/1);
         if (ls == kDevLocal && ld == kHost && bytes <= 65536)
             return blit_copy(s, (void*)gd, gs, bytes, 0, /*sys_dir=*/2);
+    }
+    static const int h2d_sdma_en = []() -> int {
+        const char* e = std::getenv("RADIANCE_H2D_SDMA");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    if (h2d_sdma_en != 0 && !capturing() && ls == kHost && ld == kDevLocal && bytes >= (1LL << 20)) {
+        RadCopySeg seg{ src, dst, bytes };
+        if (a_memcpy_list_async(&seg, 1, RAD_COPY_YIELD, rs) == RAD_OK) return RAD_OK;
     }
     const uint8_t fence = (ls != kDevLocal ? kFenceAcquireSystem : 0) |
                           (ld != kDevLocal ? kFenceReleaseSystem : 0);

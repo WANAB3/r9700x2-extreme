@@ -563,6 +563,32 @@ static bool should_prioritize_draft_experts(const Plan* p, const Config* cfg) {
 
 void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
     const bool prio_draft = should_prioritize_draft_experts(p, in_.config);
+    const int32_t n_trunk = (in_.program && in_.program->drafter.kind == RAD_DRAFT_BLOCK &&
+                             in_.program->meta.n_layers > 0)
+                                ? (int32_t)in_.program->meta.n_layers : 0;
+    static const float draft_share_scale = [] {
+        const char* e = std::getenv("RADIANCE_DRAFT_SHARE_SCALE");
+        if (e && *e) {
+            const float v = (float)std::atof(e);
+            if (v >= 0.0f && v <= 4.0f) return v;
+        }
+        return 1.0f;
+    }();
+    static const float blk0_share_scale = [] {
+        const char* e = std::getenv("RADIANCE_BLK0_SHARE_SCALE");
+        if (e && *e) {
+            const float v = (float)std::atof(e);
+            if (v >= 0.0f && v <= 10.0f) return v;
+        }
+        return 2.5f;
+    }();
+    auto eff_share = [&](const MoveUnit& u) -> float {
+        if (n_trunk > 0 && u.layer >= n_trunk && u.expert >= 0)
+            return u.profile_share * draft_share_scale;
+        if (u.layer == 0 && u.expert >= 0 && p->units.size() > 1000)
+            return u.profile_share * blk0_share_scale;
+        return u.profile_share;
+    };
     order->clear();
     order->reserve(p->units.size());
     for (int32_t i = 0; i < (int32_t)p->units.size(); ++i) order->push_back(i);
@@ -575,7 +601,8 @@ void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
         const bool da = ua.draft_head && (prio_draft || ua.layer < 0);
         const bool db = ub.draft_head && (prio_draft || ub.layer < 0);
         if (da != db) return da > db;
-        if (ua.profile_share != ub.profile_share) return ua.profile_share > ub.profile_share;
+        const float sa = eff_share(ua), sb = eff_share(ub);
+        if (sa != sb) return sa > sb;
         /* Expert-major tie-break, which is the whole policy without a profile (every share is
          * 0.0). Layer-major would fill layer 0, then layer 1, and leave the layers past the
          * budget cut with nothing resident; those layers then stream most of their experts over
@@ -938,7 +965,7 @@ int Planner::assign_expert_tiered(Plan* p) {
         int64_t shadow_cap = RAD_PLACE_SHADOW_SLOTS;
         if (const char* e = std::getenv("RADIANCE_PLACE_SHADOW"); e && *e) {
             int v = std::atoi(e);
-            if (v >= 2 && v <= RAD_PLACE_SHADOW_SLOTS) shadow_cap = v;
+            if (v >= 1 && v <= RAD_PLACE_SHADOW_SLOTS) shadow_cap = v;
         }
         for (size_t c = 0; c < p->classes.size(); ++c) {
             const int64_t ring = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]);

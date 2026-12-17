@@ -92,6 +92,33 @@ bool row_pages_resident(const RowPrefetch& rp, const RadTensor& ids, int64_t m, 
     return true;
 }
 
+bool row_pages_mostly_resident(const RowPrefetch& rp, const RadTensor& ids, int64_t m,
+                               const RadTensor* t, int min_pct) {
+    if (rp.n <= 0 || m <= 0 || !ids.data) return false;
+    const int64_t pg = row_prefetch_page();
+    const uintptr_t mask = ~(uintptr_t)(pg - 1);
+    const int64_t S = m < kRowAheadSample ? m : kRowAheadSample;
+    int64_t total = 0, hits = 0;
+    for (int64_t j = 0; j < S; ++j) {
+        int64_t id;
+        if (!row_id_at(ids, (2 * j + 1) * m / (2 * S), &id)) return false;
+        id -= rp.voff;
+        if (id < 0 || id >= rp.rows) continue;
+        for (int k = 0; k < rp.n; ++k) {
+            const uint8_t* base = (const uint8_t*)t[rp.opd[k]].data;
+            if (!base || rp.row_bytes[k] <= 0) continue;
+            const uintptr_t a = (uintptr_t)(base + id * rp.row_bytes[k]);
+            for (const uintptr_t p : { a & mask, (a + (uintptr_t)rp.row_bytes[k] - 1) & mask }) {
+                unsigned char v = 0;
+                if (::mincore((void*)p, (size_t)pg, &v) != 0) return false;
+                ++total;
+                if (v & 1) ++hits;
+            }
+        }
+    }
+    return total > 0 && hits * 100 >= total * (int64_t)min_pct;
+}
+
 RowPrefetchWorker::~RowPrefetchWorker() {
     if (!th_.joinable()) return;
     stop_.store(true, std::memory_order_relaxed);

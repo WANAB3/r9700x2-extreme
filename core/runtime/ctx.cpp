@@ -115,6 +115,11 @@ void Ctx::shutdown() {
         if (host_touch_ev_[i]) { rad_event_destroy(host_touch_ev_[i]); host_touch_ev_[i] = nullptr; }
         host_touch_pending_[i] = false;
     }
+    for (auto& ev : host_buf_ev_) {
+        if (ev) { rad_event_destroy(ev); ev = nullptr; }
+    }
+    host_buf_ev_.clear();
+    host_buf_pending_.clear();
     if (own_lane1_ && lane1_) rad_stream_destroy(lane1_);
     lane1_      = nullptr;
     own_lane1_  = false;
@@ -230,6 +235,10 @@ int Ctx::bind_buffers() {
     buf_tmpl_.assign(P.buffers.size(), RadTensor{});
     buf_bits_.assign(P.buffers.size(), 0);
     buf_host_.assign(P.buffers.size(), 0);
+    buf_host_persist_.assign(P.buffers.size(), 0);
+    for (auto& ev : host_buf_ev_) { if (ev) rad_event_destroy(ev); }
+    host_buf_ev_.assign(P.buffers.size(), nullptr);
+    host_buf_pending_.assign(P.buffers.size(), 0);
     buf_live0_.assign(P.buffers.size(), -1);
     buf_live1_.assign(P.buffers.size(), -1);
 
@@ -261,6 +270,7 @@ int Ctx::bind_buffers() {
         bi.ptr  = t.data;
         buf_bits_[i] = rad_dtype_bits(bi.decl.dtype);
         buf_host_[i] = bi.decl.domain == RAD_DOMAIN_HOST ? 1 : 0;
+        buf_host_persist_[i] = (bi.decl.domain == RAD_DOMAIN_HOST && bi.decl.kind == RAD_BUF_PERSIST) ? 1 : 0;
         buf_live0_[i] = bi.first_def;
         buf_live1_[i] = bi.last_use;
     }
@@ -991,7 +1001,11 @@ int Ctx::lane_init() {
         return rc;
     };
     RAD_TRY(rad_dev_set(device_));
-    RAD_TRY(rad_stream_create(&lane1_, 0));
+    static const int l1_hi = []() -> int {
+        const char* e = std::getenv("RADIANCE_LANE1_HI_PRIO");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    RAD_TRY(rad_stream_create(&lane1_, l1_hi ? 1 : 0));
     own_lane1_ = true;
     /* Local scope: a lane join only orders this card's two queues. */
     for (int i = 0; i < 2; ++i) {

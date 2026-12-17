@@ -27,11 +27,12 @@ Full round-by-round logs and tested rejections: [`docs/R9700_BENCHMARKS.md`](doc
 
 2× Radeon AI PRO R9700 (`COMPUTE` DPM, no undervolt, 64 GiB VRAM) · Ryzen 9 9950X3D · 128 GiB DDR5-5600 · PCIe Gen5 x8/x8 · Gen5 NVMe (103 GiB disk Engram) · `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `placement=expert_tiered`, `copyless-residents=true`, `dspark-walk=on` (`UD-IQ1_S` + Piecrust rank-2 + compact `IQ3_XXS`/`Q5_K` DSpark, 233 GB total).
 
-| Workload | `v2.9.0` Clean Baseline (`4a29f624`) | `r9700x2-extreme` Wave 5 Final | Gain |
+| Workload | `v2.9.0` Clean Baseline (`4a29f624`) | `r9700x2-extreme` Wave 6 Final (Unified 16K) | Gain |
 |---|---:|---:|---:|
-| Prod20 mean (`T=0.6, p=0.95`, 5 tasks × 4 seeds) | — | **`106.11 tok/s`** (`E2E 93.66`, median **`100.32`**, `seed=101` avg **`111.98`**; edit `132.78`, math `116.67` [peak `135.2`], jp `100.76`, code `93.55`, prose `86.80`) | **`+6.78 tok/s` vs Wave 4 (`99.33`)** |
-| Greedy (`T=0.0`, 256 tok, 5 tasks) | `67.29 tok/s` (`42.8 ms/step`) | **`100.40 tok/s`** (`E2E 87.49`; edit `106.77` / math `102.78` / jp `101.33` / code `99.18` / prose `91.92`; **`102.32 tok/s`** w/ fast-adapt `MOVES=4`) | **`+33.11 tok/s` (+49.2%)** |
-| Quality / Numerical Integrity | baseline | **Exact-integer BF16 WMMA** (`0.5 BF16 ULP`, `742,590/742,590` PASS) · **`5/5` bit-identical SHA-256** vs Wave 4 · `88.45%` quick / `87.36%` 25-req routed hits · `3.83 GiB/card` static VRAM | Lossless |
+| W5 Prod20 mean (`T=0.6, p=0.95`, 5 tasks × 4 seeds) | — | **`120.77 tok/s`** (`E2E 106.85`, median **`115.05`**, `seed=101` avg **`125.07`**; edit `149.72`, math `131.38`, jp `116.50`, code `107.34`, prose `98.92`) | **`+14.66 tok/s` vs Wave 5 (`106.11`)** |
+| W5 Greedy (`T=0.0`, 256 tok, 5 tasks) | `67.29 tok/s` (`42.8 ms/step`) | **`110.04 tok/s`** (`E2E 96.65`; math `114.42` / edit `112.22` / jp `110.86` / code `110.19` / prose `102.49`) | **`+42.75 tok/s` (+63.5%)** |
+| 16K Unique Prefill (`15,998 tok`, cold, exact `EV-100000`) | — | **`5,739.9 tok/s`** (`TTFT 2.79 s`; `18K-rep` `20,620 tok` at **`3,770.8 tok/s`**, `5.47 s`, exact `OK`) | **Unified single config** |
+| Quality / Numerical Integrity | baseline | **Exact-integer BF16 WMMA** (`742,590/742,590` PASS) · **`10/10` bit-identical SHA-256** (`5/5` W5 + `5/5` W6) · **`4/4` `DET4` bit-identical 16K** (`0.000000` logprob diff) · `3.83 GiB/card` static VRAM | 100% Lossless |
 
 ### Single-GPU (1× R9700, TP=1) Strictly-Lossless AVX-512 Hybrid MoE
 
@@ -92,7 +93,7 @@ When mild quality relaxation is acceptable, opt-in presets `Lv 1` (balanced) and
   - Entropy-aware relaxed speculative verification (`RADIANCE_VERIFY_TOL` + `RADIANCE_VERIFY_ENTROPY=1` in `abi/rad_mtp_traversal.h`, `plugin/spechub/spechub.{h,hip}`, `core/sample/sampler.cpp`): tightens tolerance to `0.50×` on high-confidence tokens (`p1 >= 0.85`, preserving syntax/math/facts) and relaxes only on uncertain positions (`p1 <= 0.60`), paired with a 1-pass `k=2..4` register fastpath in `libr4d/r4d_sample_stages_f32.hip`.
   - Runtime QSA top-k override (`RADIANCE_QSA_TOPK` in `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`) and greedy+sampled tail-grafted MTP tree (`gtree=1`, including the `serial_graft_st_u_` state-reset fix in `core/engine_draft.cpp`).
 - **VRAM & runtime**: replicated RAM `token_embd.weight` (eliminates `op_embed_ar` at `0` extra VRAM), startup lent-slot expert prefill by profile share, fast post-prefill arena re-loan, compact decode/MTP batch upload, and direct-to-VRAM PLE gather.
-- **DeepSeek-V4.1-Flash-1214 & `v2.9.0` RDNA4 acceleration (Waves 1–5)**: TP=2 GGML expert sharding (`gg_split`), exact-integer BF16 WMMA kernels for `Q5_K`/`Q6_K` (`MR=2/4/6/8`) and MoE `IQ1_S`/`IQ2_XXS`/`IQ3_XXS` (`iqw_moe_sa` + 5-wave `K=1280` `iqw_moe_k5` with half-LDS `M8` + tight `s_pass[64]`), TP=2 sharding of `engram_kv` / `dspark.fc` / `dspark.markov_w2` plus RAM placement of `dspark.markov_w1` (`-120.5 MiB/card` static VRAM -> extra expert slab slots), `kTrimRouteTable` (`STEP_TRIM=7`) unified across trunk + DSpark, `dspark_walk_step` `SINGLE_SEQ` + LDS-staged `form=1`, fused DSpark & final mHC/AR paths, default-ON `RADIANCE_DS41_CHAIN` (`97.6%` AQL chained), AVX-512 parallel Engram gather (`kParM = 16`), lossless DSpark adaptive cutoff (`tau=0.720, min=1`, `RADIANCE_DSPARK_CUTOFF=0` to opt out), and calm-DMA heat-mover tuning (`MOVES=3, HYST=2.60, MIN_GAIN=5.00, SHADOW=2`).
+- **DeepSeek-V4.1-Flash-1214 & `v2.9.0` RDNA4 acceleration (Waves 1–6, Unified 16K Decode + Prefill)**: Adds Wave 6 lossless prefill & decode kernels (`r4d_ds41_ggml_moe_pf.hip` cooperative-LDS `IQ1_S`/`IQ2_XXS` WMMA + fused SwiGLU, `r4d_ds41_ggml.hip` BF16-staged dense GEMMs w/ fused RoPE/G4/SwiGLU right-sized to `40 MiB` scratch, `r4d_ar_mhc_pcn.hip` 2-rank pipelined `PC2` with device-resident replay-safe sequence counters + `OB_PC2` overlap, `r4d_ds41_sparse.hip` 2-query `index_score_wm_2q` + race-free 2-pass BF16 `index_topk` + fused `attn_sparse_sink_o_f`, `gen_glm.hip` Ozaki 3-term FP32 WMMA, exact causal light-cone pruning `TAIL_CONE` `CONE_MIN_OUT=768` + `DSP_TAIL`, KV window lending `kLendKVWin`, 2D hazard tracking `HAZ_2D`, early AQL tape ring, `SCR=0` `mix_split_finish_kernel`, and `DSPARK_CUTOFF=0.68 / temp=1.0`), building on Waves 1–5: TP=2 GGML expert sharding (`gg_split`), exact-integer BF16 WMMA kernels for `Q5_K`/`Q6_K` (`MR=2/4/6/8`) and MoE `IQ1_S`/`IQ2_XXS`/`IQ3_XXS` (`iqw_moe_sa` + 5-wave `K=1280` `iqw_moe_k5` with half-LDS `M8` + tight `s_pass[64]`), TP=2 sharding of `engram_kv` / `dspark.fc` / `dspark.markov_w2` plus RAM placement of `dspark.markov_w1` (`-120.5 MiB/card` static VRAM -> extra expert slab slots), `kTrimRouteTable` (`STEP_TRIM=7`) unified across trunk + DSpark, `dspark_walk_step` `SINGLE_SEQ` + LDS-staged `form=1`, fused DSpark & final mHC/AR paths, default-ON `RADIANCE_DS41_CHAIN` (`97.6%` AQL chained), AVX-512 parallel Engram gather (`kParM = 16`), lossless DSpark adaptive cutoff (`tau=0.720, min=1`, `RADIANCE_DSPARK_CUTOFF=0` to opt out), and calm-DMA heat-mover tuning (`MOVES=3, HYST=2.60, MIN_GAIN=5.00, SHADOW=2`).
 - **GPU-side `advance.hip` sample-prep & burst (`91fe7626`)**: `ADV_SAMPLE_PREP` chained AQL kernel (`SamplePrepArgs <= 768 B`), `StepBurstRec` burst recording with EOG/`stop_pos` latching, always-on `Sampler::run_greedy` H2D skip on serial MTP draft rounds `rd >= 2`, and opt-in `RADIANCE_AHEAD_SAMPLE=1` (`Sampler::run_burst` zero-H2D verify chaining).
 - **Config & OS helper**: ready-to-use lossless configs [`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml), [`configs/r9700-x2-flashnext-lossless.yaml`](configs/r9700-x2-flashnext-lossless.yaml), and reversible Linux tuner [`scripts/tune-os-r9700.sh`](scripts/tune-os-r9700.sh).
 
@@ -195,13 +196,24 @@ Edit `model:` (and optional `expert-profile:`) in [`configs/r9700-x2-ds41-uncens
 export RADIANCE_API_KEY="change-me"
 export HIP_VISIBLE_DEVICES=0,1
 export RADIANCE_HOME="$PWD/build/radiance_home"
-export RADIANCE_DS41_STEP_TRIM=5
-export RADIANCE_HEAT_PROFILE_PRIOR=32
-export RADIANCE_PLACE_SHADOW=4
-export RADIANCE_HEAT_MOVES=4
-export RADIANCE_HEAT_HYST=2.20
-export RADIANCE_HEAT_MIN_GAIN=4.00
-export RADIANCE_HEAT_DECAY=0.992
+export RADIANCE_DS41_STEP_TRIM=6
+export RADIANCE_PLACE_SHADOW=1
+export RADIANCE_TURNOVER_SLOTS=1
+export RADIANCE_TURNOVER_FLOOR=0
+export RADIANCE_SCRATCH_RESERVE_MIB=16
+export RADIANCE_HEAT_PROFILE_PRIOR=8
+export RADIANCE_HEAT_MOVES=3
+export RADIANCE_HEAT_HYST=2.80
+export RADIANCE_HEAT_MIN_GAIN=5.50
+export RADIANCE_HEAT_DECAY=0.9970
+export RADIANCE_HEAT_PREFILL_MOVES=16
+export RADIANCE_HEAT_CREDIT_CAP=2048
+export RADIANCE_LEND_PROFILE=0
+export RADIANCE_LEND_SKIP_DRAFT=1
+export RADIANCE_DSPARK_CUTOFF=0.68
+export RADIANCE_DSPARK_CUTOFF_TEMP=1.0
+export RADIANCE_DSPARK_CUTOFF_MIN=1
+export RADIANCE_DSPARK_WALK_FORM=1
 ./build/bin/radiance --config configs/r9700-x2-ds41-uncensored-lossless.yaml
 ```
 

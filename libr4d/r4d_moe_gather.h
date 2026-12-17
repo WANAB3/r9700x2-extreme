@@ -52,8 +52,11 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
     /* The shared arm's scalar, read once per block as scale_rows reads it once per row. */
     float gate = 0.0f;
     if (sh) {
-        const float v0 = bf16_to_f32(sg[(size_t)t * sg_ld]);
-        gate = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+        if (sig == 2) gate = 1.0f;
+        else {
+            const float v0 = bf16_to_f32(sg[(size_t)t * sg_ld]);
+            gate = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+        }
     }
     if (sorted) {
         /* An unclaimed slot must read -1, so fill and scan are separated by a barrier (as the

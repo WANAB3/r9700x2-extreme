@@ -72,6 +72,28 @@ __device__ __forceinline__ void walk_top2_merge(unsigned long long& k1, unsigned
     else if (c > k2 && c != k1) { k2 = c; }
 }
 /* The wave's top-2 keys (wave32), every lane. */
+__device__ __forceinline__ unsigned long long walk_pack_ms(float m, float s) {
+    return ((unsigned long long)__float_as_uint(s) << 32) | (unsigned long long)__float_as_uint(m);
+}
+__device__ __forceinline__ void walk_atomic_merge_ms(unsigned long long* addr, float bm, float bs) {
+    if (!(bs > 0.0f)) return;
+    unsigned long long old = *addr;
+    for (;;) {
+        unsigned long long desired;
+        if (old == 0ull) {
+            desired = walk_pack_ms(bm, bs);
+        } else {
+            const float om = __uint_as_float((unsigned)(old & 0xffffffffull));
+            const float os = __uint_as_float((unsigned)(old >> 32));
+            const float nm = fmaxf(om, bm);
+            const float ns = os * __expf(om - nm) + bs * __expf(bm - nm);
+            desired = walk_pack_ms(nm, ns);
+        }
+        const unsigned long long prev = atomicCAS(addr, old, desired);
+        if (prev == old) break;
+        old = prev;
+    }
+}
 __device__ __forceinline__ void walk_wave_top2(unsigned long long& k1, unsigned long long& k2) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -93,6 +115,13 @@ constexpr int kStageElems = 64;                       // bf16 a row a chunk
 constexpr int kStagePitch = kStageElems / 2 + 1;      // dwords a row in LDS (33: bank-free)
 constexpr int kStagePieces = kWalkThreads * kStageElems / 8 / kWalkThreads;   // 16-byte pieces a thread a chunk (8)
 constexpr int kStageMaxRank = 256;                    // form 1's predecessor rows in LDS (8 KB): more LDS, fewer waves
+__device__ float g_walk_cum[16];
+
+__device__ __forceinline__ float walk_key_score(unsigned long long k) {
+    const unsigned o = (unsigned)(k >> 32);
+    const unsigned b = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
+    return __uint_as_float(b);
+}
 
 template <bool STAGED, bool HAS_MM, bool SINGLE_SEQ, class CH = R4dUnchained>
 __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
@@ -101,12 +130,16 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
     const r4d_u16* __restrict__ pred, const r4d_u16* __restrict__ succ,
     unsigned long long* __restrict__ keys, long kpitch, int* __restrict__ tokens, long tpitch,
     int S, int step, int steps, int R, int V, int N, int voff, int succ_voff,
-    const void* __restrict__ mm_r, unsigned mm_r_dt, const void* __restrict__ mm_t, unsigned mm_t_dt) {
+    const void* __restrict__ mm_r, unsigned mm_r_dt, const void* __restrict__ mm_t, unsigned mm_t_dt,
+    int softmax_stats, float cut_tau, float cut_temp, int cut_min_k) {
     constexpr int kSq = SINGLE_SEQ ? 1 : kWalkSeqs;
     __shared__ float su[kSq * (STAGED ? kStageMaxRank : kWalkMaxRank)];
     __shared__ int sprev[kSq];
+    __shared__ int s_skip;
     __shared__ unsigned long long sbest[kSq * kWalkWaves];
     __shared__ unsigned long long sbest2[kSq * kWalkWaves];
+    __shared__ float swmax[kSq * kWalkWaves];
+    __shared__ float swsum[kSq * kWalkWaves];
     __shared__ unsigned sw[STAGED ? kWalkThreads * kStagePitch : 1];
     float mr0 = 0, mr1 = 0, mr2 = 0, mr3 = 0, mt0 = 0, mt1 = 0, mt2 = 0, mt3 = 0;
     if constexpr (HAS_MM) {
@@ -126,21 +159,86 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
 
     for (int g0 = 0; g0 < S; g0 += kSq) {
         const int ng = SINGLE_SEQ ? 1 : (S - g0 < kSq ? S - g0 : kSq);
+        if (tid == 0) s_skip = 0;
         if (tid < ng) {
             const int s = g0 + tid;
             int p;
             if (step == 0) {
                 p = anchor[(long)s * astride];
+                if constexpr (SINGLE_SEQ) {
+                    if (blockIdx.x == 0 && cut_tau > 0.0f) g_walk_cum[0] = 1.0f;
+                }
             } else {
                 unsigned long long k = 0ull;
                 for (int w = 0; w < world; ++w) k = walk_umax(k, prev[(long)s * ppitch + 2 * w]);
                 p = walk_token(k);
                 if (blockIdx.x == 0) tokens[(long)s * tpitch + step - 1] = p;
+                if constexpr (SINGLE_SEQ) {
+                    if (cut_tau > 0.0f && step < steps && step < 16) {
+                        if (k == 0ull) {
+                            if (blockIdx.x == 0) g_walk_cum[step] = 0.0f;
+                            s_skip = 1;
+                        } else {
+                            float prob = 1.0f;
+                            if (softmax_stats) {
+                                float gmax = -1e30f;
+                                bool any_ms = false;
+                                for (int w = 0; w < world; ++w) {
+                                    const unsigned long long ms = prev[(long)s * ppitch + 2 * w + 1];
+                                    if (ms) {
+                                        const float mf = __uint_as_float((unsigned)(ms & 0xffffffffull));
+                                        const float sf = __uint_as_float((unsigned)(ms >> 32));
+                                        if (sf > 0.0f) {
+                                            if (!any_ms || mf > gmax) gmax = mf;
+                                            any_ms = true;
+                                        }
+                                    }
+                                }
+                                if (any_ms) {
+                                    float gsum = 0.0f;
+                                    for (int w = 0; w < world; ++w) {
+                                        const unsigned long long ms = prev[(long)s * ppitch + 2 * w + 1];
+                                        if (!ms) continue;
+                                        const float mf = __uint_as_float((unsigned)(ms & 0xffffffffull));
+                                        const float sf = __uint_as_float((unsigned)(ms >> 32));
+                                        if (sf > 0.0f) gsum += sf * __expf(mf - gmax);
+                                    }
+                                    if (gsum > 0.0f) {
+                                        prob = __expf(walk_key_score(k) - gmax) / gsum;
+                                        prob = fminf(fmaxf(prob, 0.0f), 1.0f);
+                                        if (cut_temp != 1.0f && prob > 0.0f)
+                                            prob = __expf(__logf(prob) / cut_temp);
+                                    }
+                                }
+                            } else {
+                                unsigned long long g1 = 0ull, g2 = 0ull;
+                                for (int c = 0; c < 2 * world; ++c) {
+                                    const unsigned long long v = prev[(long)s * ppitch + c];
+                                    if (v > g1) { g2 = g1; g1 = v; }
+                                    else if (v > g2 && v != g1) { g2 = v; }
+                                }
+                                if (g1 && g2) {
+                                    const float z = (walk_key_score(g1) - walk_key_score(g2)) / cut_temp;
+                                    prob = z >= 0.0f ? 1.0f / (1.0f + __expf(-z)) : __expf(z) / (1.0f + __expf(z));
+                                }
+                            }
+                            const float cum = (step == 1 ? 1.0f : g_walk_cum[step - 1]) * prob;
+                            if (blockIdx.x == 0) g_walk_cum[step] = cum;
+                            if (step >= cut_min_k && cum < cut_tau) s_skip = 1;
+                        }
+                    }
+                }
             }
             sprev[tid] = p;
         }
         if (step == steps) continue;   // the last merge only (one block): nothing to score
         __syncthreads();
+        if constexpr (SINGLE_SEQ) {
+            if (s_skip) {
+                if (CH::on) r4d_chain_done();
+                return;
+            }
+        }
         for (int i = tid; i < ng * R; i += kWalkThreads) {
             const int sl = i / R, r = i - sl * R;
             const int p = sprev[sl];
@@ -221,6 +319,8 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
         for (int sl = 0; sl < kSq; ++sl) {
             if (SINGLE_SEQ || sl < ng) {
                 unsigned long long k = 0ull;
+                float v_sm = -1e30f;
+                bool v_ok = false;
                 if (live) {
                     float v = logits[(long)((g0 + sl) * steps + step) * lpitch + j] + acc[sl];
                     if constexpr (HAS_MM) {
@@ -231,9 +331,22 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
                         v = v + mt0 * d0 + mt1 * d1 + mt2 * d2 * d2 + mt3 * d3 * d3;
                     }
                     k = walk_key(v, voff + j);
+                    if (k) { v_sm = v; v_ok = true; }
                 }
                 unsigned long long k2 = 0ull;
                 walk_wave_top2(k, k2);
+                if (softmax_stats) {
+                    float wm = v_sm;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) wm = fmaxf(wm, __shfl_xor(wm, o, 32));
+                    float ws = v_ok ? __expf(v_sm - wm) : 0.0f;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) ws += __shfl_xor(ws, o, 32);
+                    if (lane == 0) {
+                        swmax[sl * kWalkWaves + wave] = wm;
+                        swsum[sl * kWalkWaves + wave] = ws;
+                    }
+                }
                 if (lane == 0) {
                     sbest[sl * kWalkWaves + wave] = k;
                     sbest2[sl * kWalkWaves + wave] = k2;
@@ -249,8 +362,21 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
             }
             if (k1) {
                 const unsigned long long old1 = atomicMax(&keys[(long)(g0 + tid) * kpitch], k1);
-                const unsigned long long cand2 = (old1 > k1) ? k1 : walk_umax(old1, k2);
-                if (cand2) atomicMax(&keys[(long)(g0 + tid) * kpitch + 1], cand2);
+                if (!softmax_stats) {
+                    const unsigned long long cand2 = (old1 > k1) ? k1 : walk_umax(old1, k2);
+                    if (cand2) atomicMax(&keys[(long)(g0 + tid) * kpitch + 1], cand2);
+                }
+            }
+            if (softmax_stats) {
+                float bm = -1e30f;
+                for (int w = 0; w < kWalkWaves; ++w)
+                    if (swsum[tid * kWalkWaves + w] > 0.0f) bm = fmaxf(bm, swmax[tid * kWalkWaves + w]);
+                float bs = 0.0f;
+                for (int w = 0; w < kWalkWaves; ++w) {
+                    const float ws = swsum[tid * kWalkWaves + w];
+                    if (ws > 0.0f) bs += ws * __expf(swmax[tid * kWalkWaves + w] - bm);
+                }
+                walk_atomic_merge_ms(&keys[(long)(g0 + tid) * kpitch + 1], bm, bs);
             }
         }
         __syncthreads();   // sprev / su / sbest are the next pass's
@@ -324,6 +450,34 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
             return R4D_NO(RAD_E_SHAPE);
     }
     /* A rank whose shard is empty still merges and writes the tokens: one block. */
+    static const int softmax_stats = [] {
+        const char* e = std::getenv("RADIANCE_DSPARK_SOFTMAX");
+        return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 0;
+    }();
+    static const float cut_tau = [] {
+        const char* early = std::getenv("RADIANCE_DSPARK_WALK_EARLY");
+        if (early && early[0] == '0' && early[1] == '\0') return 0.0f;
+        const char* cr = std::getenv("RADIANCE_DSPARK_COST_RATIO");
+        if (cr && *cr && std::atof(cr) > 0.0) return 0.0f;
+        const char* ct = std::getenv("RADIANCE_DSPARK_COST_TABLE");
+        if (ct && *ct) return 0.0f;
+        const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF");
+        if (!e || !*e) return 0.0f;
+        const double v = std::atof(e);
+        return (v > 0.0 && v < 1.0) ? (float)v : 0.0f;
+    }();
+    static const float cut_temp = [] {
+        const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF_TEMP");
+        if (e && *e) {
+            const double v = std::atof(e);
+            if (v > 0.01 && v < 100.0) return (float)v;
+        }
+        return 1.0f;
+    }();
+    static const int cut_min_k = [] {
+        const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF_MIN");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
     const unsigned blocks = step < steps && N > 0 ? (unsigned)((N + kWalkThreads - 1) / kWalkThreads) : 1u;
     const float* lg = (const float*)logits->data;
     const unsigned long long* pv = step > 0 ? (const unsigned long long*)prev->data : nullptr;
@@ -343,13 +497,15 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
                             (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, ks, (long)kpitch,
                             (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)R, (int)V, (int)N,
                             (int)voff, succ_voff, mm_r ? mm_r->data : nullptr, mm_r ? mm_r->dtype : 0u,
-                            mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u);
+                            mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u, softmax_stats,
+                            cut_tau, cut_temp, cut_min_k);
         return R4D_EMIT(stream, (dspark_walk_step_kernel<ST, MM, false, CH>), dim3(blocks), dim3(kWalkThreads), 0,
                         lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world,
                         (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, ks, (long)kpitch,
                         (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)R, (int)V, (int)N,
                         (int)voff, succ_voff, mm_r ? mm_r->data : nullptr, mm_r ? mm_r->dtype : 0u,
-                        mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u);
+                        mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u, softmax_stats,
+                        0.0f, 1.0f, 1);
     };
     auto dispatch = [&](auto ch_tag) -> int {
         if (staged) return has_mm ? launch(std::true_type{}, std::true_type{}, ch_tag)

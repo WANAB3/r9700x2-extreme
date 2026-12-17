@@ -72,7 +72,9 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     first_of_.assign(prog.ops.size(), -1);
     last_of_.assign(prog.ops.size(), -1);
     for (size_t i = 0; i < layers_.size(); ++i) {
-        if ((size_t)layers_[i].first_op < first_of_.size()) first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
+        const size_t lo = (size_t)std::max<int32_t>(0, layers_[i].first_op);
+        const size_t hi = std::min<size_t>((size_t)layers_[i].last_op + 1, first_of_.size());
+        for (size_t op = lo; op < hi; ++op) first_of_[op] = (int32_t)i;
         if ((size_t)layers_[i].last_op < last_of_.size()) last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
     }
 
@@ -86,6 +88,8 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     head_ = 0;
     min_rows_ = min_rows;
     n_early_ = 0;
+    partial_li_ = -1;
+    partial_rem_.clear();
     ring_order_.clear();
     spare_.clear();
     for (int i = kPlaces - 1; i >= 0; --i) {
@@ -133,6 +137,8 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     next_ = 0;
     first_li_ = -1;
     last_li_ = -1;
+    partial_li_ = -1;
+    partial_rem_.clear();
     for (int32_t& g : gate_li_) g = -1;
     return true;
 }
@@ -144,6 +150,8 @@ void PrefillStager::withdraw_early() {
         if (!p.retired) retire(p);
     }
     n_early_ = 0;
+    partial_li_ = -1;
+    partial_rem_.clear();
 }
 
 /* The host half of giving a place back: its units are published at their pool slots again, for
@@ -221,9 +229,14 @@ int PrefillStager::take(int64_t want, bool partial, int32_t* out) {
 int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     *got = kLater;
     const Layer& L = layers_[(size_t)li];
+    const std::vector<int32_t>& units = (partial_li_ == li) ? partial_rem_ : L.units;
     int64_t unit = 0;
-    const int64_t need = mover_->stage_need(L.units, &unit);
-    if (need <= 0) { *got = kNone; return RAD_OK; }
+    const int64_t need = mover_->stage_need(units, &unit);
+    if (need <= 0) {
+        if (partial_li_ == li) { partial_li_ = -1; partial_rem_.clear(); }
+        *got = kNone;
+        return RAD_OK;
+    }
     if (!now && need > ring_ / 2) return RAD_OK;
     /* A place that wraps past the region's end is two stretches, and the first may end with less
      * room than a unit, so it asks for one unit extra. */
@@ -238,15 +251,29 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     const int64_t off = p.beg % ring_, len = p.end - p.beg;
     Mover::StageSpan sp[2] = { { base_ + off, std::min(len, ring_ - off) },
                                { base_, len - std::min(len, ring_ - off) } };
-    RAD_TRY(mover_->stage_units(L.units, sp, sp[1].cap > 0 ? 2 : 1, nullptr, p.done, &p.staged));
+    std::vector<int32_t> rem;
+    RAD_TRY(mover_->stage_units(units, sp, sp[1].cap > 0 ? 2 : 1, nullptr, p.done, &p.staged,
+                                now ? &rem : nullptr));
     if (p.staged.empty()) {
         p.li = -1;
         spare_.push_back(i);
+        if (!rem.empty()) {
+            *got = kLater;
+            return RAD_OK;
+        }
+        if (partial_li_ == li) { partial_li_ = -1; partial_rem_.clear(); }
         *got = kNone;
         return RAD_OK;
     }
     head_ = p.end;
     ring_order_.push_back(i);
+    if (!rem.empty()) {
+        partial_li_ = li;
+        partial_rem_ = std::move(rem);
+        *got = kPartial;
+        return RAD_OK;
+    }
+    if (partial_li_ == li) { partial_li_ = -1; partial_rem_.clear(); }
     *got = kStaged;
     return RAD_OK;
 }
@@ -265,7 +292,8 @@ int PrefillStager::stage_ahead(int32_t cur, bool* resync) {
         int got = kLater;
         RAD_TRY(stage_layer(next_, next_ <= cur + 1, gate, &got));
         if (got == kLater) break;
-        *resync = *resync || got == kStaged;
+        *resync = *resync || got == kStaged || got == kPartial;
+        if (got == kPartial) break;
         ++next_;
     }
     return RAD_OK;
@@ -295,8 +323,27 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     }
 
     if ((size_t)h >= first_of_.size()) return RAD_OK;
+    /* If the next layer only partially fit in the ring while `last_li_` was active, retire
+     * `last_li_` as soon as execution moves past its last routed op (e.g. post-MoE gather / next
+     * layer attention) so the remaining units DMA into the ring hidden behind the attention block. */
+    if (partial_li_ >= 0 && last_li_ >= 0 && (int32_t)h > layers_[(size_t)last_li_].last_op) {
+        bool retired_any = false;
+        for (int32_t i : ring_order_) {
+            Place& p = place_[i];
+            if (!p.retired && p.li <= last_li_ && p.read) {
+                retire(p);
+                retired_any = true;
+            }
+        }
+        if (retired_any) {
+            *resync = true;
+            const bool was = *resync;
+            RAD_TRY(stage_ahead(last_li_, resync));
+            *resync = *resync || was;
+        }
+    }
     const int32_t li = first_of_[(size_t)h];
-    if (li < 0) return RAD_OK;
+    if (li < 0 || li == last_li_) return RAD_OK;
     /* A layer started again after a later one (a looped trunk runs a range of layers twice): the
      * layers retired in between are published at their pool slots, but an op table takes that
      * only at a resync, and without one the second run would read ring places a later copy may
@@ -306,17 +353,26 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     /* The run's arrival at this layer paces the copies kLead layers on. */
     RAD_TRY(rad_event_record(gate_[li % kGates], s));
     gate_li_[li % kGates] = li;
-    /* This layer's copies were published when issued; this one wait orders its ops behind them. */
-    for (int32_t i : ring_order_) {
-        Place& p = place_[i];
-        if (!p.retired && p.li == li) RAD_TRY(rad_event_wait(s, p.done));
-    }
     /* Earlier layers are done: every pass of rows issued their last op and recorded `free`, and
-     * layers do not interleave. They are retired here, not at their last op, which may repeat for
-     * another pass of rows. */
+     * layers do not interleave. Retire them before checking any remaining partial units for `li`. */
     for (int32_t i : ring_order_) {
         Place& p = place_[i];
         if (!p.retired && p.li < li && p.read) retire(p);
+    }
+    if (partial_li_ == li) {
+        const bool was = *resync;
+        RAD_TRY(stage_ahead(li - 1, resync));
+        *resync = *resync || was;
+    }
+    if (partial_li_ >= 0 && partial_li_ <= li) {
+        mover_->note_stage_overflow((uint64_t)partial_rem_.size());
+        partial_li_ = -1;
+        partial_rem_.clear();
+    }
+    /* This layer's copies were published when issued; wait on every place staged for `li`. */
+    for (int32_t i : ring_order_) {
+        Place& p = place_[i];
+        if (!p.retired && p.li == li) RAD_TRY(rad_event_wait(s, p.done));
     }
     /* Stage further ahead into the freed room. */
     if (next_ <= li) next_ = li + 1;
@@ -349,6 +405,8 @@ int PrefillStager::after_op(rad_op h, RadStream s) {
 int PrefillStager::end_pass(RadStream s) {
     if (!armed_) return RAD_OK;
     armed_ = false;
+    partial_li_ = -1;
+    partial_rem_.clear();
     int rc = RAD_OK;
     for (int32_t i : ring_order_) {
         Place& p = place_[i];

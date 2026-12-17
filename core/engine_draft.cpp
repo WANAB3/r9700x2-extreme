@@ -301,7 +301,8 @@ int Engine::step_state_init() {
             /* Default on under dynamic expert tiering where extra verify rows stream experts over PCIe.
              * Keep at least K=1 draft (M=2) so DSpark work is never discarded on a K=0 fallback.
              * Set RADIANCE_DSPARK_CUTOFF=0 to disable or RADIANCE_DSPARK_CUTOFF_MIN=0 to allow K=0. */
-            dspark_cutoff_ = 0.72;
+            dspark_cutoff_ = 0.68;
+            dspark_temp_ = 1.0;
             dspark_min_k_ = 1;
         }
         if (const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF_TEMP"); e && *e) {
@@ -2071,8 +2072,17 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     if (mtp_couple_) RAD_TRY(stage_couple_draws(block_row_.data(), n));
     RAD_TRY(advance_all(ADV_BLOCK, 0, false));
     RAD_TRY(block_pass(qb, "query", step));
-    RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));
     Rank& r0 = *ranks_[0];
+    bool dspark_ev_armed = false;
+    if (dspark_cutoff_ > 0.0 && dspark_keys_buf_ && !tree_) {
+        const void* kp = r0.ctx.buf_ptr(dspark_keys_buf_);
+        if (kp) {
+            RAD_TRY(rad_memcpy_async(dspark_keys_host_, kp, dspark_keys_bytes_, r0.ctx.stream()));
+            RAD_TRY(rad_event_record(dspark_ev_, r0.ctx.stream()));
+            dspark_ev_armed = true;
+        }
+    }
+    RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));
     if (mtp_couple_) {
         /* Positions 1..steps of the drafting rows, on the stream of the slots below. */
         const void* state = r0.ctx.buf_ptr(couple_state_buf_);
@@ -2154,14 +2164,21 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
             }
             depth_of_[(size_t)i] = k_eff;
         }
-    } else if (dspark_cutoff_ > 0.0 && dspark_keys_buf_ && !tree_) {
-        const void* kp = r0.ctx.buf_ptr(dspark_keys_buf_);
-        if (kp) {
-            RAD_TRY(rad_memcpy_async(dspark_keys_host_, kp, dspark_keys_bytes_, r0.ctx.stream()));
-            RAD_TRY(rad_event_record(dspark_ev_, r0.ctx.stream()));
+    } else if (dspark_ev_armed) {
+        {
+            /* Two-stage wait: block on tok_end_ (trunk + sampler + ADV_ACCEPT, ~2.1 ms before
+             * DSpark ends) with zero CPU burn, pre-warm sleeping rank threads so issue_ahead pays
+             * no futex wakeup, then actively spin on dspark_ev_ for sub-microsecond launch. */
+            if (so.early && tok_end_) {
+                RAD_TRY(rad_event_sync(tok_end_));
+                so.tok_synced = true;
+                if (barrier_) barrier_->prewarm((int)kDepthSpinUs);
+            }
+            bool ready = false;
             const auto t_spin = std::chrono::steady_clock::now();
             while (!stopping_.load(std::memory_order_relaxed)) {
-                if (rad_event_query(dspark_ev_) != 0) break;
+                const int q = rad_event_query(dspark_ev_);
+                if (q != 0) { ready = (q > 0); break; }
                 if (std::chrono::duration<double, std::micro>(
                         std::chrono::steady_clock::now() - t_spin).count() > (double)kDepthSpinUs)
                     break;
@@ -2169,7 +2186,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                 __builtin_ia32_pause();
 #endif
             }
-            RAD_TRY(rad_event_sync(dspark_ev_));
+            if (!ready) RAD_TRY(rad_event_sync(dspark_ev_));
             auto key_score = [](uint64_t k) -> float {
                 const uint32_t o = (uint32_t)(k >> 32);
                 const uint32_t b = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
@@ -2177,35 +2194,135 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                 std::memcpy(&f, &b, sizeof f);
                 return f;
             };
+            static const bool sm_mode = [] {
+                const char* e = std::getenv("RADIANCE_DSPARK_SOFTMAX");
+                return e && *e && std::atoi(e) != 0;
+            }();
+            static const double cost_ratio = [] {
+                const char* e = std::getenv("RADIANCE_DSPARK_COST_RATIO");
+                if (e && *e) {
+                    const double v = std::atof(e);
+                    if (v > 0.0 && v < 2.0) return v;
+                }
+                return 0.0;
+            }();
+            static const std::vector<double> cost_table = [] {
+                std::vector<double> v;
+                if (const char* e = std::getenv("RADIANCE_DSPARK_COST_TABLE"); e && *e) {
+                    const char* q = e;
+                    while (*q) {
+                        char* end = nullptr;
+                        const double x = std::strtod(q, &end);
+                        if (end == q) break;
+                        v.push_back(x);
+                        q = end;
+                        while (*q == ',' || *q == ' ') ++q;
+                    }
+                }
+                return v;
+            }();
+            static const double margin_bias = [] {
+                const char* e = std::getenv("RADIANCE_DSPARK_BIAS");
+                return (e && *e) ? std::atof(e) : 0.0;
+            }();
             const int mn = std::min(std::max(dspark_min_k_, 0), steps);
             for (int i = 0; i < n; ++i) {
                 if (i >= dspark_wseqs_) {
                     depth_of_[(size_t)i] = steps;
                     continue;
                 }
-                double cum = 1.0;
-                int k_eff = 0;
-                for (int l = 0; l < steps; ++l) {
+                double ps[16];
+                for (int l = 0; l < steps && l < 16; ++l) {
                     const uint64_t* row = dspark_keys_host_ +
                         (size_t)((int64_t)l * dspark_wseqs_ + i) * (size_t)dspark_keys_cols_;
-                    uint64_t g1 = 0ull, g2 = 0ull;
-                    for (int64_t c = 0; c < dspark_keys_cols_; ++c) {
-                        const uint64_t v = row[c];
-                        if (v > g1) { g2 = g1; g1 = v; }
-                        else if (v > g2 && v != g1) { g2 = v; }
-                    }
                     double p = 1.0;
-                    if (g1 && g2) {
-                        const double margin = (double)key_score(g1) - (double)key_score(g2);
-                        const double z = margin / dspark_temp_;
-                        p = z >= 0.0 ? 1.0 / (1.0 + std::exp(-z))
-                                     : std::exp(z) / (1.0 + std::exp(z));
-                    }
-                    cum *= p;
-                    if (cum >= dspark_cutoff_) {
-                        k_eff = l + 1;
+                    if (sm_mode) {
+                        uint64_t g1 = 0ull;
+                        double gmax = -1e30;
+                        bool any_ms = false;
+                        for (int64_t c = 0; c + 1 < dspark_keys_cols_; c += 2) {
+                            if (row[c] > g1) g1 = row[c];
+                            const uint64_t ms = row[c + 1];
+                            if (ms) {
+                                uint32_t mb = (uint32_t)(ms & 0xffffffffull);
+                                uint32_t sb = (uint32_t)(ms >> 32);
+                                float mf = 0.0f, sf = 0.0f;
+                                std::memcpy(&mf, &mb, 4);
+                                std::memcpy(&sf, &sb, 4);
+                                if (sf > 0.0f) {
+                                    if (!any_ms || (double)mf > gmax) gmax = (double)mf;
+                                    any_ms = true;
+                                }
+                            }
+                        }
+                        if (!g1) {
+                            p = 0.0;
+                        } else if (any_ms) {
+                            double gsum = 0.0;
+                            for (int64_t c = 0; c + 1 < dspark_keys_cols_; c += 2) {
+                                const uint64_t ms = row[c + 1];
+                                if (!ms) continue;
+                                uint32_t mb = (uint32_t)(ms & 0xffffffffull);
+                                uint32_t sb = (uint32_t)(ms >> 32);
+                                float mf = 0.0f, sf = 0.0f;
+                                std::memcpy(&mf, &mb, 4);
+                                std::memcpy(&sf, &sb, 4);
+                                if (sf > 0.0f) gsum += (double)sf * std::exp((double)mf - gmax);
+                            }
+                            if (gsum > 0.0) {
+                                const double s1 = (double)key_score(g1);
+                                p = std::exp(s1 - gmax) / gsum;
+                                if (p < 0.0) p = 0.0;
+                                if (p > 1.0) p = 1.0;
+                                if (dspark_temp_ != 1.0) p = std::pow(p, 1.0 / dspark_temp_);
+                            }
+                        }
                     } else {
-                        break;
+                        uint64_t g1 = 0ull, g2 = 0ull;
+                        for (int64_t c = 0; c < dspark_keys_cols_; ++c) {
+                            const uint64_t v = row[c];
+                            if (v > g1) { g2 = g1; g1 = v; }
+                            else if (v > g2 && v != g1) { g2 = v; }
+                        }
+                        if (!g1) {
+                            p = 0.0;
+                        } else if (g2) {
+                            const double margin = (double)key_score(g1) - (double)key_score(g2);
+                            const double z = (margin - margin_bias) / dspark_temp_;
+                            p = z >= 0.0 ? 1.0 / (1.0 + std::exp(-z))
+                                         : std::exp(z) / (1.0 + std::exp(z));
+                        }
+                    }
+                    ps[l] = p;
+                }
+                int k_eff = 0;
+                if (!cost_table.empty()) {
+                    double best_rate = -1.0;
+                    double etok = 1.0, cum = 1.0;
+                    for (int k = 0; k <= steps && k <= 16; ++k) {
+                        if (k > 0) { cum *= ps[k - 1]; etok += cum; }
+                        if (k < mn) continue;
+                        const double tk = (size_t)k < cost_table.size() ? cost_table[(size_t)k]
+                                                                        : cost_table.back();
+                        if (tk <= 0.0) continue;
+                        const double rate = etok / tk;
+                        if (rate > best_rate) { best_rate = rate; k_eff = k; }
+                    }
+                } else if (cost_ratio > 0.0) {
+                    double best_rate = -1.0;
+                    double etok = 1.0, cum = 1.0;
+                    for (int k = 0; k <= steps && k <= 16; ++k) {
+                        if (k > 0) { cum *= ps[k - 1]; etok += cum; }
+                        if (k < mn) continue;
+                        const double rate = etok / (1.0 + (double)k * cost_ratio);
+                        if (rate > best_rate) { best_rate = rate; k_eff = k; }
+                    }
+                } else {
+                    double cum = 1.0;
+                    for (int l = 0; l < steps && l < 16; ++l) {
+                        cum *= ps[l];
+                        if (cum >= dspark_cutoff_) k_eff = l + 1;
+                        else break;
                     }
                 }
                 if (k_eff < mn) k_eff = mn;

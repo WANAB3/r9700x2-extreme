@@ -167,6 +167,7 @@ void* Mover::reserve(const char* what, int64_t bytes, int kind) {
 int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, Pools* budget) {
     prog_ = &prog;
     plan_ = &plan;
+    n_trunk_layers_ = (prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0) ? (int32_t)prog.meta.n_layers : 0;
     cfg_ = cfg;
     budget_ = budget;
     stats_ = MoverCounters{};
@@ -532,6 +533,17 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         republish(u);
     }
 
+    for (size_t c = 0; c < pools_.size(); ++c) {
+        int64_t n_vram = 0, n_host = 0;
+        int32_t min_l = INT32_MAX, max_l = -1;
+        for (size_t u = 0; u < unit_.size(); ++u) {
+            if (unit_[u].klass != (int32_t)c) continue;
+            if (unit_[u].tier == Tier::VRAM) ++n_vram;
+            else if (unit_[u].tier == Tier::HostPinned) ++n_host;
+            const int32_t ly = plan.units[u].layer;
+            if (ly >= 0) { if (ly < min_l) min_l = ly; if (ly > max_l) max_l = ly; }
+        }
+    }
     RAD_INFO("mover: %lld slab slots (%lld shadow, %s%lld more kept free out of a loan%s), %lld "
              "pinned pool slots, %s static vram%s",
              (long long)total_slab, (long long)total_shadow, cfg.turnover_adaptive ? "up to " : "",
@@ -854,11 +866,13 @@ int Mover::stage_units(const std::vector<int32_t>& units, char* dst, int64_t cap
 }
 
 int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans, int n_spans,
-                       RadEvent after, RadEvent done, std::vector<int32_t>* staged) {
+                       RadEvent after, RadEvent done, std::vector<int32_t>* staged,
+                       std::vector<int32_t>* overflow) {
     if (!plan_ || !spans || n_spans < 1 || n_spans > 2 || !staged || !done) return RAD_E_INVAL;
     for (int k = 0; k < n_spans; ++k)
         if (!spans[k].dst) return RAD_E_INVAL;
     staged->clear();
+    if (overflow) overflow->clear();
     stage_picks_.clear();
     for (int32_t u : units) {
         if (u < 0 || (size_t)u >= unit_.size()) return RAD_E_INVAL;
@@ -886,7 +900,11 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
             ++k;
             off = 0;
         }
-        if (off + p.need > spans[k].cap) { ++stats_.stage_overflow; continue; }
+        if (off + p.need > spans[k].cap) {
+            if (overflow) overflow->push_back(p.u);
+            else ++stats_.stage_overflow;
+            continue;
+        }
         p.dst = spans[k].dst + off;
         off += p.need;
         ++taken;
@@ -1673,8 +1691,10 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
 
 /* ------------------------------------------------------------------ the loan */
 static const char* lender_name(int lender) {
-    return lender == Mover::kLendKV ? "KV cache" : lender == Mover::kLendArena ? "activation arena"
-                                                                             : "fleet's free VRAM";
+    return lender == Mover::kLendKV     ? "KV cache"
+         : lender == Mover::kLendArena  ? "activation arena"
+         : lender == Mover::kLendKVWin  ? "KV window cache"
+                                        : "fleet's free VRAM";
 }
 
 static char* align_down_ptr(char* p) {
@@ -1692,22 +1712,44 @@ int Mover::lend_from(int lender, const std::vector<LoanStrip>& strips) {
                 return RAD_E_STATE;
             }
 
-    /* Slots go to classes with promotable units in the pinned pool, in proportion to their
-     * bytes, and never more slots than such units, since a slot no unit can fill is wasted. */
+    /* Slots go to classes with promotable units in the pinned pool, never more slots than such
+     * units. When --expert-profile shares are present (and RADIANCE_LEND_PROFILE != 0), carve each
+     * lent slot greedily for whichever class holds the highest-share next overflow unit (exact
+     * bytes-saved-per-VRAM-byte knapsack optimal, avoiding dead zero-share classes such as unused
+     * drafter experts); otherwise fall back to proportional overflow-byte weighting. */
     const size_t nc = pools_.size();
-    std::vector<int64_t> want(nc, 0), got(nc, 0);
+    std::vector<int64_t> want(nc, 0), got(nc, 0), base_got(nc, 0);
+    std::vector<std::vector<float>> shares(nc);
+    bool any_profile = false;
+    static const bool use_profile_lend = [] {
+        const char* e = std::getenv("RADIANCE_LEND_PROFILE");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    static const bool skip_draft_lend = [] {
+        const char* e = std::getenv("RADIANCE_LEND_SKIP_DRAFT");
+        return e && *e && std::atoi(e) != 0;
+    }();
     for (size_t u = 0; u < unit_.size(); ++u) {
         const UnitState& us = unit_[u];
         if (us.klass < 0 || us.tier != Tier::HostPinned || us.pool_slot < 0) continue;
         if (!plan_->units[u].movable) continue;
+        if (skip_draft_lend && (plan_->units[u].draft_head || (n_trunk_layers_ > 0 && plan_->units[u].layer >= n_trunk_layers_))) continue;
+        const float sh = plan_->units[u].profile_share;
+        if (sh > 0.0f) any_profile = true;
+        shares[(size_t)us.klass].push_back(sh);
         ++want[(size_t)us.klass];
     }
+    const bool prof_greedy = use_profile_lend && any_profile;
     std::vector<double> weight(nc, 0.0);
-    for (size_t c = 0; c < nc; ++c)
+    for (size_t c = 0; c < nc; ++c) {
+        if (prof_greedy) {
+            std::sort(shares[c].begin(), shares[c].end(), std::greater<float>());
+            base_got[c] = (int64_t)pools_[c].flex_ptr.size();
+        }
         weight[c] = pools_[c].stride > 0 ? (double)want[c] * (double)pools_[c].stride : 0.0;
+    }
 
-    /* Every stretch, top down. Classes take turns in proportion to their weight, so each stretch
-     * holds each class's share regardless of the order the stretches arrive in. */
+    /* Every stretch, top down. */
     struct Cut { int64_t need; char* p; };
     std::vector<std::vector<Cut>> cuts(nc);
     for (const LoanStrip& st : strips) {
@@ -1721,13 +1763,24 @@ int Mover::lend_from(int lender, const std::vector<LoanStrip>& strips) {
         char* cur = align_down_ptr(st.top - RAD_ALIGN_UNIT);
         for (;;) {
             int best = -1;
+            float best_sh = -1.0f;
             double best_k = 0.0;
             for (size_t c = 0; c < nc; ++c) {
-                if (weight[c] <= 0.0 || got[c] >= want[c]) continue;
+                const int64_t tot_c = base_got[c] + got[c];
+                if (weight[c] <= 0.0 || tot_c >= want[c]) continue;
                 if (cur - bottom < pools_[c].stride) continue;
                 if (align_down_ptr(cur - pools_[c].stride) < bottom) continue;
                 const double k = (double)(got[c] + 1) * (double)pools_[c].stride / weight[c];
-                if (best < 0 || k < best_k) { best = (int)c; best_k = k; }
+                if (prof_greedy) {
+                    const float sh = shares[c][(size_t)tot_c];
+                    if (best < 0 || sh > best_sh || (sh == best_sh && k < best_k)) {
+                        best = (int)c;
+                        best_sh = sh;
+                        best_k = k;
+                    }
+                } else {
+                    if (best < 0 || k < best_k) { best = (int)c; best_k = k; }
+                }
             }
             if (best < 0) break;
             char* p = align_down_ptr(cur - pools_[(size_t)best].stride);

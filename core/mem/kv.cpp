@@ -471,6 +471,7 @@ void KVManager::forget() {
     stage_off_ = 0;
     clears_.clear();
     seqs_.clear(); pending_.clear();
+    loan_ = 0; win_loan_ = 0;
     configured_ = false;
     report_.clear();
 }
@@ -949,6 +950,64 @@ bool KVManager::lendable(int32_t g) const {
            p->bytes_per_block > 0 && !p->streamed();
 }
 
+int64_t KVManager::win_keep_blocks(const KVGroupPlan& p) const {
+    return std::max<int64_t>(1, max_seqs_) * p.window_blocks + 2;
+}
+
+bool KVManager::win_lendable(int32_t g) const {
+    if (flex()) return false;
+    const KVGroupPlan* p = plan(g);
+    return p && p->kind == RAD_KV_WINDOW && !p->runtime_win && !p->zero &&
+           p->n_blocks > 0 && p->block_size > 0 && p->bytes_per_block > 0 && !p->streamed() &&
+           p->n_blocks > win_keep_blocks(*p);
+}
+
+int64_t KVManager::win_lent_blocks(size_t i, int64_t tokens) const {
+    const KVGroupPlan& p = plans_[i];
+    if (!win_lendable(p.index) || tokens <= 0) return 0;
+    const int64_t b = tokens / p.block_size;
+    return b < p.n_blocks ? b : p.n_blocks;
+}
+
+int64_t KVManager::win_spare_tokens() const {
+    int64_t spare = -1;
+    for (size_t i = 0; i < plans_.size(); ++i) {
+        if (!win_lendable(plans_[i].index)) continue;
+        const KVGroupPlan& p = plans_[i];
+        int64_t keep = std::max(held_top(i), win_keep_blocks(p));
+        if (keep > p.n_blocks) keep = p.n_blocks;
+        const int64_t t = (p.n_blocks - keep) * p.block_size;
+        if (spare < 0 || t < spare) spare = t;
+    }
+    return spare > 0 ? spare : 0;
+}
+
+int KVManager::set_win_loan(int64_t tokens) {
+    if (tokens < 0) tokens = 0;
+    for (size_t i = 0; i < plans_.size(); ++i) {
+        if (!win_lendable(plans_[i].index)) continue;
+        const int64_t live = plans_[i].n_blocks - win_lent_blocks(i, tokens);
+        if (live < live_[i] && held_top(i) > live) {
+            RAD_ERR("KV window group '%s': asked to lend down to block %lld with a block held at or above %lld",
+                    plans_[i].name.c_str(), (long long)live,
+                    (long long)(held_top(i) - bucket_blocks_[i]));
+            return RAD_E_STATE;
+        }
+    }
+    apply_win_loan(tokens);
+    return RAD_OK;
+}
+
+void KVManager::apply_win_loan(int64_t tokens) {
+    for (size_t i = 0; i < plans_.size(); ++i) {
+        if (!win_lendable(plans_[i].index)) continue;
+        const int64_t live = plans_[i].n_blocks - win_lent_blocks(i, tokens);
+        free_usable_[i] += live - live_[i];
+        live_[i] = live;
+    }
+    win_loan_ = tokens;
+}
+
 int64_t KVManager::lent_blocks(size_t i, int64_t tokens) const {
     const KVGroupPlan& p = plans_[i];
     if (!lendable(p.index) || tokens <= 0) return 0;
@@ -977,6 +1036,18 @@ int KVManager::grow_for(int32_t g, int64_t blocks, bool* waiting_for_fleet) {
     if ((size_t)g < short_peak_.size() && short_by > short_peak_[(size_t)g])
         short_peak_[(size_t)g] = short_by;
 
+    if (win_lendable(g)) {
+        if (win_loan_ <= 0 || live_[(size_t)g] >= p.n_blocks) return RAD_E_FULL;
+        /* Prefill chunk needs window blocks beyond the decode window floor: recall all lent window
+         * headroom at once (zero-copy address revert) so the chunk does not recall block-by-block. */
+        int64_t keep = 0;
+        if (win_reclaim_) {
+            const int rc = win_reclaim_(keep);
+            if (rc < 0) return rc;
+        }
+        if (keep < win_loan_) RAD_TRY(set_win_loan(keep));
+        return free_usable_[(size_t)g] >= blocks ? RAD_OK : RAD_E_FULL;
+    }
     if (!lendable(g) || loan_ <= 0 || live_[(size_t)g] >= p.n_blocks) return RAD_E_FULL;
     int64_t live = live_[(size_t)g] + short_by + buf_blocks((size_t)g);
     if (live > p.n_blocks) live = p.n_blocks;
@@ -1083,6 +1154,7 @@ int64_t KVManager::flex_token_bytes() const {
 
 int KVManager::follow(const KVManager& leader) {
     if (leader.loan_ != loan_) apply_loan(leader.loan_);
+    if (leader.win_loan_ != win_loan_) apply_win_loan(leader.win_loan_);
     return RAD_OK;
 }
 int64_t KVManager::free_states(int32_t g) const {

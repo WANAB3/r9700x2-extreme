@@ -39,6 +39,16 @@ extern "C" int r4d_shape_attn_sparse_sink(const RadParam* p, int n_p, int operan
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_attn_sparse_sink_o_f(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand == 11) {
+        const int64_t M = pi(p, n_p, "M");
+        if (M <= 0) return RAD_E_UNSUPPORTED;
+        *out = opd((uint32_t)RAD_F32, M + 1, 64);
+        return RAD_OK;
+    }
+    return r4d_shape_attn_sparse_sink(p, n_p, operand, out);
+}
+
 extern "C" int r4d_shape_index_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), H = pi(p, n_p, "heads"), Dm = pi(p, n_p, "dim");
     const int64_t ratio = pi(p, n_p, "ratio"), C = pi(p, n_p, "width");

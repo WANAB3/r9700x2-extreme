@@ -46,7 +46,7 @@ int64_t gg_pint(const RadParam* p, int n_p, const char* key) {
 int gg_check(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
              int n_planes, const lq::ggml::PlaneKind** out) {
     const lq::ggml::PlaneKind* k = gg_kind_of(p, n_p);
-    if (operand != 1 || !k || !enc || !sel) return RAD_E_DTYPE;
+    if (operand < 1 || operand > 4 || !k || !enc || !sel) return RAD_E_DTYPE;
     const RadEncoding want = lq::ggml::encoding_of(k->type);
     if (!rad_enc_equal(enc, &want) || n_planes != want.n_planes) return RAD_E_DTYPE;
     for (int i = 0; i < n_planes; ++i)

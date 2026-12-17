@@ -27,6 +27,10 @@ public:
 
     void arrive_and_wait(int spin_us = 0);
 
+    /* Wake any sleeping peers for `spin_us` microseconds before the next barrier arrival so they
+     * catch it via spin without a futex wakeup on the critical path. Safe to call at any time. */
+    void prewarm(int spin_us);
+
     /* Release everyone regardless of how many have arrived, and make every later arrival return
      * at once. Called on shutdown and on a device fault, so ranks are not left parked on a barrier
      * an exited rank can no longer complete; the engine must be able to exit (spec §17). */
@@ -39,6 +43,8 @@ private:
     std::atomic<int>        waiting_{0};
     std::atomic<uint64_t>   gen_{0};
     std::atomic<int>        sleepers_{0};
+    std::atomic<uint64_t>   prewarm_gen_{~uint64_t(0)};
+    std::atomic<int>        prewarm_us_{0};
     std::atomic<bool>       aborted_{false};
 };
 

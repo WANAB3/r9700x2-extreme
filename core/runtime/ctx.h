@@ -900,6 +900,8 @@ private:
      * the streams (see the host join in Ctx::issue). */
     RadEvent  host_touch_ev_[2]      = { nullptr, nullptr };
     bool      host_touch_pending_[2] = { false, false };
+    std::vector<RadEvent> host_buf_ev_;
+    std::vector<uint8_t>  host_buf_pending_;
     int       host_join(const RadOperand* opd, int n_opd);
     bool      host_join_drains(const RadOperand* opd, int n_opd) const;
     int       host_join_wait(bool drain);
@@ -946,6 +948,7 @@ private:
     std::vector<RadTensor> buf_tmpl_;
     std::vector<int32_t>   buf_bits_;
     std::vector<uint8_t>   buf_host_;   /* per handle: a RAD_DOMAIN_HOST buffer */
+    std::vector<uint8_t>   buf_host_persist_; /* per handle: persistent host buffer (never aliased) */
     /* Per-handle element counts and planned lifetimes, snapshotted at bind (the builder writes
      * first_def/last_use during planning only) so an issue's fit and lifetime checks read two
      * compact arrays instead of recomputing the template's numel and chasing BufferInfo. A

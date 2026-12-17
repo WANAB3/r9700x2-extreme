@@ -71,10 +71,141 @@ __device__ __forceinline__ void r4d_ar_gather_2rank_body(
   const int4* ms = my_base + (size_t)slot * slot_stride16;
   const long md = r4d_archk_md(stage, my_base);   // the host mailbox's VRAM mirror (r4d_ar_seq.h)
 
+  const int nrows = (row16 > 0 && row16 < n16) ? (n16 / row16) : 0;
+  const bool row_fast = (nrows >= nb) && (nrows * row16 == n16);
+  const int r0 = row_fast ? ((b * nrows) / nb) : 0;
+  const int r1 = row_fast ? (((b + 1) * nrows) / nb) : 0;
   const int w = (n16 + nb - 1) / nb;
-  const int start = b * w;
-  int end = start + w; if (end > n16) end = n16;
+  const int start = row_fast ? (r0 * row16) : (b * w);
+  int end = row_fast ? (r1 * row16) : (start + w);
+  if (end > n16) end = n16;
   unsigned int hck = 0u;   // the push check (r4d_ar_seq.h)
+
+  if (row_fast) {
+    if (row16 < nt && sp16 == row16 && in4 != out4) {
+      /* Narrow-row fast path (e.g. glm_router f32 row=192 -> row16=48):
+       * 1) Full 256-thread coalesced PCIe push first (4 KiB bursts),
+       * 2) Signal peer immediately, overlap multi-row local copy with peer push,
+       * 3) Multi-row zero-div receive copy (rstep = nt / row16 rows per step). */
+      for (int k = start + tid; k < end; k += nt) {
+        const int4 v = in4[k];
+        ps[k] = v;
+        hck += r4d_archk_u4(v, 4u * (unsigned)k);
+      }
+      r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s);
+      if (drain == 1) __threadfence_system();
+      else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+      __syncthreads();
+      if (tid == 0) {
+        if (drain == 2) __threadfence_system();
+        r4d_g_store_rel(&peer_flags[b], s);
+      }
+      const int rstep = nt / row16;
+      const int my_r = tid / row16;
+      const int my_c = tid - my_r * row16;
+      if (my_r < rstep) {
+        for (int m = r0 + my_r; m < r1; m += rstep) {
+          out4[(size_t)m * (size_t)dp16 + (size_t)rank * (size_t)row16 + (size_t)my_c] =
+              in4[(size_t)m * (size_t)row16 + (size_t)my_c];
+        }
+      }
+      if (tid == 0) {
+        unsigned long long z = 0;
+        while (r4d_ar_seq_behind(r4d_g_load_acq(&my_flags[b]), s)) {
+          if (++z > R4D_AR_GATHER_SPIN_MAX) __builtin_trap();
+        }
+      }
+      __syncthreads();
+      if (acq) __threadfence_system();
+      r4d_archk_wait(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& h) {
+        for (int k = start + tid; k < end; k += nt)
+          h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
+      });
+      ms = r4d_archk_moved(ms, md);
+      const int who = 1 - rank;
+      if (my_r < rstep) {
+        for (int m = r0 + my_r; m < r1; m += rstep) {
+          out4[(size_t)m * (size_t)dp16 + (size_t)who * (size_t)row16 + (size_t)my_c] =
+              ms[(size_t)m * (size_t)row16 + (size_t)my_c];
+        }
+      }
+      return;
+    }
+    /* Div-free row-major path: pure PCIe push first -> signal peer immediately -> overlap local
+     * copy while waiting for peer (when in4 != out4). 0-ULP bit-exact. */
+    if (in4 != out4) {
+      for (int m = r0; m < r1; ++m) {
+        const int4* const srow = in4 + (size_t)m * (size_t)sp16;
+        int4* const prow = ps + (size_t)m * (size_t)row16;
+        const unsigned int kbase = (unsigned int)(m * row16);
+        for (int c = tid; c < row16; c += nt) {
+          const int4 v = srow[c];
+          prow[c] = v;
+          hck += r4d_archk_u4(v, 4u * (kbase + (unsigned int)c));
+        }
+      }
+      r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s);
+      if (drain == 1) __threadfence_system();
+      else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+      __syncthreads();
+      if (tid == 0) {
+        if (drain == 2) __threadfence_system();
+        r4d_g_store_rel(&peer_flags[b], s);
+      }
+      for (int m = r0; m < r1; ++m) {
+        const int4* const srow = in4 + (size_t)m * (size_t)sp16;
+        int4* const drow = out4 + (size_t)m * (size_t)dp16 + (size_t)rank * (size_t)row16;
+        for (int c = tid; c < row16; c += nt) drow[c] = srow[c];
+      }
+      if (tid == 0) {
+        unsigned long long z = 0;
+        while (r4d_ar_seq_behind(r4d_g_load_acq(&my_flags[b]), s)) {
+          if (++z > R4D_AR_GATHER_SPIN_MAX) __builtin_trap();
+        }
+      }
+    } else {
+      for (int m = r0; m < r1; ++m) {
+        const int4* const srow = in4 + (size_t)m * (size_t)sp16;
+        int4* const prow = ps + (size_t)m * (size_t)row16;
+        int4* const drow = out4 + (size_t)m * (size_t)dp16 + (size_t)rank * (size_t)row16;
+        const unsigned int kbase = (unsigned int)(m * row16);
+        for (int c = tid; c < row16; c += nt) {
+          const int4 v = srow[c];
+          prow[c] = v;
+          hck += r4d_archk_u4(v, 4u * (kbase + (unsigned int)c));
+          drow[c] = v;
+        }
+      }
+      r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s);
+      if (drain == 1) __threadfence_system();
+      else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+      __syncthreads();
+      if (tid == 0) {
+        if (drain == 2) __threadfence_system();
+        r4d_g_store_rel(&peer_flags[b], s);
+        unsigned long long z = 0;
+        while (r4d_ar_seq_behind(r4d_g_load_acq(&my_flags[b]), s)) {
+          if (++z > R4D_AR_GATHER_SPIN_MAX) __builtin_trap();
+        }
+      }
+    }
+    __syncthreads();
+    if (acq) __threadfence_system();
+    r4d_archk_wait(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& h) {
+      for (int k = start + tid; k < end; k += nt)
+        h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
+    });
+    ms = r4d_archk_moved(ms, md);
+    const int who = 1 - rank;
+    for (int m = r0; m < r1; ++m) {
+      const int4* const mrow = ms + (size_t)m * (size_t)row16;
+      int4* const drow = out4 + (size_t)m * (size_t)dp16 + (size_t)who * (size_t)row16;
+      for (int c = tid; c < row16; c += nt) drow[c] = mrow[c];
+    }
+    return;
+  }
+
+
 
   // Push the chunk to the peer slot and place this rank's own slice (a local store, no handshake)
   // while the push is in flight.
@@ -136,6 +267,7 @@ __device__ __forceinline__ void r4d_ar_gather_2rank_body(
     for (; k < end; k += nt) out4[r4d_g_dst(k, row16, n16, who, dp16)] = ms[k];
   }
 }
+
 
 __global__ void r4d_ar_gather_2rank_kernel(
     const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,

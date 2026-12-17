@@ -42,6 +42,13 @@ static const RadConstraint cDs41IndexTopk[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41AttnSparseSink), NOTUNE,
   nullptr, nullptr, r4d_rad_ds41_attn_sparse_sink, nullptr, nullptr, nullptr,
   r4d_shape_attn_sparse_sink },
+{ "ds41_attn_sparse_sink_o_f_d512_bf16", "attn_sparse_sink_o_f", "attn",
+  "fused attn_sparse_sink (WMMA) + inverse GPT-J RoPE (rot=64, off=448) + block-32 FP8 E4M3 UE8M0 roundtrip",
+  "dim 512, any heads, window <= 1024, topk <= 2048, ratio 0..64; prefill WMMA epilogue fusion",
+  "bf16 q, caches and out, or E4M3 compressed cache; f32 sinks and rope_cs [tab, 64]; i32 tables, pos, sel",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41AttnSparseSink), NOTUNE,
+  nullptr, nullptr, r4d_rad_ds41_attn_sparse_sink_o_f, nullptr, nullptr, nullptr,
+  r4d_shape_attn_sparse_sink_o_f },
 { "ds41_index_score_d128_bf16", "index_score", "attn",
   "indexer score sum_h relu(q_h.k_j) w_h over a paged index cache, libref's roundings and order "
   "(> 48 rows: the dot on WMMA, its summation order the only change)",

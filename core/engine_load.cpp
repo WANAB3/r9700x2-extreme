@@ -1774,6 +1774,7 @@ int Engine::load_weights() {
         if (const char* e = std::getenv("RADIANCE_HEAT_MOVES"); e && *e) hp.moves_per_step = std::atoi(e);
         if (const char* e = std::getenv("RADIANCE_HEAT_LAYER_FLOOR"); e && *e) hp.layer_floor_frac = (float)std::atof(e);
         if (const char* e = std::getenv("RADIANCE_HEAT_ADMIT"); e && *e) hp.admit_heat = (float)std::atof(e);
+        if (const char* e = std::getenv("RADIANCE_HEAT_CREDIT_CAP"); e && *e) hp.credit_cap = (float)std::atof(e);
         RAD_TRY(r->heat.init(r->plan, hp));
 
         /* Every destination must lie inside the weights pool. A copy past its end targets memory

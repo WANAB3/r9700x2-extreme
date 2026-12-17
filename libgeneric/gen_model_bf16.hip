@@ -1222,6 +1222,10 @@ extern "C" int gen_rad_cast(const RadArgs* a, RadStream s) {
             if (rc != RAD_OK) return rc;
             return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
         }
+        if (x_ld_b == row_b && y_ld_b == row_b)
+            return hipMemcpyAsync(gen_wp(y), gen_p(x), (size_t)M * (size_t)row_b,
+                                  hipMemcpyDefault, (hipStream_t)s) == hipSuccess
+                       ? RAD_OK : RAD_E_DEVICE;
         return hipMemcpy2DAsync(gen_wp(y), (size_t)y_ld_b, gen_p(x), (size_t)x_ld_b,
                                 (size_t)row_b, (size_t)M, hipMemcpyDeviceToDevice,
                                 (hipStream_t)s) == hipSuccess ? RAD_OK : RAD_E_DEVICE;

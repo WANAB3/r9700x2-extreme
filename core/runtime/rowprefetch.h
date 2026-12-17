@@ -112,6 +112,8 @@ static const int     kRowAheadSample = 64;
 /* Whether every table page of kRowAheadSample rows spread evenly over ids [0, m) is resident
  * (mincore). False on the first page out, an id dtype it cannot read, or a failed mincore. */
 bool row_pages_resident(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t);
+bool row_pages_mostly_resident(const RowPrefetch& rp, const RadTensor& ids, int64_t m,
+                               const RadTensor* t, int min_pct);
 
 /* One helper thread that runs a read-ahead beside its kernel: start() hands it the ids and tables
  * and returns at once; finish(), called when the kernel has returned, stops the walk at the next

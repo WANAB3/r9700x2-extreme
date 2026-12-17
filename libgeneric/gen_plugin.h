@@ -328,6 +328,7 @@ int gen_rad_qk_norm_rope_gate_kv_store(const RadArgs* a, RadStream s);
 int gen_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* a, RadStream s);
 int gen_rad_rope_table(const RadArgs* a, RadStream s);
 int gen_rad_gemm_nt_f32(const RadArgs* a, RadStream s);
+int64_t gen_rad_gemm_nt_f32_scratch(const RadArgs* a);
 int gen_rad_swiglu_clamped(const RadArgs* a, RadStream s);
 int gen_rad_swiglu_step(const RadArgs* a, RadStream s);
 int gen_rad_swiglu_oss(const RadArgs* a, RadStream s);

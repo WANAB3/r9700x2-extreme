@@ -907,6 +907,7 @@ int r4d_shape_router_ernie_topk(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_moe_scatter_inv(const RadArgs*, RadStream);
 int r4d_shape_moe_scatter_inv(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_moe_gather_inv(const RadArgs*, RadStream);
+int r4d_rad_moe_gather_split2_inv(const RadArgs*, RadStream);
 int r4d_shape_moe_gather_inv(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_router_sigmoid_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
 /* The same row choosing the per-(token, pair) angles form when it serves (`rope_rows`). */

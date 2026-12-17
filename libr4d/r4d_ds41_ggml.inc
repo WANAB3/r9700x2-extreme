@@ -48,6 +48,36 @@ static const RadConstraint cDs41GgMoeTiled256[] = {
     C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
     C_IN("type", R4D_DS41_GG_T256), C_IN("dtype", "bf16"),
 };
+extern "C" int r4d_rad_gemm_nt_ggml_rope(const RadArgs*, RadStream);
+extern "C" int64_t r4d_rad_gemm_nt_ggml_rope_scratch(const RadArgs*);
+extern "C" int r4d_shape_gemm_nt_ggml_rope(const RadParam*, int, int, RadOpdDesc*);
+static const RadConstraint cDs41GgGemmRope[] = {
+    C_GE("M", 1), C_GE("N", 256), C_DIV("N", 256), C_GE("K", 64), C_DIV("K", 64),
+    C_IN("type", "q5_K q6_K q8_0"), C_IN("dtype", "bf16"),
+    C_GE("head_dim", 16), C_DIV("head_dim", 8), C_GE("rot", 8), C_DIV("rot", 8),
+    C_GE("off", 0), C_DIV("off", 8),
+};
+extern "C" int r4d_rad_gemm_nt_ggml_g4(const RadArgs*, RadStream);
+extern "C" int64_t r4d_rad_gemm_nt_ggml_g4_scratch(const RadArgs*);
+extern "C" int r4d_shape_gemm_nt_ggml_g4(const RadParam*, int, int, RadOpdDesc*);
+static const RadConstraint cDs41GgGemmG4[] = {
+    C_GE("M", 1), C_GE("N", 256), C_DIV("N", 256), C_GE("K", 64), C_DIV("K", 64),
+    C_IN("type", "q5_K q6_K q8_0"), C_IN("dtype", "bf16"),
+};
+extern "C" int r4d_rad_gemm_nt_ggml_swiglu(const RadArgs*, RadStream);
+extern "C" int64_t r4d_rad_gemm_nt_ggml_swiglu_scratch(const RadArgs*);
+extern "C" int r4d_shape_gemm_nt_ggml_swiglu(const RadParam*, int, int, RadOpdDesc*);
+static const RadConstraint cDs41GgGemmSwiglu[] = {
+    C_GE("M", 1), C_GE("N", 256), C_DIV("N", 256), C_GE("K", 64), C_DIV("K", 64),
+    C_IN("type", "q5_K q6_K q8_0"), C_IN("dtype", "bf16"),
+};
+extern "C" int r4d_rad_moe_gemm_ggml_swiglu(const RadArgs*, RadStream);
+extern "C" int r4d_shape_moe_gemm_ggml_swiglu(const RadParam*, int, int, RadOpdDesc*);
+static const RadConstraint cDs41GgMoeSwiglu256[] = {
+    C_GE("M", 1), C_GE("N", 256), C_DIV("N", 256), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token"),
+    C_IN("type", "iq1_s iq2_xxs"), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cDs41GgMoeTiled32[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
     C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_IN("a_order", "token sorted"),
@@ -105,12 +135,30 @@ static const RadConstraint cDs41GgEmbed32[] = {
   "any M, any N, K a multiple of 256", "bf16 a and y; q5_K, q6_K, iq2_xxs or iq1_s blocks (or the f32 "
   "logical form), f32 products and sum",
   RAD_DOMAIN_DEVICE, 30, ROW(cDs41GgTiled256), NOTUNE,
-  nullptr, nullptr, r4d_rad_gemm_nt_ggml_tiled, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml) },
+  nullptr, nullptr, r4d_rad_gemm_nt_ggml_tiled, r4d_rad_gemm_nt_ggml_tiled_scratch, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml) },
+{ "gemm_nt_ggml_rope_bf16", "gemm_nt_ggml_rope", "gemm",
+  "fused gemm_nt_ggml (128x256 BF16 WMMA over dequantised scratch strip) + forward GPT-J RoPE in epilogue",
+  "M >= 1, N a multiple of 256, K a multiple of 64; head_dim, rot, off multiples of 8",
+  "bf16 a and y; q5_K, q6_K or q8_0 weight, f32 cos_sin, i32 positions",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41GgGemmRope), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_nt_ggml_rope, r4d_rad_gemm_nt_ggml_rope_scratch, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml_rope) },
+{ "gemm_nt_ggml_g4_bf16", "gemm_nt_ggml_g4", "gemm",
+  "batched 4-group block-diagonal gemm_nt_ggml (128x256 BF16 WMMA over dequantised scratch)",
+  "M >= 1, N a multiple of 256, K a multiple of 64",
+  "bf16 a [M, 4*K] and y [M, 4*N]; four q5_K, q6_K or q8_0 weights [N, K]",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41GgGemmG4), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_nt_ggml_g4, r4d_rad_gemm_nt_ggml_g4_scratch, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml_g4) },
+{ "gemm_nt_ggml_swiglu_bf16", "gemm_nt_ggml_swiglu", "gemm",
+  "fused gemm_nt_ggml gate_up (128x256 BF16 WMMA) + asymmetrically clamped SwiGLU in epilogue",
+  "M >= 1, N a multiple of 256, K a multiple of 64",
+  "bf16 a [M, K] and y [M, N/2]; q5_K, q6_K or q8_0 weight [N, K]",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41GgGemmSwiglu), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_nt_ggml_swiglu, r4d_rad_gemm_nt_ggml_swiglu_scratch, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml_swiglu) },
 { "gemm_nt_ggml_qk32_tiled", "gemm_nt_ggml", "gemm",
   "gemm_nt_ggml_qk256_tiled over the 32-value block types", "any M, any N, K a multiple of 32",
   "bf16 a and y; q8_0 or iq4_nl blocks (or the f32 logical form)",
   RAD_DOMAIN_DEVICE, 30, ROW(cDs41GgTiled32), NOTUNE,
-  nullptr, nullptr, r4d_rad_gemm_nt_ggml_tiled, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml) },
+  nullptr, nullptr, r4d_rad_gemm_nt_ggml_tiled, r4d_rad_gemm_nt_ggml_tiled_scratch, R4D_DS41_GG_HOOKS(r4d_shape_gemm_nt_ggml) },
 
 { "moe_gemm_ggml_qk256_gemv", "moe_gemm_ggml", "moe",
   "the grouped GEMM over llama.cpp-block experts, each live expert's weight streamed once: a block "
@@ -134,6 +182,12 @@ static const RadConstraint cDs41GgEmbed32[] = {
   "iq1_s experts (or the f32 logical form), i32 routing",
   RAD_DOMAIN_DEVICE, 30, ROW(cDs41GgMoeTiled256), NOTUNE,
   nullptr, nullptr, r4d_rad_moe_gemm_ggml_tiled, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml) },
+{ "moe_gemm_ggml_swiglu_qk256", "moe_gemm_ggml_swiglu", "moe",
+  "fused moe_gemm_ggml gate_up + asymmetrically clamped SwiGLU (IQ1_S / IQ2_XXS prefill WMMA)",
+  "M >= 1, N a multiple of 256, K a multiple of 256, up to 1024 experts, a_order token",
+  "bf16 a and y [M*top_k, N/2]; iq1_s or iq2_xxs experts, i32 routing",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41GgMoeSwiglu256), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_gemm_ggml_swiglu, nullptr, R4D_DS41_GG_HOOKS(r4d_shape_moe_gemm_ggml_swiglu) },
 { "moe_gemm_ggml_qk32_tiled", "moe_gemm_ggml", "moe",
   "moe_gemm_ggml_qk256_tiled over the 32-value block types",
   "any M, any N, K a multiple of 32, up to 1024 experts",

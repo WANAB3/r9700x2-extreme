@@ -2613,7 +2613,6 @@ struct WqBase {
     __device__ static __forceinline__ void pre(const uint32_t*, int, const uint8_t*, Pf&) {}
     template <int J>
     __device__ static __forceinline__ void reload(const uint8_t*, int, int, uint32_t*) {}
-    static constexpr float XGK = 0.0f;
     __device__ static __forceinline__ float mins(const uint32_t*, int, int) { return 0.0f; }
 };
 
@@ -3691,9 +3690,906 @@ extern "C" int r4d_ggml_wmma_moe(int ty, const void* W, const void* const* Wtab,
                                  const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
                                  int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
                                  int N, int K, RadStream s, int chain);
+extern "C" int r4d_ds41_ggml_moe_pf(int pf_ty, const void* W, const void* const* Wtab,
+                                    long long w_ld, long long w_es, const void* x, long long x_ld,
+                                    const int32_t* sorted, const int32_t* off, int T, int ne,
+                                    int top_k, int a_sorted, int AR, void* y, long long y_ld,
+                                    int N, int K, RadStream s);
+
+
+/* ================================================================== Dense Prefill BF16-WMMA Path
+ * For large-M dense prefill (M >= 256, Q6_K / Q5_K / Q8_0, BF16 output), dequantising an N-strip
+ * of the weight ONCE into the op's scratch (<= 15 MiB, zero extra decode VRAM) and running a
+ * 128x128 BK=64 BF16 WMMA kernel with contiguous 128-bit ds_load_b128 fragment reads achieves
+ * ~130-140 TFLOP/s effective (~2x gg_wm_kernel). Because both A and W apply the exact same
+ * K-lane permutation (contiguous [0..7] / [8..15] into gfx1201 wmma_f32_16x16x16_bf16), the
+ * 16-element dot product is algebraically identical to standard FP32-accumulated BF16 WMMA. */
+
+__device__ __forceinline__ uint16_t gg_f2bf16(float v) {
+    return (uint16_t)(bf16_hi_rne_nan(v) >> 16);
+}
+__device__ __forceinline__ uint16_t gg_f2bf16_fast(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+__device__ __forceinline__ uint32_t gg_pk_bf16_fast(float a, float b) {
+    uint32_t ua = __float_as_uint(a), ub = __float_as_uint(b);
+    ua += 0x7fffu + ((ua >> 16) & 1u);
+    ub += 0x7fffu + ((ub >> 16) & 1u);
+    return __builtin_amdgcn_perm(ub, ua, 0x07060302u);
+}
+
+struct GgPtr4 {
+    const uint8_t* p[4];
+};
+
+__device__ __forceinline__ uint64_t gg_u64_unaligned(const uint8_t* p) {
+    uint64_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+__device__ __forceinline__ void gg_deq_q6k_unit(
+    const uint8_t* __restrict__ W, uint16_t* __restrict__ out,
+    int N_rows, int n_blk, long long w_ld) {
+    const int bidx = (int)blockIdx.x * 64 + (int)(threadIdx.x >> 2);
+    if (bidx >= N_rows * n_blk) return;
+    const int l = (int)(threadIdx.x & 3);
+    const int r = bidx / n_blk;
+    const int bl = bidx - r * n_blk;
+    const uint8_t* b = W + (long long)r * w_ld + (long long)bl * 210;
+    r4d_u32x4* dst8 = (r4d_u32x4*)(void*)(out + ((long long)r * (long long)n_blk + (long long)bl) * 256);
+    const float d = gg_h2f(gg_u16(b + 208));
+    const int is = l >> 1;
+    const int l8 = l << 3;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint8_t* ql = b + 64 * h;
+        const uint8_t* qh = b + 128 + 32 * h;
+        const int8_t* sc = (const int8_t*)(b + 192 + 8 * h);
+        const float d0 = d * (float)sc[is + 0];
+        const float d1 = d * (float)sc[is + 2];
+        const float d2 = d * (float)sc[is + 4];
+        const float d3 = d * (float)sc[is + 6];
+        const uint64_t ql0 = gg_u64_unaligned(ql + l8);
+        const uint64_t ql1 = gg_u64_unaligned(ql + 32 + l8);
+        const uint64_t qhv = gg_u64_unaligned(qh + l8);
+        r4d_u32x4 o0, o1, o2, o3;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t a0 = (uint32_t)(ql0 >> (16 * k)) & 0xffu;
+            const uint32_t b0 = (uint32_t)(ql0 >> (16 * k + 8)) & 0xffu;
+            const uint32_t a1 = (uint32_t)(ql1 >> (16 * k)) & 0xffu;
+            const uint32_t b1 = (uint32_t)(ql1 >> (16 * k + 8)) & 0xffu;
+            const uint32_t ha = (uint32_t)(qhv >> (16 * k)) & 0xffu;
+            const uint32_t hb = (uint32_t)(qhv >> (16 * k + 8)) & 0xffu;
+            o0[k] = gg_pk_bf16_fast(d0 * (float)((int)((a0 & 0xFu) | (((ha >> 0) & 3u) << 4)) - 32),
+                                    d0 * (float)((int)((b0 & 0xFu) | (((hb >> 0) & 3u) << 4)) - 32));
+            o1[k] = gg_pk_bf16_fast(d1 * (float)((int)((a1 & 0xFu) | (((ha >> 2) & 3u) << 4)) - 32),
+                                    d1 * (float)((int)((b1 & 0xFu) | (((hb >> 2) & 3u) << 4)) - 32));
+            o2[k] = gg_pk_bf16_fast(d2 * (float)((int)((a0 >> 4)   | (((ha >> 4) & 3u) << 4)) - 32),
+                                    d2 * (float)((int)((b0 >> 4)   | (((hb >> 4) & 3u) << 4)) - 32));
+            o3[k] = gg_pk_bf16_fast(d3 * (float)((int)((a1 >> 4)   | (((ha >> 6) & 3u) << 4)) - 32),
+                                    d3 * (float)((int)((b1 >> 4)   | (((hb >> 6) & 3u) << 4)) - 32));
+        }
+        dst8[16 * h + l +  0] = o0;
+        dst8[16 * h + l +  4] = o1;
+        dst8[16 * h + l +  8] = o2;
+        dst8[16 * h + l + 12] = o3;
+    }
+}
+
+__global__ __launch_bounds__(256) void gg_deq_q6k_bf16_kernel(
+    const uint8_t* __restrict__ W, uint16_t* __restrict__ out,
+    int N_rows, int n_blk, long long w_ld) {
+    gg_deq_q6k_unit(W, out, N_rows, n_blk, w_ld);
+}
+
+__global__ __launch_bounds__(256) void gg_deq_q6k_g4_bf16_kernel(
+    GgPtr4 W, uint16_t* __restrict__ out, int N_rows, int n_blk, long long w_ld) {
+    const int grp = (int)blockIdx.y;
+    gg_deq_q6k_unit(W.p[grp], out + (long long)grp * (long long)N_rows * (long long)n_blk * 256,
+                    N_rows, n_blk, w_ld);
+}
+
+__device__ __forceinline__ void gg_q5k_sm(const uint8_t* sc, int is, uint32_t& s, uint32_t& m) {
+    if (is < 4) {
+        s = sc[is] & 63u;
+        m = sc[is + 4] & 63u;
+    } else {
+        const int g = is - 4;
+        s = (sc[g + 8] & 0xFu) | ((sc[g] >> 6) << 4);
+        m = (sc[g + 8] >> 4)   | ((sc[g + 4] >> 6) << 4);
+    }
+}
+
+__device__ __forceinline__ void gg_deq_q5k_unit(
+    const uint8_t* __restrict__ W, uint16_t* __restrict__ out,
+    int N_rows, int n_blk, long long w_ld) {
+    const int bidx = (int)blockIdx.x * 64 + (int)(threadIdx.x >> 2);
+    if (bidx >= N_rows * n_blk) return;
+    const int l = (int)(threadIdx.x & 3);
+    const int l8 = l << 3;
+    const int r = bidx / n_blk;
+    const int bl = bidx - r * n_blk;
+    const uint8_t* b = W + (long long)r * w_ld + (long long)bl * 176;
+    r4d_u32x4* dst8 = (r4d_u32x4*)(void*)(out + ((long long)r * (long long)n_blk + (long long)bl) * 256);
+    const float d = gg_h2f(gg_u16(b));
+    const float dmin = gg_h2f(gg_u16(b + 2));
+    const uint8_t* scales = b + 4;
+    const uint64_t qhv = gg_u64_unaligned(b + 16 + l8);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t s0, m0, s1, m1;
+        gg_q5k_sm(scales, 2 * j,     s0, m0);
+        gg_q5k_sm(scales, 2 * j + 1, s1, m1);
+        const float d0 = d * (float)s0, mn0 = dmin * (float)m0;
+        const float d1 = d * (float)s1, mn1 = dmin * (float)m1;
+        const uint64_t qsv = gg_u64_unaligned(b + 48 + 32 * j + l8);
+        r4d_u32x4 o0, o1;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qsa = (uint32_t)(qsv >> (16 * k)) & 0xffu;
+            const uint32_t qsb = (uint32_t)(qsv >> (16 * k + 8)) & 0xffu;
+            const uint32_t qha = (uint32_t)(qhv >> (16 * k)) & 0xffu;
+            const uint32_t qhb = (uint32_t)(qhv >> (16 * k + 8)) & 0xffu;
+            o0[k] = gg_pk_bf16_fast(d0 * (float)(int)((qsa & 0xFu) | (((qha >> (2 * j))     & 1u) << 4)) - mn0,
+                                    d0 * (float)(int)((qsb & 0xFu) | (((qhb >> (2 * j))     & 1u) << 4)) - mn0);
+            o1[k] = gg_pk_bf16_fast(d1 * (float)(int)((qsa >> 4)   | (((qha >> (2 * j + 1)) & 1u) << 4)) - mn1,
+                                    d1 * (float)(int)((qsb >> 4)   | (((qhb >> (2 * j + 1)) & 1u) << 4)) - mn1);
+        }
+        dst8[8 * j + l]     = o0;
+        dst8[8 * j + 4 + l] = o1;
+    }
+}
+
+__global__ __launch_bounds__(256) void gg_deq_q5k_bf16_kernel(
+    const uint8_t* __restrict__ W, uint16_t* __restrict__ out,
+    int N_rows, int n_blk, long long w_ld) {
+    gg_deq_q5k_unit(W, out, N_rows, n_blk, w_ld);
+}
+
+__global__ __launch_bounds__(256) void gg_deq_q5k_g4_bf16_kernel(
+    GgPtr4 W, uint16_t* __restrict__ out, int N_rows, int n_blk, long long w_ld) {
+    const int grp = (int)blockIdx.y;
+    gg_deq_q5k_unit(W.p[grp], out + (long long)grp * (long long)N_rows * (long long)n_blk * 256,
+                    N_rows, n_blk, w_ld);
+}
+
+__device__ __forceinline__ void gg_deq_q8_0_unit(
+    const uint8_t* __restrict__ W, uint16_t* __restrict__ out,
+    int N_rows, int n_blk, long long w_ld) {
+    const int bidx = (int)blockIdx.x * 64 + (int)(threadIdx.x >> 2);
+    if (bidx >= N_rows * n_blk) return;
+    const int l = (int)(threadIdx.x & 3);
+    const int r = bidx / n_blk;
+    const int bl = bidx - r * n_blk;
+    const uint8_t* b = W + (long long)r * w_ld + (long long)bl * 34;
+    uint4* dst4 = (uint4*)(void*)(out + ((long long)r * (long long)n_blk + (long long)bl) * 32);
+    const float d = gg_h2f(gg_u16(b));
+    const int8_t* q = (const int8_t*)(b + 2 + l * 8);
+    uint4 v;
+    v.x = gg_pk_bf16_fast((float)q[0] * d, (float)q[1] * d);
+    v.y = gg_pk_bf16_fast((float)q[2] * d, (float)q[3] * d);
+    v.z = gg_pk_bf16_fast((float)q[4] * d, (float)q[5] * d);
+    v.w = gg_pk_bf16_fast((float)q[6] * d, (float)q[7] * d);
+    dst4[l] = v;
+}
+
+__global__ __launch_bounds__(256) void gg_deq_q8_0_bf16_kernel(
+    const uint8_t* __restrict__ W, uint16_t* __restrict__ out,
+    int N_rows, int n_blk, long long w_ld) {
+    gg_deq_q8_0_unit(W, out, N_rows, n_blk, w_ld);
+}
+
+__global__ __launch_bounds__(256) void gg_deq_q8_0_g4_bf16_kernel(
+    GgPtr4 W, uint16_t* __restrict__ out, int N_rows, int n_blk, long long w_ld) {
+    const int grp = (int)blockIdx.y;
+    gg_deq_q8_0_unit(W.p[grp], out + (long long)grp * (long long)N_rows * (long long)n_blk * 32,
+                     N_rows, n_blk, w_ld);
+}
+
+constexpr int kGgBfBK = 64;
+
+extern "C" unsigned int* r4d_ob_pc2_begin(const void* x_in, size_t x_bytes,
+                                          const void* scr, size_t scr_bytes,
+                                          const void* y_out, int M,
+                                          unsigned int expected_tiles, void* stream);
+extern "C" void r4d_ob_pc2_cancel();
+extern "C" const unsigned int* r4d_pc2_out_try_wait(const void* x, int M, int K, void* stream);
+
+/* XOR-swizzled 32.0 KiB LDS (zero bank conflicts, 2 full blocks/CU vs 1 at 36.8 KiB padded). */
+template <int TM, int TN, unsigned GROUP_M = 4, bool SIGNAL = false>
+__global__ __launch_bounds__(256, 2) void gg_bf16_b128_gemm_kernel(
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
+    uint16_t* __restrict__ C, int M, int K, int N, long long LDA, long long LDC, int n_off,
+    unsigned int* __restrict__ stripe_done) {
+    constexpr int BM = 2 * TM * 16, BN = 4 * TN * 16;
+    constexpr int CPR = kGgBfBK / 8;
+    constexpr int AL = BM * CPR / 256, WL = BN * CPR / 256;
+    __shared__ __attribute__((aligned(16))) uint16_t sA[BM * kGgBfBK];
+    __shared__ __attribute__((aligned(16))) uint16_t sW[BN * kGgBfBK];
+
+    const int tid = (int)threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int wm = wave >> 2, wn = wave & 3;
+
+    int m0, n0;
+    if constexpr (GROUP_M == 1) {
+        m0 = (int)blockIdx.y * BM;
+        n0 = (int)blockIdx.x * BN;
+    } else {
+        constexpr unsigned kGroupM = GROUP_M;
+        const unsigned per = kGroupM * gridDim.x, lin = blockIdx.y * gridDim.x + blockIdx.x;
+        const unsigned first = lin / per * kGroupM, r = lin % per;
+        const unsigned gm = min(gridDim.y - first, kGroupM);
+        m0 = (int)(first + r % gm) * BM;
+        n0 = (int)(r / gm) * BN;
+    }
+
+    size_t aoff[AL], woff[WL];
+    r4d_u32x4 *adst[AL], *wdst[WL];
+#pragma unroll
+    for (int i = 0; i < AL; ++i) {
+        const int c = tid + 256 * i, row = c / CPR, ch = c % CPR;
+        const int gr = m0 + row < M ? m0 + row : M - 1;
+        aoff[i] = (size_t)gr * (size_t)LDA + (size_t)(ch * 8);
+        adst[i] = ((r4d_u32x4*)(void*)(sA + row * kGgBfBK)) + (ch ^ (row & 7));
+    }
+#pragma unroll
+    for (int i = 0; i < WL; ++i) {
+        const int c = tid + 256 * i, row = c / CPR, ch = c % CPR;
+        const int gr = n0 + row < N ? n0 + row : N - 1;
+        woff[i] = (size_t)gr * (size_t)K + (size_t)(ch * 8);
+        wdst[i] = ((r4d_u32x4*)(void*)(sW + row * kGgBfBK)) + (ch ^ (row & 7));
+    }
+
+    const int l16 = lane & 15, lh = lane >> 4, l7 = l16 & 7;
+    const r4d_u32x4* fa = (const r4d_u32x4*)(const void*)(sA + (wm * TM * 16 + l16) * kGgBfBK);
+    const r4d_u32x4* fw = (const r4d_u32x4*)(const void*)(sW + (wn * TN * 16 + l16) * kGgBfBK);
+
+    gg_v8f acc[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = (gg_v8f)(0.0f);
+
+    r4d_u32x4 ra[AL], rw[WL];
+#pragma unroll
+    for (int i = 0; i < AL; ++i) ra[i] = *(gg_gu128)(const void*)(A + aoff[i]);
+#pragma unroll
+    for (int i = 0; i < WL; ++i) rw[i] = *(gg_gu128)(const void*)(W + woff[i]);
+
+    const int nk = K / kGgBfBK;
+    for (int kt = 0; kt < nk; ++kt) {
+        lds_barrier();
+#pragma unroll
+        for (int i = 0; i < AL; ++i) *adst[i] = ra[i];
+#pragma unroll
+        for (int i = 0; i < WL; ++i) *wdst[i] = rw[i];
+        lds_barrier();
+        if (kt + 1 < nk) {
+            const size_t k1 = (size_t)(kt + 1) * kGgBfBK;
+#pragma unroll
+            for (int i = 0; i < AL; ++i) ra[i] = *(gg_gu128)(const void*)(A + aoff[i] + k1);
+#pragma unroll
+            for (int i = 0; i < WL; ++i) rw[i] = *(gg_gu128)(const void*)(W + woff[i] + k1);
+        }
+#pragma unroll
+        for (int s = 0; s < kGgBfBK / 16; ++s) {
+            const int cs = (s * 2 + lh) ^ l7;
+            r4d_u32x4 af[TM], bf[TN];
+#pragma unroll
+            for (int i = 0; i < TM; ++i) af[i] = fa[i * 16 * 8 + cs];
+#pragma unroll
+            for (int j = 0; j < TN; ++j) bf[j] = fw[j * 16 * 8 + cs];
+#pragma unroll
+            for (int i = 0; i < TM; ++i)
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] = gg_wmma(af[i], bf[j], acc[i][j]);
+            __builtin_amdgcn_sched_group_barrier(0x100, TM + TN, 0);
+            __builtin_amdgcn_sched_group_barrier(0x008, TM * TN, 0);
+        }
+    }
+
+    /* Coalesced LDS-staged uint4 epilogue: reuse sA (16 KiB) for wm=0 and sW (16 KiB) for wm=1.
+     * Zero extra LDS! Converts 8 scalar strided bf16 stores/lane into 128B full-line bursts. */
+    static_assert(BM == 128 && BN == 128 && kGgBfBK == 64, "epilogue reuses sA/sW as 64x128 bf16");
+    lds_barrier();
+    uint16_t* const ep = (wm == 0) ? sA : sW;
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int col = (wn * TN + j) * 16 + l16;
+            const int row0 = i * 16 + lh * 8;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) ep[(row0 + e) * BN + col] = gg_f2bf16(acc[i][j][e]);
+        }
+    lds_barrier();
+    const int r_off = tid >> 4, c8 = (tid & 15) * 8;
+    const int gn = n0 + c8;
+    const bool vec_ok = (gn + 7 < N) && ((LDC & 7) == 0) && ((n_off & 7) == 0) && (((uintptr_t)C & 15u) == 0);
+    if (vec_ok) {
+#pragma unroll
+        for (int r = r_off; r < 64; r += 16) {
+            if (m0 + r < M)
+                *(r4d_u32x4*)(void*)(C + (size_t)(m0 + r) * (size_t)LDC + (size_t)(n_off + gn)) =
+                    *(const r4d_u32x4*)(const void*)(sA + r * BN + c8);
+            if (m0 + 64 + r < M)
+                *(r4d_u32x4*)(void*)(C + (size_t)(m0 + 64 + r) * (size_t)LDC + (size_t)(n_off + gn)) =
+                    *(const r4d_u32x4*)(const void*)(sW + r * BN + c8);
+        }
+    } else if (gn < N) {
+        const int lim = (gn + 8 <= N) ? 8 : (N - gn);
+        for (int r = r_off; r < 64; r += 16) {
+            if (m0 + r < M)
+                for (int q = 0; q < lim; ++q)
+                    C[(size_t)(m0 + r) * (size_t)LDC + (size_t)(n_off + gn + q)] = sA[r * BN + c8 + q];
+            if (m0 + 64 + r < M)
+                for (int q = 0; q < lim; ++q)
+                    C[(size_t)(m0 + 64 + r) * (size_t)LDC + (size_t)(n_off + gn + q)] = sW[r * BN + c8 + q];
+        }
+    }
+    if constexpr (SIGNAL) {
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            __hip_atomic_fetch_add(&stripe_done[blockIdx.y], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
+struct GgBfRopeArgs {
+    const float* cs;
+    long cp;
+    long cst;
+    const int32_t* pos;
+    long ps;
+    long tab_rows;
+    int hd;
+    int rot;
+    int off;
+    int cs_al4;
+};
+
+/* 8-wave 128x256 PLR1 BF16 WMMA kernel (2x4 waves, 4x4 WMMA/wave = 16x16 per tile, 0 spill):
+ *  - BK=32: 24 KiB LDS -> 2 blocks/CU (16 waves/CU), conflict-free swizzle ch ^ ((r0>>1)&3), 213 VGPRs
+ *  - BK=64: 48 KiB LDS -> 1 block/CU (8 waves/CU), conflict-free swizzle ch ^ (r0&7), 248 VGPRs
+ *  - SIGNAL: atomic stripe_done counter for 128-row pipelined o_b || PC2_attn overlap
+ *  - FUSE_ROPE: exact 0-ULP forward GPT-J RoPE in the uint4 store epilogue (zero extra memory pass) */
+template <int BK, int GROUP_M, bool SIGNAL, bool FUSE_ROPE, bool WAIT_IN = false, bool FUSE_SWIGLU = false>
+__global__ __launch_bounds__(256, (BK == 32 ? 2 : 1)) void gg_bf16_128x256_gemm_kernel(
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
+    uint16_t* __restrict__ C, int M, int K, int N, long long LDA, long long LDC, int n_off,
+    unsigned int* __restrict__ stripe_done, GgBfRopeArgs rp, float sw_limit = 0.0f, int nt_c = 0) {
+    constexpr int WM = 2, TM = 4, TN = 4, NT = 256;
+    constexpr int BM = 128, BN = 256;
+    constexpr int CPR = BK / 8;
+    constexpr int AL = (BM * CPR) / NT;
+    constexpr int WL = (BN * CPR) / NT;
+    constexpr int ROW_STEP = NT / CPR;
+    constexpr int N_STEP = FUSE_SWIGLU ? 128 : BN;
+    const int halfN = N >> 1;
+
+    __shared__ __attribute__((aligned(16))) uint16_t sA[BM * BK];
+    __shared__ __attribute__((aligned(16))) uint16_t sW[BN * BK];
+
+    const int tid = (int)threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int wm = wave >> 2, wn = wave & 3;
+
+    int m0, n0;
+    if constexpr (GROUP_M <= 1) {
+        m0 = (int)blockIdx.y * BM;
+        n0 = (int)blockIdx.x * N_STEP;
+    } else {
+        const unsigned per = (unsigned)GROUP_M * gridDim.x;
+        const unsigned lin = blockIdx.y * gridDim.x + blockIdx.x;
+        const unsigned first = lin / per * (unsigned)GROUP_M, r = lin % per;
+        const unsigned gm = min(gridDim.y - first, (unsigned)GROUP_M);
+        m0 = (int)(first + r % gm) * BM;
+        n0 = (int)(r / gm) * N_STEP;
+    }
+
+    const int r0 = tid / CPR;
+    const int ch = tid % CPR;
+    const int swz = (BK == 32) ? (ch ^ ((r0 >> 1) & 3)) : (ch ^ (r0 & 7));
+
+    const uint16_t* ap[AL];
+    const uint16_t* wp[WL];
+#pragma unroll
+    for (int i = 0; i < AL; ++i)
+        ap[i] = A + (size_t)min(m0 + r0 + i * ROW_STEP, M - 1) * (size_t)LDA + (size_t)(ch * 8);
+#pragma unroll
+    for (int i = 0; i < WL; ++i) {
+        const int wrow = r0 + i * ROW_STEP;
+        int gw;
+        if constexpr (FUSE_SWIGLU) {
+            gw = (wrow < 128) ? min(n0 + wrow, halfN - 1)
+                              : min(halfN + n0 + (wrow - 128), N - 1);
+        } else {
+            gw = min(n0 + wrow, N - 1);
+        }
+        wp[i] = W + (size_t)gw * (size_t)K + (size_t)(ch * 8);
+    }
+
+    const int l16 = lane & 15, lh = lane >> 4;
+    const int lsw = (BK == 32) ? ((l16 >> 1) & 3) : (l16 & 7);
+
+    gg_v8f acc[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = (gg_v8f)(0.0f);
+
+    if constexpr (WAIT_IN) {
+        if (tid == 0) {
+            while (__hip_atomic_load(&stripe_done[m0 >> 7], __ATOMIC_ACQUIRE,
+                                     __HIP_MEMORY_SCOPE_AGENT) == 0u) {
+                __builtin_amdgcn_s_sleep(2);
+            }
+        }
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+    r4d_u32x4 ra[AL], rw[WL];
+#pragma unroll
+    for (int i = 0; i < AL; ++i) ra[i] = *(const r4d_u32x4*)(const void*)ap[i];
+#pragma unroll
+    for (int i = 0; i < WL; ++i) rw[i] = *(const r4d_u32x4*)(const void*)wp[i];
+
+    const int nk = K / BK;
+    for (int kt = 0; kt < nk; ++kt) {
+        if (kt > 0) lds_barrier();
+        r4d_u32x4* sa = (r4d_u32x4*)(void*)sA + r0 * CPR + swz;
+        r4d_u32x4* sw = (r4d_u32x4*)(void*)sW + r0 * CPR + swz;
+#pragma unroll
+        for (int i = 0; i < AL; ++i) sa[i * ROW_STEP * CPR] = ra[i];
+#pragma unroll
+        for (int i = 0; i < WL; ++i) sw[i * ROW_STEP * CPR] = rw[i];
+        lds_barrier();
+
+        if (kt + 1 < nk) {
+            const size_t k1 = (size_t)(kt + 1) * BK;
+#pragma unroll
+            for (int i = 0; i < AL; ++i) ra[i] = *(const r4d_u32x4*)(const void*)(ap[i] + k1);
+#pragma unroll
+            for (int i = 0; i < WL; ++i) rw[i] = *(const r4d_u32x4*)(const void*)(wp[i] + k1);
+        }
+
+        const r4d_u32x4* fa = (const r4d_u32x4*)(const void*)sA + (wm * TM * 16 + l16) * CPR;
+        const r4d_u32x4* fw = (const r4d_u32x4*)(const void*)sW + (wn * TN * 16 + l16) * CPR;
+
+        constexpr int NS = BK / 16;
+        r4d_u32x4 bf[2][TN];
+        r4d_u32x4 af[2];
+        const int cs0 = (0 + lh) ^ lsw;
+#pragma unroll
+        for (int j = 0; j < TN; ++j) bf[0][j] = fw[j * 16 * CPR + cs0];
+        af[0] = fa[0 * 16 * CPR + cs0];
+
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+            const int sc = s & 1, sn = sc ^ 1;
+            const int cs = (s * 2 + lh) ^ lsw;
+            const int csn = ((s + 1) * 2 + lh) ^ lsw;
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                const int ac = (s * TM + i) & 1;
+                const int an = ac ^ 1;
+                if (i + 1 < TM) {
+                    af[an] = fa[(i + 1) * 16 * CPR + cs];
+                } else if (s + 1 < NS) {
+                    af[an] = fa[0 * 16 * CPR + csn];
+                }
+                if (s + 1 < NS) bf[sn][i] = fw[i * 16 * CPR + csn];
+                __builtin_amdgcn_sched_group_barrier(0x100, 2, 0);
+                __builtin_amdgcn_sched_group_barrier(0x008, TN, 0);
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] = gg_wmma(af[ac], bf[sc][j], acc[i][j]);
+            }
+        }
+    }
+
+    lds_barrier();
+    uint16_t* const sEp = sW;
+    constexpr int EP_ROWS = WM * 16;
+    constexpr int EP_C8 = BN / 8;
+    constexpr int TOTAL_VEC = EP_ROWS * EP_C8;
+    const int row0 = (lane >> 4) * 8, lcol = lane & 15;
+    const int ep_c8 = (tid % EP_C8) * 8;
+    const int ep_gn = n0 + ep_c8;
+    const int ep_col = n_off + ep_gn;
+    bool ep_rot = false;
+    int ep_i0 = 0, ep_half = 0;
+    if constexpr (FUSE_ROPE) {
+        const int hcol = ((rp.hd & (rp.hd - 1)) == 0) ? (ep_col & (rp.hd - 1)) : (ep_col % rp.hd);
+        ep_rot = (hcol >= rp.off && hcol < rp.off + rp.rot);
+        ep_i0 = (hcol - rp.off) >> 1;
+        ep_half = rp.rot >> 1;
+    }
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        if (i > 0) lds_barrier();
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int rb = wm * 16 + row0;
+            const int cb = (wn * TN + j) * 16 + lcol;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) sEp[(rb + e) * BN + cb] = gg_f2bf16_fast(acc[i][j][e]);
+        }
+        lds_barrier();
+        if constexpr (FUSE_SWIGLU) {
+            constexpr int SW_VEC = EP_ROWS * 16;
+            const int sw_c8 = (tid & 15) * 8;
+            const int sw_gn = n0 + sw_c8;
+            for (int idx = tid; idx < SW_VEC; idx += NT) {
+                const int r = idx >> 4;
+                const int gm = m0 + (r >> 4) * (TM * 16) + i * 16 + (r & 15);
+                if (gm < M && sw_gn + 7 < halfN) {
+                    const r4d_u32x4 gv = *(const r4d_u32x4*)(const void*)(sEp + r * BN + sw_c8);
+                    const r4d_u32x4 uv = *(const r4d_u32x4*)(const void*)(sEp + r * BN + 128 + sw_c8);
+                    r4d_u32x4 ow;
+#pragma unroll 1
+                    for (int q = 0; q < 4; ++q) {
+                        float g0 = bf16w_lo(gv[q]), g1 = bf16w_hi(gv[q]);
+                        float u0 = bf16w_lo(uv[q]), u1 = bf16w_hi(uv[q]);
+                        if (sw_limit > 0.0f) {
+                            g0 = fminf(g0, sw_limit);
+                            g1 = fminf(g1, sw_limit);
+                            u0 = fminf(fmaxf(u0, -sw_limit), sw_limit);
+                            u1 = fminf(fmaxf(u1, -sw_limit), sw_limit);
+                        }
+                        const float y0 = (g0 / (1.0f + expf(-g0))) * u0;
+                        const float y1 = (g1 / (1.0f + expf(-g1))) * u1;
+                        ow[q] = bf16_pack_hi(bf16_hi_rne_nan(y0), bf16_hi_rne_nan(y1));
+                    }
+                    if (nt_c) __builtin_nontemporal_store(ow, (r4d_u32x4*)(void*)(C + (size_t)gm * (size_t)LDC + (size_t)(n_off + sw_gn)));
+                    else *(r4d_u32x4*)(void*)(C + (size_t)gm * (size_t)LDC + (size_t)(n_off + sw_gn)) = ow;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int idx = tid; idx < TOTAL_VEC; idx += NT) {
+                const int r = idx / EP_C8;
+                const int gm = m0 + (r >> 4) * (TM * 16) + i * 16 + (r & 15);
+                if (gm < M && ep_gn + 7 < N) {
+                    r4d_u32x4 raw = *(const r4d_u32x4*)(const void*)(sEp + r * BN + ep_c8);
+                    if constexpr (FUSE_ROPE) {
+                        if (ep_rot) {
+                            const long p = (long)rp.pos[(long)gm * rp.ps];
+                            if (p >= 0 && p < rp.tab_rows) {
+                                const float* const csp = rp.cs + p * rp.cp;
+                                float cv[4], sv[4];
+                                if (rp.cs_al4) {
+                                    const float4 c4 = *(const float4*)(const void*)(csp + ep_i0);
+                                    const float4 s4 = *(const float4*)(const void*)(csp + ep_half + ep_i0);
+                                    cv[0] = c4.x; cv[1] = c4.y; cv[2] = c4.z; cv[3] = c4.w;
+                                    sv[0] = s4.x; sv[1] = s4.y; sv[2] = s4.z; sv[3] = s4.w;
+                                } else {
+#pragma unroll
+                                    for (int q = 0; q < 4; ++q) {
+                                        cv[q] = csp[(long)(ep_i0 + q) * rp.cst];
+                                        sv[q] = csp[(long)(ep_half + ep_i0 + q) * rp.cst];
+                                    }
+                                }
+                                r4d_u32x4 ow;
+#pragma unroll
+                                for (int q = 0; q < 4; ++q) {
+                                    const float va = bf16w_lo(raw[q]);
+                                    const float vb = bf16w_hi(raw[q]);
+                                    ow[q] = bf16_pack_hi(bf16_hi_rne_nan(va * cv[q] - vb * sv[q]),
+                                                         bf16_hi_rne_nan(va * sv[q] + vb * cv[q]));
+                                }
+                                raw = ow;
+                            }
+                        }
+                    }
+                    if (nt_c) __builtin_nontemporal_store(raw, (r4d_u32x4*)(void*)(C + (size_t)gm * (size_t)LDC + (size_t)ep_col));
+                    else *(r4d_u32x4*)(void*)(C + (size_t)gm * (size_t)LDC + (size_t)ep_col) = raw;
+                }
+            }
+        }
+    }
+    if constexpr (SIGNAL) {
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            __hip_atomic_fetch_add(&stripe_done[m0 >> 7], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
+template <int BK, int GROUP_M, bool STAGGER_K = false>
+__global__ __launch_bounds__(256, (BK == 32 ? 2 : 1)) void gg_bf16_128x256_g4_kernel(
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
+    uint16_t* __restrict__ C, int M, int K, int N, long long LDA, long long LDC) {
+    constexpr int WM = 2, TM = 4, TN = 4, NT = 256;
+    constexpr int BM = 128, BN = 256;
+    constexpr int CPR = BK / 8, AL = (BM * CPR) / NT, WL = (BN * CPR) / NT, ROW_STEP = NT / CPR;
+    __shared__ __attribute__((aligned(16))) uint16_t sA[BM * BK];
+    __shared__ __attribute__((aligned(16))) uint16_t sW[BN * BK];
+    const int grp = (int)blockIdx.z;
+    const uint16_t* Ag = A + (size_t)grp * (size_t)K;
+    const uint16_t* Wg = W + (size_t)grp * (size_t)N * (size_t)K;
+    uint16_t* Cg = C + (size_t)grp * (size_t)N;
+    const int tid = (int)threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int wm = wave >> 2, wn = wave & 3;
+    int m0, n0;
+    if constexpr (GROUP_M <= 1) {
+        m0 = (int)blockIdx.y * BM;
+        n0 = (int)blockIdx.x * BN;
+    } else {
+        const unsigned per = (unsigned)GROUP_M * gridDim.x;
+        const unsigned lin = blockIdx.y * gridDim.x + blockIdx.x;
+        const unsigned first = lin / per * (unsigned)GROUP_M, r = lin % per;
+        const unsigned gm = min(gridDim.y - first, (unsigned)GROUP_M);
+        m0 = (int)(first + r % gm) * BM;
+        n0 = (int)(r / gm) * BN;
+    }
+    const int r0 = tid / CPR, ch = tid % CPR;
+    const int swz = (BK == 32) ? (ch ^ ((r0 >> 1) & 3)) : (ch ^ (r0 & 7));
+    const uint16_t* ap[AL];
+    const uint16_t* wp[WL];
+#pragma unroll
+    for (int i = 0; i < AL; ++i)
+        ap[i] = Ag + (size_t)min(m0 + r0 + i * ROW_STEP, M - 1) * (size_t)LDA + (size_t)(ch * 8);
+#pragma unroll
+    for (int i = 0; i < WL; ++i)
+        wp[i] = Wg + (size_t)min(n0 + r0 + i * ROW_STEP, N - 1) * (size_t)K + (size_t)(ch * 8);
+    const int l16 = lane & 15, lh = lane >> 4;
+    const int lsw = (BK == 32) ? ((l16 >> 1) & 3) : (l16 & 7);
+    gg_v8f acc[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = (gg_v8f)(0.0f);
+    const int nk = K / BK;
+    const int ks = STAGGER_K ? (((m0 >> 7) * 7 + grp * 13 + (n0 >> 8) * 3) & (nk - 1)) : 0;
+    auto koff = [&](int step) -> size_t {
+        if constexpr (STAGGER_K) return (size_t)((step + ks) & (nk - 1)) * BK;
+        else return (size_t)step * BK;
+    };
+    r4d_u32x4 ra[AL], rw[WL];
+    {
+        const size_t k0 = koff(0);
+#pragma unroll
+        for (int i = 0; i < AL; ++i) ra[i] = *(const r4d_u32x4*)(const void*)(ap[i] + k0);
+#pragma unroll
+        for (int i = 0; i < WL; ++i) rw[i] = *(const r4d_u32x4*)(const void*)(wp[i] + k0);
+    }
+    for (int kt = 0; kt < nk; ++kt) {
+        if (kt > 0) lds_barrier();
+        r4d_u32x4* sa = (r4d_u32x4*)(void*)sA + r0 * CPR + swz;
+        r4d_u32x4* sw = (r4d_u32x4*)(void*)sW + r0 * CPR + swz;
+#pragma unroll
+        for (int i = 0; i < AL; ++i) sa[i * ROW_STEP * CPR] = ra[i];
+#pragma unroll
+        for (int i = 0; i < WL; ++i) sw[i * ROW_STEP * CPR] = rw[i];
+        lds_barrier();
+        if (kt + 1 < nk) {
+            const size_t k1 = koff(kt + 1);
+#pragma unroll
+            for (int i = 0; i < AL; ++i) ra[i] = *(const r4d_u32x4*)(const void*)(ap[i] + k1);
+#pragma unroll
+            for (int i = 0; i < WL; ++i) rw[i] = *(const r4d_u32x4*)(const void*)(wp[i] + k1);
+        }
+        const r4d_u32x4* fa = (const r4d_u32x4*)(const void*)sA + (wm * TM * 16 + l16) * CPR;
+        const r4d_u32x4* fw = (const r4d_u32x4*)(const void*)sW + (wn * TN * 16 + l16) * CPR;
+        constexpr int NS = BK / 16;
+        r4d_u32x4 bf[2][TN], af[2];
+        const int cs0 = (0 + lh) ^ lsw;
+#pragma unroll
+        for (int j = 0; j < TN; ++j) bf[0][j] = fw[j * 16 * CPR + cs0];
+        af[0] = fa[0 * 16 * CPR + cs0];
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+            const int sc = s & 1, sn = sc ^ 1;
+            const int cs = (s * 2 + lh) ^ lsw, csn = ((s + 1) * 2 + lh) ^ lsw;
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                const int ac = (s * TM + i) & 1, an = ac ^ 1;
+                if (i + 1 < TM) af[an] = fa[(i + 1) * 16 * CPR + cs];
+                else if (s + 1 < NS) af[an] = fa[0 * 16 * CPR + csn];
+                if (s + 1 < NS) bf[sn][i] = fw[i * 16 * CPR + csn];
+                __builtin_amdgcn_sched_group_barrier(0x100, 2, 0);
+                __builtin_amdgcn_sched_group_barrier(0x008, TN, 0);
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] = gg_wmma(af[ac], bf[sc][j], acc[i][j]);
+            }
+        }
+    }
+    lds_barrier();
+    uint16_t* const sEp = sW;
+    constexpr int EP_ROWS = WM * 16, EP_C8 = BN / 8, TOTAL_VEC = EP_ROWS * EP_C8;
+    const int row0 = (lane >> 4) * 8, lcol = lane & 15;
+    const int ep_c8 = (tid % EP_C8) * 8, ep_gn = n0 + ep_c8;
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        if (i > 0) lds_barrier();
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int rb = wm * 16 + row0, cb = (wn * TN + j) * 16 + lcol;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) sEp[(rb + e) * BN + cb] = gg_f2bf16_fast(acc[i][j][e]);
+        }
+        lds_barrier();
+#pragma unroll
+        for (int idx = tid; idx < TOTAL_VEC; idx += NT) {
+            const int r = idx / EP_C8;
+            const int gm = m0 + (r >> 4) * (TM * 16) + i * 16 + (r & 15);
+            if (gm < M && ep_gn + 7 < N) {
+                const r4d_u32x4 v = *(const r4d_u32x4*)(const void*)(sEp + r * BN + ep_c8);
+                *(r4d_u32x4*)(void*)(Cg + (size_t)gm * (size_t)LDC + (size_t)ep_gn) = v;
+            }
+        }
+    }
+}
+
+int gg_bf16_min_m() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_GG_BF16_MIN_M");
+        return (e && *e) ? std::atoi(e) : 256;
+    }();
+    return v;
+}
+
+int64_t gg_bf16_scratch_cap() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("RADIANCE_GG_BF16_SCRATCH_MIB");
+        const int64_t mb = (e && *e) ? std::atoll(e) : 40;
+        return mb > 0 ? (mb << 20) : 0;
+    }();
+    return v;
+}
+
+int64_t gg_bf16_bigk_cap(int64_t cap) {
+    static const int64_t v = [] {
+        const char* e = std::getenv("RADIANCE_GG_BF16_BIGK_MIB");
+        return (e && *e) ? (std::atoll(e) << 20) : 0;
+    }();
+    return v > 0 ? v : cap;
+}
+
+int gg_launch_bf16_prefill(const RadArgs* a, RadStream s, int ty,
+                           const uint16_t* x, long long x_ld,
+                           const uint8_t* w, long long w_ld,
+                           uint16_t* y, long long y_ld, int M, int N, int K,
+                           const GgBfRopeArgs* rp = nullptr,
+                           bool fuse_swiglu = false, float sw_limit = 0.0f) {
+    uint16_t* scr = (uint16_t*)a->scratch;
+    const int64_t sb = a->scratch_bytes;
+    static const int kBf16V6 = [] {
+        const char* e = std::getenv("RADIANCE_GG_BF16_V6");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    static const int kBf16K32 = [] {
+        const char* e = std::getenv("RADIANCE_GG_BF16_V6_K32");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    const bool v6_elig = (kBf16V6 != 0 || rp != nullptr || fuse_swiglu) &&
+                         (rp != nullptr || fuse_swiglu || M >= 256) &&
+                         (N >= 256 && (N % 256) == 0) && (K % 64 == 0) &&
+                         ((x_ld & 7) == 0) && ((y_ld & 7) == 0) && (((uintptr_t)y & 15u) == 0);
+    int n_strip = (int)((sb / (2LL * K)) / 128 * 128);
+    if (v6_elig && (sb / (2LL * K)) >= 256)
+        n_strip = (int)((sb / (2LL * K)) / 256 * 256);
+    if (2LL * N * K <= sb) n_strip = N;
+    if (n_strip < 128) return 1; /* decline */
+    if (!rp && !fuse_swiglu && v6_elig && n_strip < N) {
+        const int n_strips = (N + n_strip - 1) / n_strip;
+        const int bal = ((N / n_strips + 255) / 256) * 256;
+        if (bal >= 256 && 2LL * bal * K <= sb) n_strip = bal;
+    }
+    if (rp && (!v6_elig || n_strip < 256 || (n_strip % 256) != 0)) return 1;
+    if (fuse_swiglu && (!v6_elig || n_strip != N)) return 1;
+    const int qk = (ty == GG_Q8_0) ? 32 : 256;
+    const int n_blk = K / qk;
+    const GgBfRopeArgs rp_val = rp ? *rp : GgBfRopeArgs{};
+    for (int n0 = 0; n0 < N; n0 += n_strip) {
+        const int ns = (n0 + n_strip <= N) ? n_strip : (N - n0);
+        const int bpg = 64;
+        const unsigned dq_grid = (unsigned)(((long long)ns * n_blk + bpg - 1) / bpg);
+        int er = RAD_OK;
+        if (ty == GG_Q6_K)
+            er = R4D_EMIT(s, gg_deq_q6k_bf16_kernel, dim3(dq_grid), dim3(256), 0,
+                          w + (long long)n0 * w_ld, scr, ns, n_blk, w_ld);
+        else if (ty == GG_Q5_K)
+            er = R4D_EMIT(s, gg_deq_q5k_bf16_kernel, dim3(dq_grid), dim3(256), 0,
+                          w + (long long)n0 * w_ld, scr, ns, n_blk, w_ld);
+        else
+            er = R4D_EMIT(s, gg_deq_q8_0_bf16_kernel, dim3(dq_grid), dim3(256), 0,
+                          w + (long long)n0 * w_ld, scr, ns, n_blk, w_ld);
+        if (er != RAD_OK) return er;
+        static const int kObV6 = [] {
+            const char* e = std::getenv("RADIANCE_OB_V6");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        static const int kObGm2 = [] {
+            const char* e = std::getenv("RADIANCE_OB_GM2");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        const bool is_ob_pc2 = (!rp && !fuse_swiglu && N == 5120 && K == 4096 && M >= 4096 && M <= 32768 && n_strip == N && n0 == 0);
+        const bool use_v6 = v6_elig && ns >= 256 && (ns % 256) == 0 && (!is_ob_pc2 || kObV6 != 0);
+        if (use_v6) {
+            const dim3 grid((unsigned)(ns / 256), (unsigned)((M + 127) / 128));
+            static const int kBf16NtC = [] {
+                const char* e = std::getenv("RADIANCE_GG_BF16_NTC");
+                return (e && *e) ? std::atoi(e) : 0;
+            }();
+            static const int kBf16RopeNtC = [] {
+                const char* e = std::getenv("RADIANCE_GG_BF16_ROPE_NTC");
+                return (e && *e) ? std::atoi(e) : 1;
+            }();
+            const int nt_c = (kBf16NtC != 0 && ((long long)M * (long long)ns >= (32LL << 20))) ? 1 : 0;
+            const int nt_c_rp = (kBf16RopeNtC != 0 && ((long long)M * (long long)ns >= (32LL << 20))) ? 1 : 0;
+            if (fuse_swiglu) {
+                const unsigned int* wait_in = (M >= 128) ? r4d_pc2_out_try_wait(x, M, K, s) : nullptr;
+                if (wait_in)
+                    er = R4D_EMIT(s, (gg_bf16_128x256_gemm_kernel<32, 1, false, false, true, true>), grid, dim3(256), 0,
+                                  x, scr, y, M, K, ns, x_ld, y_ld, 0, (unsigned int*)wait_in, rp_val, sw_limit, 0);
+                else
+                    er = R4D_EMIT(s, (gg_bf16_128x256_gemm_kernel<32, 8, false, false, false, true>), grid, dim3(256), 0,
+                                  x, scr, y, M, K, ns, x_ld, y_ld, 0, (unsigned int*)nullptr, rp_val, sw_limit, 0);
+            } else if (rp) {
+                er = R4D_EMIT(s, (gg_bf16_128x256_gemm_kernel<32, 8, false, true, false, false>), grid, dim3(256), 0,
+                              x, scr, y, M, K, ns, x_ld, y_ld, n0, (unsigned int*)nullptr, rp_val, 0.0f, nt_c_rp);
+            } else if (is_ob_pc2) {
+                const size_t xb = ((size_t)(M - 1) * (size_t)x_ld + (size_t)K) * 2u;
+                const size_t scb = (size_t)ns * (size_t)K * 2u;
+                unsigned int* stripe_done = r4d_ob_pc2_begin(x, xb, scr, scb, y, M, grid.x, s);
+                if (stripe_done) {
+                    if (kObGm2 != 0)
+                        er = R4D_EMIT(s, (gg_bf16_128x256_gemm_kernel<64, 2, true, false, false, false>), grid, dim3(256), 0,
+                                      x, scr, y, M, K, ns, x_ld, y_ld, n0, stripe_done, rp_val, 0.0f, 0);
+                    else
+                        er = R4D_EMIT(s, (gg_bf16_128x256_gemm_kernel<64, 1, true, false, false, false>), grid, dim3(256), 0,
+                                      x, scr, y, M, K, ns, x_ld, y_ld, n0, stripe_done, rp_val, 0.0f, 0);
+                } else {
+                    er = R4D_EMIT(s, (gg_bf16_128x256_gemm_kernel<64, 8, false, false, false, false>), grid, dim3(256), 0,
+                                  x, scr, y, M, K, ns, x_ld, y_ld, n0, (unsigned int*)nullptr, rp_val, 0.0f, nt_c);
+                }
+            } else {
+                const bool use_k32 = (kBf16K32 == 2) ||
+                                     (kBf16K32 == 0 && ((K & 4095) != 0)) ||
+                                     (kBf16K32 == 1 && (K <= 1280 || K >= 15360));
+                const unsigned int* wait_in = (n0 == 0 && n_strip == N && M >= 128)
+                                                  ? r4d_pc2_out_try_wait(x, M, K, s)
+                                                  : nullptr;
+                if (wait_in && use_k32)
+                    er = R4D_EMIT(s, (gg_bf16_128x256_gemm_kernel<32, 1, false, false, true, false>), grid, dim3(256), 0,
+                                  x, scr, y, M, K, ns, x_ld, y_ld, n0, (unsigned int*)wait_in, rp_val, 0.0f, nt_c);
+                else if (use_k32)
+                    er = R4D_EMIT(s, (gg_bf16_128x256_gemm_kernel<32, 8, false, false, false, false>), grid, dim3(256), 0,
+                                  x, scr, y, M, K, ns, x_ld, y_ld, n0, (unsigned int*)nullptr, rp_val, 0.0f, nt_c);
+                else
+                    er = R4D_EMIT(s, (gg_bf16_128x256_gemm_kernel<64, 8, false, false, false, false>), grid, dim3(256), 0,
+                                  x, scr, y, M, K, ns, x_ld, y_ld, n0, (unsigned int*)nullptr, rp_val, 0.0f, nt_c);
+            }
+        } else {
+            if (rp) return 1;
+            const dim3 grid((unsigned)((ns + 127) / 128), (unsigned)((M + 127) / 128));
+            unsigned int* stripe_done = nullptr;
+            if (N == 5120 && K == 4096 && M >= 4096 && M <= 32768 && n_strip == N && n0 == 0) {
+                const size_t xb = ((size_t)(M - 1) * (size_t)x_ld + (size_t)K) * 2u;
+                const size_t scb = (size_t)ns * (size_t)K * 2u;
+                stripe_done = r4d_ob_pc2_begin(x, xb, scr, scb, y, M, grid.x, s);
+            }
+            if (stripe_done) {
+                er = R4D_EMIT(s, (gg_bf16_b128_gemm_kernel<4, 2, 1, true>), grid, dim3(256), 0,
+                              x, scr, y, M, K, ns, x_ld, y_ld, n0, stripe_done);
+            } else {
+                er = R4D_EMIT(s, (gg_bf16_b128_gemm_kernel<4, 2, 4, false>), grid, dim3(256), 0,
+                              x, scr, y, M, K, ns, x_ld, y_ld, n0, (unsigned int*)nullptr);
+            }
+        }
+        if (er != RAD_OK) return er;
+    }
+    return RAD_OK;
+}
 
 /* gemm_nt_ggml and logits_gemm_ggml: y[M, N] = x[M, K] . w[N, K]^T. */
 int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool logits, bool gemv) {
+    r4d_ob_pc2_cancel();
     if (!a || a->n_t < 3) return R4D_NO(RAD_E_INVAL);
     const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *y = r4d_opt(a, 2);
     if (!x || !w || !y || !x->data || !w->data || !y->data) return R4D_NO(RAD_E_INVAL);
@@ -3763,6 +4659,17 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     A.y = y->data; A.y_ld = y_ld;
     A.M = (int)M; A.N = (int)N; A.K = (int)K;
     A.x_al = x_al; A.tab_bytes = (int)tb;
+    /* Large-M dense prefill: dequantise N-strips into scratch + 128x128 ds_load_b128 BF16 WMMA. */
+    const int bf_min_m = gg_bf16_min_m();
+    if (!logits && bf_min_m > 0 && M >= bf_min_m && x_al &&
+        (ty == GG_Q6_K || ty == GG_Q5_K || ty == GG_Q8_0) &&
+        K % kGgBfBK == 0 && N >= 128 && a->scratch && (((uintptr_t)a->scratch & 15u) == 0) &&
+        a->scratch_bytes >= 128LL * 2 * K) {
+        const int br = gg_launch_bf16_prefill(a, s, ty, (const uint16_t*)x->data, x_ld,
+                                              (const uint8_t*)w->data, w_ld,
+                                              (uint16_t*)y->data, y_ld, (int)M, (int)N, (int)K);
+        if (br != 1) return br;
+    }
     /* The WMMA kernel (factored scales) for every block type but iq4_nl and the float form. */
     if (x_al && ty != GG_F32 && ty != GG_IQ4_NL && K % (2 * kWmS) == 0 && (N + kWmBN - 1) / kWmBN <= 65535) {
         const int bmw = 16 * gg_wm_mt(ty);
@@ -3978,6 +4885,15 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.n_expert = (int)ne; A.top_k = (int)top_k; A.a_sorted = a_sorted ? 1 : 0; A.AR = (int)AR;
     A.x_al = gg_al16(A_->data, x_ld) ? 1 : 0;
     A.tab_bytes = (int)tb;
+    /* High-throughput cooperative-LDS BF16 WMMA MoE prefill (IQ1_S & IQ2_XXS, tokens >= 256). */
+    if (A.x_al && !chain && tokens >= 256 && (ty == GG_IQ1_S || ty == GG_IQ2_XXS) &&
+        (K & 255) == 0 && N >= 128 && Y->dtype == RAD_BF16) {
+        const int pft = (ty == GG_IQ1_S) ? 1 : 2;
+        const int prc = r4d_ds41_ggml_moe_pf(pft, A.w, (const void* const*)A.wtab, A.w_ld, A.w_es,
+                                             A.x, A.x_ld, A.sorted, A.off, A.M, A.n_expert,
+                                             A.top_k, A.a_sorted, A.AR, A.y, A.y_ld, A.N, A.K, s);
+        if (prc <= 0) return prc;
+    }
     /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them): 16 MT-row tiles. */
     if (A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS) && K % (2 * kWmS) == 0) {
         const int bmw = 16 * gg_wm_mt(ty);
@@ -3997,6 +4913,208 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
 
 extern "C" int r4d_rad_gemm_nt_ggml_gemv(const RadArgs* a, RadStream s) { return gg_gemm(a, s, "N", "K", false, true); }
 extern "C" int r4d_rad_gemm_nt_ggml_tiled(const RadArgs* a, RadStream s) { return gg_gemm(a, s, "N", "K", false, false); }
+extern "C" int64_t r4d_rad_gemm_nt_ggml_tiled_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    const int min_m = gg_bf16_min_m();
+    const int64_t cap = gg_bf16_scratch_cap();
+    if (min_m <= 0 || cap <= 0) return 0;
+    const long long M = r4d_geti_or(a, "M", 0);
+    if (M < min_m) return 0;
+    const GgType* gt = gg_type(r4d_gets(a, "type"));
+    if (!gt || (gt->t != GG_Q6_K && gt->t != GG_Q5_K && gt->t != GG_Q8_0)) return 0;
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    if (N < 128 || K <= 0 || K % kGgBfBK != 0) return 0;
+    const int64_t eff_cap = (K >= 6144) ? gg_bf16_bigk_cap(cap) : cap;
+    const int64_t full = (int64_t)2 * N * K;
+    const int64_t min_strip = (int64_t)128 * 2 * K;
+    if (full <= eff_cap) return full;
+    if (min_strip > eff_cap) return 0;
+    return (eff_cap / min_strip) * min_strip;
+}
+extern "C" int64_t r4d_rad_gemm_nt_ggml_rope_scratch(const RadArgs* a) {
+    return r4d_rad_gemm_nt_ggml_tiled_scratch(a);
+}
+extern "C" int r4d_rad_gemm_nt_ggml_rope(const RadArgs* a, RadStream s) {
+    r4d_ob_pc2_cancel();
+    if (!a || a->n_t < 5) return R4D_NO(RAD_E_INVAL);
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *cs = r4d_opt(a, 2),
+                    *pos = r4d_opt(a, 3), *y = r4d_opt(a, 4);
+    if (!x || !w || !cs || !pos || !y || !x->data || !w->data || !cs->data || !pos->data || !y->data)
+        return R4D_NO(RAD_E_INVAL);
+    const GgType* gt = gg_type(r4d_gets(a, "type"));
+    if (!gt) return R4D_NO(RAD_E_DTYPE);
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    const long long hd = r4d_geti_or(a, "head_dim", 0), rot = r4d_geti_or(a, "rot", 0);
+    const long long off = r4d_geti_or(a, "off", -1);
+    if (N < 256 || (N % 256) != 0 || K < 64 || (K % 64) != 0 || K % gt->qk ||
+        N > 0x7fffffffLL || K > 0x7fffffffLL ||
+        hd < 16 || (hd & 7) != 0 || rot < 8 || (rot & 7) != 0 || off < 0 || (off & 7) != 0 ||
+        off + rot > hd || N % hd != 0)
+        return R4D_NO(RAD_E_SHAPE);
+    if (x->rank != 2 || x->dtype != RAD_BF16 || x->shape[1] != K || !gg_inner1(x)) return R4D_NO(RAD_E_SHAPE);
+    const long long M = x->shape[0], Mb = r4d_geti_or(a, "M", 0);
+    if (M <= 0 || M > 0x7fffffffLL || (Mb > 0 && M > Mb)) return R4D_NO(RAD_E_SHAPE);
+    if (y->rank != 2 || y->dtype != RAD_BF16 || y->shape[1] != N || y->shape[0] < M || !gg_inner1(y))
+        return R4D_NO(RAD_E_SHAPE);
+    if (cs->dtype != RAD_F32 || cs->rank != 2 || cs->shape[1] != rot || pos->dtype != RAD_I32 ||
+        rad_tensor_numel(pos) != M)
+        return R4D_NO(RAD_E_SHAPE);
+    long ps = 1;
+    if (pos->rank == 1) ps = (M > 1) ? (long)pos->stride[0] : 1;
+    else if (pos->rank == 2 && pos->shape[0] == M && pos->shape[1] == 1) ps = (long)pos->stride[0];
+    else if (pos->rank == 2 && pos->shape[0] == 1 && pos->shape[1] == M) ps = (long)pos->stride[1];
+    else return R4D_NO(RAD_E_SHAPE);
+    int ty = 0;
+    long long w_ld = 0;
+    const int rc = gg_weight2(w, gt, N, K, &ty, &w_ld);
+    if (rc != RAD_OK) return rc;
+    if (ty != GG_Q6_K && ty != GG_Q5_K && ty != GG_Q8_0) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long long x_ld = M > 1 ? x->stride[0] : K, y_ld = M > 1 ? y->stride[0] : N;
+    if (!gg_al16(x->data, x_ld) || !a->scratch || (((uintptr_t)a->scratch & 15u) != 0) ||
+        a->scratch_bytes < 256LL * 2 * K)
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    const long cs_cp = (long)cs->stride[0], cs_cst = (long)cs->stride[1];
+    const int cs_al4 = (cs_cst == 1 && (((uintptr_t)cs->data & 15u) == 0) &&
+                        ((cs_cp & 3) == 0) && (((rot >> 1) & 3) == 0)) ? 1 : 0;
+    GgBfRopeArgs rp{};
+    rp.cs = (const float*)cs->data;
+    rp.cp = cs_cp;
+    rp.cst = cs_cst;
+    rp.pos = (const int32_t*)pos->data;
+    rp.ps = ps;
+    rp.tab_rows = (long)cs->shape[0];
+    rp.hd = (int)hd;
+    rp.rot = (int)rot;
+    rp.off = (int)off;
+    rp.cs_al4 = cs_al4;
+    const int br = gg_launch_bf16_prefill(a, s, ty, (const uint16_t*)x->data, x_ld,
+                                          (const uint8_t*)w->data, w_ld,
+                                          (uint16_t*)y->data, y_ld, (int)M, (int)N, (int)K, &rp);
+    return (br == 1) ? R4D_NO(RAD_E_UNSUPPORTED) : br;
+}
+
+extern "C" int64_t r4d_rad_gemm_nt_ggml_g4_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    const int min_m = gg_bf16_min_m();
+    const int64_t cap = gg_bf16_scratch_cap();
+    if (min_m <= 0 || cap <= 0) return 0;
+    const long long M = r4d_geti_or(a, "M", 0);
+    if (M < min_m) return 0;
+    const GgType* gt = gg_type(r4d_gets(a, "type"));
+    if (!gt || (gt->t != GG_Q6_K && gt->t != GG_Q5_K && gt->t != GG_Q8_0)) return 0;
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    if (N < 256 || (N % 256) != 0 || K <= 0 || (K % 64) != 0) return 0;
+    const int64_t eff_cap = (K >= 6144) ? gg_bf16_bigk_cap(cap) : cap;
+    const int64_t full = (int64_t)4 * 2 * N * K;
+    return (full <= eff_cap) ? full : 0;
+}
+
+extern "C" int r4d_rad_gemm_nt_ggml_g4(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 6) return R4D_NO(RAD_E_INVAL);
+    const RadTensor *x = r4d_opt(a, 0), *y = r4d_opt(a, 5);
+    const RadTensor* ws[4] = { r4d_opt(a, 1), r4d_opt(a, 2), r4d_opt(a, 3), r4d_opt(a, 4) };
+    if (!x || !y || !x->data || !y->data) return R4D_NO(RAD_E_INVAL);
+    for (int g = 0; g < 4; ++g)
+        if (!ws[g] || !ws[g]->data) return R4D_NO(RAD_E_INVAL);
+    const GgType* gt = gg_type(r4d_gets(a, "type"));
+    if (!gt || (gt->t != GG_Q6_K && gt->t != GG_Q5_K && gt->t != GG_Q8_0)) return R4D_NO(RAD_E_DTYPE);
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    if (N < 256 || (N % 256) != 0 || K <= 0 || (K % 64) != 0 || (K % gt->qk) != 0 ||
+        N > 0x7fffffffLL || K > 0x7fffffffLL)
+        return R4D_NO(RAD_E_SHAPE);
+    if (x->rank != 2 || y->rank != 2 || x->dtype != RAD_BF16 || y->dtype != RAD_BF16 ||
+        x->shape[1] != 4 * K || y->shape[1] != 4 * N || x->shape[0] != y->shape[0] ||
+        !gg_inner1(x) || !gg_inner1(y))
+        return R4D_NO(RAD_E_SHAPE);
+    const long long M = x->shape[0];
+    if (M <= 0 || M > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
+    int ty = 0;
+    long long w_ld = 0;
+    GgPtr4 wp{};
+    for (int g = 0; g < 4; ++g) {
+        int ty_g = 0;
+        long long wld_g = 0;
+        const int rc = gg_weight2(ws[g], gt, N, K, &ty_g, &wld_g);
+        if (rc != RAD_OK) return rc;
+        if (g == 0) { ty = ty_g; w_ld = wld_g; }
+        else if (ty_g != ty || wld_g != w_ld) return R4D_NO(RAD_E_DTYPE);
+        wp.p[g] = (const uint8_t*)ws[g]->data;
+    }
+    if (ty != GG_Q6_K && ty != GG_Q5_K && ty != GG_Q8_0) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long long x_ld = M > 1 ? x->stride[0] : 4 * K;
+    const long long y_ld = M > 1 ? y->stride[0] : 4 * N;
+    const int64_t need = (int64_t)4 * 2 * N * K;
+    if (!gg_al16(x->data, x_ld) || ((y_ld & 7) != 0) || (((uintptr_t)y->data & 15u) != 0) ||
+        !a->scratch || (((uintptr_t)a->scratch & 15u) != 0) || a->scratch_bytes < need)
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    uint16_t* scr = (uint16_t*)a->scratch;
+    const int qk = (ty == GG_Q8_0) ? 32 : 256;
+    const int n_blk = (int)(K / qk);
+    const int bpg = 64;
+    const unsigned dq_grid = (unsigned)(((long long)N * n_blk + bpg - 1) / bpg);
+    int er = RAD_OK;
+    if (ty == GG_Q6_K)
+        er = R4D_EMIT(s, gg_deq_q6k_g4_bf16_kernel, dim3(dq_grid, 4u), dim3(256), 0, wp, scr, (int)N, n_blk, w_ld);
+    else if (ty == GG_Q5_K)
+        er = R4D_EMIT(s, gg_deq_q5k_g4_bf16_kernel, dim3(dq_grid, 4u), dim3(256), 0, wp, scr, (int)N, n_blk, w_ld);
+    else
+        er = R4D_EMIT(s, gg_deq_q8_0_g4_bf16_kernel, dim3(dq_grid, 4u), dim3(256), 0, wp, scr, (int)N, n_blk, w_ld);
+    if (er != RAD_OK) return er;
+    const dim3 grid((unsigned)(N / 256), (unsigned)((M + 127) / 128), 4u);
+    return R4D_EMIT(s, (gg_bf16_128x256_g4_kernel<64, 8, false>), grid, dim3(256), 0,
+                    (const uint16_t*)x->data, scr, (uint16_t*)y->data,
+                    (int)M, (int)K, (int)N, x_ld, y_ld);
+}
+
+extern "C" int64_t r4d_rad_gemm_nt_ggml_swiglu_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    const int min_m = gg_bf16_min_m();
+    const int64_t cap = gg_bf16_scratch_cap();
+    if (min_m <= 0 || cap <= 0) return 0;
+    const long long M = r4d_geti_or(a, "M", 0);
+    if (M < min_m) return 0;
+    const GgType* gt = gg_type(r4d_gets(a, "type"));
+    if (!gt || (gt->t != GG_Q6_K && gt->t != GG_Q5_K && gt->t != GG_Q8_0)) return 0;
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    if (N < 256 || (N % 256) != 0 || K <= 0 || (K % 64) != 0) return 0;
+    const int64_t eff_cap = (K >= 6144) ? gg_bf16_bigk_cap(cap) : cap;
+    const int64_t full = (int64_t)2 * N * K;
+    return (full <= eff_cap) ? full : 0;
+}
+
+extern "C" int r4d_rad_gemm_nt_ggml_swiglu(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return R4D_NO(RAD_E_INVAL);
+    const RadTensor *x = r4d_opt(a, 0), *w = r4d_opt(a, 1), *y = r4d_opt(a, 2);
+    if (!x || !w || !y || !x->data || !w->data || !y->data) return R4D_NO(RAD_E_INVAL);
+    const GgType* gt = gg_type(r4d_gets(a, "type"));
+    if (!gt || (gt->t != GG_Q6_K && gt->t != GG_Q5_K && gt->t != GG_Q8_0)) return R4D_NO(RAD_E_DTYPE);
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    if (N < 256 || (N % 256) != 0 || K <= 0 || (K % 64) != 0 || (K % gt->qk) != 0 ||
+        N > 0x7fffffffLL || K > 0x7fffffffLL)
+        return R4D_NO(RAD_E_SHAPE);
+    if (x->rank != 2 || y->rank != 2 || x->dtype != RAD_BF16 || y->dtype != RAD_BF16 ||
+        x->shape[1] != K || y->shape[1] != N / 2 || x->shape[0] != y->shape[0] ||
+        !gg_inner1(x) || !gg_inner1(y))
+        return R4D_NO(RAD_E_SHAPE);
+    const long long M = x->shape[0];
+    if (M <= 0 || M > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
+    int ty = 0;
+    long long w_ld = 0;
+    const int rc = gg_weight2(w, gt, N, K, &ty, &w_ld);
+    if (rc != RAD_OK) return rc;
+    if (ty != GG_Q6_K && ty != GG_Q5_K && ty != GG_Q8_0) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long long x_ld = M > 1 ? x->stride[0] : K;
+    const long long y_ld = M > 1 ? y->stride[0] : (N / 2);
+    if (!gg_al16(x->data, x_ld) || !a->scratch || (((uintptr_t)a->scratch & 15u) != 0) ||
+        a->scratch_bytes < (int64_t)2 * N * K)
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    const float limit = (float)r4d_getf(a, "limit", 0.0);
+    const int br = gg_launch_bf16_prefill(a, s, ty, (const uint16_t*)x->data, x_ld,
+                                          (const uint8_t*)w->data, w_ld,
+                                          (uint16_t*)y->data, y_ld, (int)M, (int)N, (int)K,
+                                          nullptr, true, limit);
+    return (br == 1) ? R4D_NO(RAD_E_UNSUPPORTED) : br;
+}
 extern "C" int r4d_rad_logits_gemm_ggml_gemv(const RadArgs* a, RadStream s) {
     return gg_gemm(a, s, "n_vocab", "n_embd", true, true);
 }

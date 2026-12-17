@@ -34,6 +34,8 @@
 
 #include <algorithm>
 #include <vector>
+#include <mutex>
+#include <condition_variable>
 
 using namespace avx;
 
@@ -1381,6 +1383,208 @@ static int embed_planes_impl(const RadArgs* a) {
 #if AVX_LEVEL >= 1
     const int64_t sb_bytes = sc_pbits ? sc_rb
         : (ss > 0 ? ((E / G - 1) * ss + 1) * std::max<int64_t>(1, rad_dtype_bits(sc->dtype) / 8) : 0);
+#endif
+
+#if AVX_LEVEL >= 3
+    /* Large-M prefill fast path (e.g. DeepSeek-V4.1 Engram: M=384k, E=256, G=32, U4 LUT -> bf16):
+     * 1) Partition (id, m) into 256 monotonic id buckets & sort per bucket -> sequential page/TLB
+     *    accesses over the 110 GB mapped table instead of 384k random faults.
+     * 2) Deduplicate identical ids -> decode each unique id ONCE directly to bf16 (0-ULP bit-exact
+     *    via bf16_round_bits) and memcpy the 512B row to all duplicate positions. */
+    if (vec && M >= 4096 && x->dtype == RAD_BF16 && laststride(x) == 1 &&
+        E <= 1024 && (uint64_t)M < (1ull << 24) && (uint64_t)V < (1ull << 40)) {
+        const bool tok_i32_dense0 = tok->dtype == RAD_I32 && laststride(tok) == 1 &&
+                                    (tok->rank == 1 || (tok->rank == 2 && tok->stride[0] == tok->shape[1]));
+        const bool x_dense0 = x->rank == 1 || (x->rank == 2 && x->stride[0] == x->shape[1]);
+        static const int kDedup = []() -> int {
+            const char* e = std::getenv("RADIANCE_AVX_EMBED_DEDUP");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        const bool use_dedup = kDedup != 0 && a->world_size == 2 && (a->rank == 0 || a->rank == 1) &&
+                               voff == 0 && tok_i32_dense0 && x_dense0;
+        struct EpShared {
+            std::mutex mu;
+            std::condition_variable cv;
+            uint64_t gen = 0, ack = 0;
+            const void *cd = nullptr, *sc = nullptr;
+            const int32_t* tok = nullptr;
+            const uint16_t* out = nullptr;
+            int64_t M = 0, E = 0, G = 0;
+            float mult = 0.0f;
+        };
+        static EpShared g_ep_sh;
+        if (use_dedup && a->rank == 1) {
+            bool matched = false;
+            {
+                std::unique_lock<std::mutex> lk(g_ep_sh.mu);
+                g_ep_sh.cv.wait(lk, [&] { return g_ep_sh.gen > g_ep_sh.ack; });
+                if (g_ep_sh.cd == cd->data && g_ep_sh.sc == sc->data &&
+                    g_ep_sh.M == M && g_ep_sh.E == E && g_ep_sh.G == G && g_ep_sh.mult == mult &&
+                    std::memcmp(g_ep_sh.tok, tok->data, (size_t)M * sizeof(int32_t)) == 0) {
+                    const size_t total_b = (size_t)M * (size_t)E * sizeof(uint16_t);
+                    std::memcpy(x->data, g_ep_sh.out, total_b);
+                    matched = true;
+                }
+                g_ep_sh.ack = g_ep_sh.gen;
+            }
+            g_ep_sh.cv.notify_all();
+            if (matched) return RAD_OK;
+        }
+        constexpr int kB = 256;
+        struct EpScratch {
+            std::vector<uint64_t> pairs;
+            std::vector<uint64_t> sorted;
+            std::vector<int32_t> counts;
+            std::vector<int32_t> offs;
+        };
+        static thread_local EpScratch ep_tls;
+        EpScratch& ep = ep_tls;
+#ifdef _OPENMP
+        const int nt = use_dedup ? avx_team_size() : ((par_decode || avx_par_forced()) ? ep_team : 1);
+#else
+        const int nt = (par_decode || avx_par_forced()) ? ep_team : 1;
+#endif
+        ep.pairs.resize((size_t)M);
+        ep.counts.assign((size_t)(nt * kB), 0);
+        const uint64_t inv_div = (uint64_t)((V + kB - 1) / kB);
+        const uint64_t bdiv = inv_div > 0 ? inv_div : 1ull;
+        const bool tok_i32_dense = tok->dtype == RAD_I32 && laststride(tok) == 1 &&
+                                   (tok->rank == 1 || (tok->rank == 2 && tok->stride[0] == tok->shape[1]));
+        const int32_t* const tok_i32 = tok_i32_dense ? (const int32_t*)tok->data : nullptr;
+        uint16_t* const x_bf16 = (uint16_t*)x->data;
+        const bool x_dense = x->rank == 1 || (x->rank == 2 && x->stride[0] == x->shape[1]);
+
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(nt)
+#endif
+        {
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+            const int nth = omp_get_num_threads();
+#else
+            const int tid = 0, nth = 1;
+#endif
+            const int64_t m0 = (M * tid) / nth;
+            const int64_t m1 = (M * (tid + 1)) / nth;
+            int32_t* my_cnt = ep.counts.data() + (size_t)tid * kB;
+            for (int64_t m = m0; m < m1; ++m) {
+                const int64_t id = (tok_i32 ? (int64_t)tok_i32[m] : ldi(tok, offlin(tok, m))) - voff;
+                if (id < 0 || id >= V) {
+                    ep.pairs[(size_t)m] = ~0ull;
+                    const int64_t xb = x_dense ? (m * E) : rowoff(x, m, E);
+                    std::memset(x_bf16 + xb, 0, (size_t)E * sizeof(uint16_t));
+                } else {
+                    const uint32_t b = (uint32_t)((uint64_t)id / bdiv);
+                    const uint32_t bc = b < (uint32_t)kB ? b : (uint32_t)(kB - 1);
+                    my_cnt[bc]++;
+                    ep.pairs[(size_t)m] = ((uint64_t)id << 24) | (uint64_t)m;
+                }
+            }
+#ifdef _OPENMP
+            #pragma omp barrier
+            #pragma omp single
+#endif
+            {
+                ep.offs.resize((size_t)(kB + 1));
+                int32_t acc = 0;
+                for (int b = 0; b < kB; ++b) {
+                    ep.offs[(size_t)b] = acc;
+                    for (int t = 0; t < nth; ++t) {
+                        const int32_t c = ep.counts[(size_t)t * kB + b];
+                        ep.counts[(size_t)t * kB + b] = acc;
+                        acc += c;
+                    }
+                }
+                ep.offs[(size_t)kB] = acc;
+                ep.sorted.resize((size_t)acc);
+            }
+            int32_t* my_pos = ep.counts.data() + (size_t)tid * kB;
+            for (int64_t m = m0; m < m1; ++m) {
+                const uint64_t kv = ep.pairs[(size_t)m];
+                if (kv == ~0ull) continue;
+                const uint64_t id = kv >> 24;
+                const uint32_t b = (uint32_t)(id / bdiv);
+                const uint32_t bc = b < (uint32_t)kB ? b : (uint32_t)(kB - 1);
+                ep.sorted[(size_t)my_pos[bc]++] = kv;
+            }
+#ifdef _OPENMP
+            #pragma omp barrier
+#endif
+            const __m512 tv = _mm512_loadu_ps(lut);
+            const __m512 mv = _mm512_set1_ps(mult);
+            const __m512i odd = _mm512_set_epi32(4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0);
+            const __m512i lo4 = _mm512_set1_epi32(15);
+            const int64_t ng = E / G;
+            alignas(64) uint16_t dec_buf[1024];
+
+#ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 1)
+#endif
+            for (int b = 0; b < kB; ++b) {
+                const int32_t beg = ep.offs[(size_t)b];
+                const int32_t end = ep.offs[(size_t)(b + 1)];
+                if (beg >= end) continue;
+                uint64_t* const ptr = ep.sorted.data();
+                std::sort(ptr + beg, ptr + end);
+                int32_t p = beg;
+                while (p < end) {
+                    const int64_t id = (int64_t)(ptr[p] >> 24);
+                    int32_t q = p + 1;
+                    while (q < end && (int64_t)(ptr[q] >> 24) == id) ++q;
+                    if (q + 4 < end) {
+                        const int64_t pf_id = (int64_t)(ptr[q + 4] >> 24);
+                        const uint8_t* pf_row = (const uint8_t*)cd->data + pf_id * rb;
+                        for (int64_t off = 0; off < rb; off += 64)
+                            _mm_prefetch((const char*)(pf_row + off), _MM_HINT_T0);
+                        const uint8_t* pf_sc = (const uint8_t*)byte_at(sc->data, sc->dtype, rowoff(sc, pf_id, ng));
+                        for (int64_t off = 0; off < sb_bytes; off += 64)
+                            _mm_prefetch((const char*)(pf_sc + off), _MM_HINT_T0);
+                    }
+                    const uint8_t* const row = (const uint8_t*)cd->data + id * rb;
+                    const int64_t sb = rowoff(sc, id, ng);
+                    const int64_t m_first = (int64_t)(ptr[p] & 0xffffffull);
+                    uint16_t* const dst0 = (q - p == 1)
+                        ? (x_bf16 + (x_dense ? (m_first * E) : rowoff(x, m_first, E)))
+                        : dec_buf;
+                    for (int64_t g = 0; g < ng; ++g) {
+                        const __m512 sv = _mm512_set1_ps(ldt(sc, sb + g * ss));
+                        const int64_t i0 = g * G;
+                        for (int64_t i = i0; i < i0 + G; i += 16) {
+                            uint64_t w;
+                            std::memcpy(&w, row + (i >> 1), sizeof w);
+                            const __m128i bb = _mm_cvtsi64_si128((long long)w);
+                            const __m512i d = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(bb, bb));
+                            const __m512i ix = _mm512_and_si512(_mm512_srlv_epi32(d, odd), lo4);
+                            const __m512 v = _mm512_permutexvar_ps(ix, tv);
+                            const __m512 out = _mm512_mul_ps(_mm512_mul_ps(v, sv), mv);
+                            _mm256_storeu_si256((__m256i*)(dst0 + i),
+                                                _mm512_cvtepi32_epi16(bf16_round_bits(out)));
+                        }
+                    }
+                    if (q - p > 1) {
+                        const size_t nbytes = (size_t)E * sizeof(uint16_t);
+                        for (int32_t k = p; k < q; ++k) {
+                            const int64_t mm = (int64_t)(ptr[k] & 0xffffffull);
+                            const int64_t xb = x_dense ? (mm * E) : rowoff(x, mm, E);
+                            std::memcpy(x_bf16 + xb, dec_buf, nbytes);
+                        }
+                    }
+                    p = q;
+                }
+            }
+        }
+        if (use_dedup && a->rank == 0) {
+            std::unique_lock<std::mutex> lk(g_ep_sh.mu);
+            g_ep_sh.cv.wait(lk, [&] { return g_ep_sh.ack == g_ep_sh.gen; });
+            g_ep_sh.cd = cd->data; g_ep_sh.sc = sc->data;
+            g_ep_sh.tok = tok_i32; g_ep_sh.out = x_bf16;
+            g_ep_sh.M = M; g_ep_sh.E = E; g_ep_sh.G = G; g_ep_sh.mult = mult;
+            ++g_ep_sh.gen;
+            g_ep_sh.cv.notify_all();
+            g_ep_sh.cv.wait(lk, [&] { return g_ep_sh.ack == g_ep_sh.gen; });
+        }
+        return RAD_OK;
+    }
 #endif
 
 #ifdef _OPENMP

@@ -1330,6 +1330,20 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         const int er = rad_event_record(host_touch_ev_[l], cur_stream());
         if (er < 0) return abort_step(h, b, dom, ip, n, er);
         host_touch_pending_[l] = true;
+        for (int oi = 0; oi < n_opd; ++oi) {
+            if (opd[oi].kind == RAD_OPK_BUF) {
+                const uint32_t bh = opd[oi].handle;
+                if (bh < buf_host_persist_.size() && buf_host_persist_[bh]) {
+                    if (!host_buf_ev_[bh]) {
+                        const int ec2 = rad_event_create(&host_buf_ev_[bh]);
+                        if (ec2 < 0) return abort_step(h, b, dom, ip, n, ec2);
+                    }
+                    const int er2 = rad_event_record(host_buf_ev_[bh], cur_stream());
+                    if (er2 < 0) return abort_step(h, b, dom, ip, n, er2);
+                    host_buf_pending_[bh] = 1;
+                }
+            }
+        }
     }
     if (horacle) oracle_after(h, *horacle, ip, ip.args.n_t);
     return RAD_OK;
@@ -1359,7 +1373,12 @@ void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int
      * would make every issue that omits one opaque, ordered behind its neighbours. */
     const bool count_ok = sc && n_opd <= sc->n_operands && n_opd >= p.n_opd_required;
     o.opaque = p.collective || !count_ok || !ip.row || !ip.row->concurrent;
-    std::pair<uintptr_t, uintptr_t> rd[MAX_OPERANDS + 1], wr[MAX_OPERANDS + 1];
+    constexpr int kHaz2DRows = 16;
+    static const bool haz_2d = [] {
+        const char* e = std::getenv("RADIANCE_HAZ_2D");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    std::pair<uintptr_t, uintptr_t> rd[MAX_OPERANDS * kHaz2DRows + 1], wr[MAX_OPERANDS * kHaz2DRows + 1];
     int n_rd = 0, n_wr = 0;
     for (int i = 0; i < n_opd && !o.opaque; ++i) {
         const RadTensor& tt = t[i];
@@ -1384,6 +1403,21 @@ void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int
         }
         if (o.opaque) break;
         if (empty) continue;
+        /* Exact per-row intervals for 2-D row-major column slices (e.g. grouped o_a into m.oa,
+         * expand into h0): prevents false WAW/RAW bounding-box collisions across disjoint columns. */
+        if (haz_2d && tt.rank == 2 && tt.stride[1] == 1 && tt.shape[0] > 1 &&
+            tt.shape[0] <= kHaz2DRows && tt.shape[1] < tt.stride[0] && (bits % 8) == 0) {
+            const uintptr_t eb = (uintptr_t)(bits / 8);
+            const uintptr_t pitch_b = (uintptr_t)tt.stride[0] * eb;
+            const uintptr_t width_b = (uintptr_t)tt.shape[1] * eb;
+            for (int64_t row = 0; row < tt.shape[0]; ++row) {
+                const uintptr_t rlo = lo + (uintptr_t)row * pitch_b;
+                const std::pair<uintptr_t, uintptr_t> rr{ rlo, rlo + width_b };
+                if (role == RAD_OPD_IN || role == RAD_OPD_INOUT) rd[n_rd++] = rr;
+                if (role == RAD_OPD_OUT || role == RAD_OPD_INOUT) wr[n_wr++] = rr;
+            }
+            continue;
+        }
         const std::pair<uintptr_t, uintptr_t> r{ lo, lo + (uintptr_t)((span * bits + 7) / 8) };
         if (role == RAD_OPD_IN || role == RAD_OPD_INOUT) rd[n_rd++] = r;
         if (role == RAD_OPD_OUT || role == RAD_OPD_INOUT) wr[n_wr++] = r;
@@ -1403,7 +1437,28 @@ void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int
 
 /* See "a host launch is a join" in Ctx::issue_body. */
 int Ctx::host_join(const RadOperand* opd, int n_opd) {
-    return host_join_wait(host_join_drains(opd, n_opd));
+    if (host_join_drains(opd, n_opd)) return host_join_wait(true);
+    bool all_persist = true;
+    for (int i = 0; i < n_opd; ++i) {
+        const RadOperand& o = opd[i];
+        if (o.kind == RAD_OPK_BUF) {
+            if (o.handle >= buf_host_persist_.size() || !buf_host_persist_[o.handle]) {
+                all_persist = false;
+                break;
+            }
+        }
+    }
+    if (all_persist) {
+        for (int i = 0; i < n_opd; ++i) {
+            const RadOperand& o = opd[i];
+            if (o.kind == RAD_OPK_BUF && host_buf_pending_[o.handle]) {
+                RAD_TRY(rad_event_sync(host_buf_ev_[o.handle]));
+                host_buf_pending_[o.handle] = 0;
+            }
+        }
+        return RAD_OK;
+    }
+    return host_join_wait(false);
 }
 
 /* The tables a row gather's issue reads from the mapped tier (runtime/rowprefetch.h):
@@ -1438,8 +1493,12 @@ void Ctx::row_prefetch_plan(const RadArgs& a, const RadOperand* opd, int n_opd, 
 void Ctx::row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n) {
     const int64_t have = rad_tensor_numel(&t[0]);
     const int64_t m = have > 0 && have < n ? have : n;
+    /* Replicated mapped-tier tables (voff == 0) share one file mapping and identical ids across
+     * ranks; having every rank hammer madvise(MADV_WILLNEED) on 350k+ pages simultaneously only
+     * doubles syscall cost and serialises on Linux mmap_lock. Let rank 0 issue the hints. */
+    if (!device_is_host() && world_size_ > 1 && rank_ > 0 && rp.voff == 0 && m * rp.n > kRowAheadInline) return;
     if (m > 0 && rp.n > 0 && m * rp.n > kRowAheadInline && t[0].data &&
-        row_pages_resident(rp, t[0], m, t)) {
+        row_pages_mostly_resident(rp, t[0], m, t, 75)) {
         /* Long and its sampled rows resident: beside the kernel (rowprefetch.h);
          * row_prefetch_done() after its launch. */
         if (!rowpf_worker_) rowpf_worker_ = std::make_unique<RowPrefetchWorker>();
@@ -1480,6 +1539,7 @@ int Ctx::host_join_wait(bool drain) {
         ++n_host_drains_;
         RAD_TRY(rad_stream_sync(cur_stream()));
         host_touch_pending_[lane_] = false;
+        std::fill(host_buf_pending_.begin(), host_buf_pending_.end(), (uint8_t)0);
         if (lane1_) {
             RAD_TRY(rad_stream_sync(lane_ ? stream_ : lane1_));
             host_touch_pending_[lane_ ^ 1] = false;

@@ -131,6 +131,18 @@ struct GlmRouter {
             RAD_ISSUE_N(ctx, op_project, rows, brow_slice(w.input, first, rows, g.n_embd),
                         RAD_W(projection), brow_slice(w.logits, output_first, rows, c.experts));
     }
+    bool project_part(RadCtx* ctx, int64_t first, int64_t rows, int64_t output_first = 0) const {
+        if (split.takes(rows)) {
+            split.step_part(ctx, rows, brow_slice(w.input, first, rows, g.n_embd), projection);
+            return true;
+        }
+        RAD_ISSUE_N(ctx, op_project, rows, brow_slice(w.input, first, rows, g.n_embd),
+                    RAD_W(projection), brow_slice(w.logits, output_first, rows, c.experts));
+        return false;
+    }
+    void project_gather(RadCtx* ctx, int64_t rows, int64_t output_first = 0) const {
+        split.step_gather(ctx, rows, brow_slice(w.logits, output_first, rows, c.experts));
+    }
     /* step()'s second half, for a caller that issues other work behind the projection. */
     void select(RadCtx* ctx, int64_t rows, int64_t output_first = 0) const {
         RAD_ISSUE_N(ctx, op_select, rows, brow_slice(w.logits, output_first, rows, c.experts),

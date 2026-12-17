@@ -966,7 +966,12 @@ SHAPE_FN(attn_local_rel) {
         .t(D, { T, H * hd }).finish("attn_local_rel", operand, out);
 }
 
-SHAPE_ALIAS(swiglu_clamped, silu_mul)
+SHAPE_FN(swiglu_clamped) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n");
+    if (M < 1 || n < 1) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, 2 * n }).t(D, { M, n }).skip().finish("swiglu_clamped", operand, out);
+}
 static int router_bias_topk_shape(const RadParam* p, int n_p, int operand, const char* op,
                                   bool grouped, RadOpdDesc* out) {
     const int64_t M = G("M"), ne = G("n_expert"), k = G("top_k");

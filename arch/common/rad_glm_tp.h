@@ -115,7 +115,7 @@ struct SplitF32Proj {
         cols = n / g.world;
         k = width;
         first_col = g.rank * cols;
-        part = decl_b(b, nm.f("%s.part", name), RAD_F32, { rows, cols });
+        if (!part) part = decl_b(b, nm.f("%s.part", name), RAD_F32, { rows, cols });
         op_part = rw(b,
                      RAD_OP(b, "gemm_nt_f32",
                             RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", cols), RAD_INT("K", k),
@@ -131,14 +131,28 @@ struct SplitF32Proj {
             { part }, { output });
         return part && op_part && op_gather ? RAD_OK : RAD_E_INVAL;
     }
-    bool takes(int64_t rows) const { return min_rows && rows >= min_rows; }
-    void step(RadCtx* ctx, int64_t rows, RadOperand input, rad_weight weight,
-              RadOperand output) const {
+    bool takes(int64_t rows) const {
+        if (!min_rows || rows < min_rows) return false;
+        static const int force_split = []() -> int {
+            const char* e = std::getenv("RADIANCE_SPLIT_F32_ROUTER");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        if (!force_split && cols <= 256) return false;
+        return true;
+    }
+    void step_part(RadCtx* ctx, int64_t rows, RadOperand input, rad_weight weight) const {
         RadOperand slice = RAD_W(weight);
         slice.offset = first_col * k;
         slice.rows = cols;
         RAD_ISSUE_N(ctx, op_part, rows, input, slice, brows(part, rows));
+    }
+    void step_gather(RadCtx* ctx, int64_t rows, RadOperand output) const {
         RAD_ISSUE_N(ctx, op_gather, rows * cols, brows(part, rows), output);
+    }
+    void step(RadCtx* ctx, int64_t rows, RadOperand input, rad_weight weight,
+              RadOperand output) const {
+        step_part(ctx, rows, input, weight);
+        step_gather(ctx, rows, output);
     }
 };
 }

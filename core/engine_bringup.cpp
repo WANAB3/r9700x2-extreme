@@ -2330,11 +2330,17 @@ void Engine::probe_arena_levels() {
                  "size (RadArchProbe::shape_probe_ok)", plugins_.arch_plugin.c_str());
         return;
     }
-    int64_t lo = 1;
+    int64_t lo_raw = 1;
     const int64_t per_seq = std::max<int64_t>(1 + std::max(cfg_.n_spec, 0), drafter_.block);
     const int64_t rows_min = cfg_.max_seqs * per_seq;
-    while (lo < rows_min) lo <<= 1;
-    lo = std::max<int64_t>(lo, 256);
+    while (lo_raw < rows_min) lo_raw <<= 1;
+    int64_t min_lv = 64;
+    if (rows_min <= 16) min_lv = 16;
+    if (const char* ae = std::getenv("RADIANCE_ARENA_MIN_LEVEL"); ae && *ae) {
+        const int64_t v = std::atoll(ae);
+        if (v >= 8 && v <= 512) min_lv = v;
+    }
+    const int64_t lo = std::max<int64_t>(lo_raw, min_lv);
     std::vector<int64_t> want;
     for (int64_t R = lo; R < cfg_.max_tok; R *= 4) want.push_back(R);
     arena_span_rows_ = 0;
@@ -2474,7 +2480,8 @@ int Engine::plan() {
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
              * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
              * reading below, so its queue is already counted there). */
-            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.tp == 1 && !std::getenv("RADIANCE_XP_DISABLE") &&
+            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.tp == 1 &&
+                !std::getenv("RADIANCE_XP_DISABLE") &&
                 (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") && rad_xp_supported(r->device)) {
                 /* Routed layers counted as Ctx::bind_routing does, including a head past the trunk. */
                 int64_t nl = r->program.meta.n_layers;
@@ -2974,9 +2981,17 @@ int Engine::plan() {
          * even world. */
         std::vector<int64_t> rank_stage(ranks_.size(), 0);
         if (vb.stage_per_rank) {
-            const std::vector<int64_t> over = overflow_mib();
+            /* Use actual off-card overflow (not copyless-resident whole-plane demand) when sizing
+             * per-rank prefill staging rings: copyless resident copies are best-effort mirrors and
+             * must not starve the prefill ring when tens of GiB of host pool remain above overflow. */
             int64_t room = cfg_.host_pool_mib * (int64_t)ranks_.size();
-            for (int64_t o : over) room -= o;
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                const int64_t raw_need = facts[i].statics + expert_vram_floor(wfs[i], 0);
+                int64_t diff = std::max<int64_t>(0, raw_need - rank_cfg_[i].vram_weights_mib * kMiB);
+                if (diff > 0 && cfg_.weights_disk_tier)
+                    diff += file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
+                room -= (diff + kMiB - 1) / kMiB;
+            }
             std::string rows;
             for (size_t i = 0; i < ranks_.size(); ++i) {
                 const RankStage st = vram_budget_rank_stage(
@@ -4151,6 +4166,21 @@ int Engine::start() {
             }
         }
         RAD_TRY(r->mover.lend_from(Mover::kLendKV, strips));
+        std::vector<LoanStrip> win_strips;
+        for (const KVGroupPlan& p : r->kv.plans()) {
+            if (!r->kv.win_lendable(p.index) || !p.base) continue;
+            const int64_t lbpb = p.layer_bytes_per_block(), stripe = p.layer_stride();
+            for (int64_t L = 0; L < p.n_layers; ++L) {
+                LoanStrip st;
+                st.top = (char*)p.base + L * stripe + p.pool_blocks() * lbpb;
+                st.bytes = p.pool_blocks() * lbpb;
+                st.unit_bytes = lbpb;
+                st.unit_tokens = p.block_size;
+                win_strips.push_back(st);
+            }
+        }
+        if (!win_strips.empty())
+            RAD_TRY(r->mover.lend_from(Mover::kLendKVWin, win_strips));
         if (r->mover.flex_capacity() > 0) lending_ = true;
     }
     /* The next-layer expert prefetch, where one rank's experts sit in a pinned pool for routed GEMMs
@@ -4380,6 +4410,22 @@ int Engine::start() {
                 for (size_t i = 1; i < ranks_.size(); ++i) {
                     KVManager& f = ranks_[i]->kv;
                     if (tokens < f.loan_tokens()) (void)f.set_loan(tokens);
+                }
+            (void)rad_dev_set(ranks_[0]->device);
+            return st;
+        });
+    if (lending_)
+        ranks_[0]->kv.set_win_reclaim([this](int64_t tokens) -> int {
+            int st = RAD_OK;
+            for (auto& r : ranks_) {
+                if (rad_dev_set(r->device) < 0) { st = RAD_E_DEVICE; break; }
+                st = r->mover.reclaim(Mover::kLendKVWin, tokens, &r->heat);
+                if (st < 0) break;
+            }
+            if (st >= 0)
+                for (size_t i = 1; i < ranks_.size(); ++i) {
+                    KVManager& f = ranks_[i]->kv;
+                    if (tokens < f.win_loan_tokens()) (void)f.set_win_loan(tokens);
                 }
             (void)rad_dev_set(ranks_[0]->device);
             return st;

@@ -2086,7 +2086,7 @@ static const RadConstraint cArMhcPcn4[] = {
 /* Three ranks: the exact wire only. */
 /* Two ranks: exact wire only. */
 static const RadConstraint cArMhcPcn2[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 65536), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_P2P,
     C_EQ("wire", 0),
 };
@@ -4966,6 +4966,12 @@ ROW_DEV_NOTUNE("moe_gather_inv_bf16", "moe_gather_inv", "moe",
     "any M and n; the decode kernel up to 512 slots, the prefill forms above, as moe_gather",
     "bf16 in and out, f32 or bf16 routing weights",
     R4D_PRIO_ONLY, cMoeGather, r4d_rad_moe_gather_inv, nullptr, nullptr, nullptr, r4d_shape_moe_gather_inv),
+
+ROW_DEV_NOTUNE("moe_gather_split2_inv_bf16", "moe_gather_split2_inv", "moe",
+    "single-pass split2 gather of parity-split routed expert outputs + shared arm using precomputed inverse tables",
+    "ye0, ye1, ew, inv0, inv1, [sh, sg], Y; 0-ULP bit-identical to moe_gather_inv(ye0, sh -> Y) + moe_gather_inv(ye1, Y, add_bf16 -> Y)",
+    "bf16 in and out; fp32 accumulation per parity class",
+    R4D_PRIO_ONLY, cMoeGather, r4d_rad_moe_gather_split2_inv),
 
 /* ------------------------------------------------- quantisation, norms and the fusions ------ */
 

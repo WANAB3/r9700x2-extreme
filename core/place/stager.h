@@ -192,8 +192,13 @@ private:
     int32_t  next_ = 0;                /* the next layer to stage this pass */
     /* The next trunk pass's first layers, staged at this pass's end: layers [0, n_early_). */
     int32_t  n_early_ = 0;
+    /* Partial-layer continuation: when the next layer only partially fits while the current layer
+     * still holds part of the ring, its remaining units are staged as soon as the current layer
+     * finishes its last MoE op instead of being permanently read over PCIe in place. */
+    int32_t  partial_li_ = -1;
+    std::vector<int32_t> partial_rem_;
 
-    enum { kStaged, kNone, kLater };
+    enum { kStaged, kPartial, kNone, kLater };
     int  stage_ahead(int32_t cur, bool* resync);
     int  stage_layer(int32_t li, bool now, RadEvent gate, int* got);
     void withdraw_early();

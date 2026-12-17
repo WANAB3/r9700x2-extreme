@@ -702,6 +702,10 @@ struct GateQuant {
      * both and `op_quant` is unset. */
     rad_op op_quant = 0;
     bool clipped = false;
+    /* Optional i32 buffer whose last element holds the live row count (e.g. MoE eoff[n_expert]).
+     * When set on swiglu_clamped, rows >= live are skipped (saves ~50% on gg_split dead tail). */
+    rad_buf live_eoff = 0;
+    int64_t live_eoff_n = 0;
     /* Set before declare: serve the clamped path as one `swiglu_clamped_quant_fp8` where a loaded
      * library declares it and it resolves (E4M3 codes), or as one `swiglu_clamped_had_quant_i8g`
      * (rotated int8 codes, the GLM plugin's). Byte-identical to the pair either way. */
@@ -888,12 +892,20 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                                    RAD_STR("dtype", g.dtype)),
                         RAD_NOWEIGHTS),
                  { gate_up }, { a.x })
-            : rw(b,
-                 RAD_OP(b, step ? "swiglu_step" : "swiglu_clamped",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
-                                   RAD_F64("limit", limit), RAD_STR("dtype", g.dtype)),
-                        RAD_NOWEIGHTS),
-                 { gate_up }, { a.x });
+            : (!step && live_eoff != 0
+                   ? rw(b,
+                        RAD_OP(b, "swiglu_clamped",
+                               RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                          RAD_F64("limit", limit), RAD_STR("dtype", g.dtype)),
+                               RAD_NOWEIGHTS),
+                        { gate_up, live_eoff }, { a.x })
+                   : rw(b,
+                        RAD_OP(b, step ? "swiglu_step" : "swiglu_clamped",
+                               RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                          RAD_F64("limit", limit), RAD_STR("dtype", g.dtype)),
+                               RAD_NOWEIGHTS),
+                        { gate_up }, { a.x }));
+        if (oss || step) live_eoff = 0;
         if (!bf16) {
             if (!a.cq() || !a.cs()) return RAD_E_INVAL;
             const char* qn = hi8 ? "had_quant_act_i8g" : a.q8_fed ? "quant_act_i8g"
@@ -981,8 +993,12 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
         return;
     }
     if (clipped) {
-        RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
-                    brow_slice(a.x, r0, rows, n));
+        if (live_eoff != 0)
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
+                        brow_slice(a.x, r0, rows, n), brows(live_eoff, live_eoff_n));
+        else
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, 2 * n),
+                        brow_slice(a.x, r0, rows, n));
         if (op_quant)
             RAD_ISSUE_N(c, op_quant, rows, brow_slice(a.x, r0, rows, n),
                         brow_slice(a.cq(), r0, rows, n),

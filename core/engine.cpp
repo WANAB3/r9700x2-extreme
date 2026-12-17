@@ -464,7 +464,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
     for (auto& r : ranks_) {
         if (rad_dev_set(r->device) < 0) return refuse(RAD_E_DEVICE, "selecting the park device failed");
         if (r->mover.flex_capacity() > 0) {
-            for (int lender : {Mover::kLendKV, Mover::kLendArena, Mover::kLendFleet})
+            for (int lender : {Mover::kLendKV, Mover::kLendArena, Mover::kLendFleet, Mover::kLendKVWin})
                 if (const int rc = r->mover.reclaim(lender, 0, &r->heat); rc < 0)
                     return refuse(rc, "recalling expert slots failed");
         }
@@ -1456,8 +1456,19 @@ void Engine::tiering_dispatch(Rank& r, int step) {
      * Fill after the swaps: swaps are the policy's decisions, fills only use spare memory, and a
      * fill must not take a move record the next swap needs. The turnover slots stay free behind
      * a staged pass as behind any other, since its swaps use them. */
+    int max_moves = -1;
+    static const int pf_moves = [] {
+        const char* e = std::getenv("RADIANCE_HEAT_PREFILL_MOVES");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    if (pf_moves > 0 && !rows.empty()) {
+        int64_t h0_sum = 0;
+        const int32_t* h0 = rows[0].h;
+        for (int32_t j = 0; j < n_ex; ++j) h0_sum += h0[j] > 0 ? h0[j] : 0;
+        if (h0_sum >= 256) max_moves = pf_moves;
+    }
     std::vector<Swap> swaps;
-    if (r.heat.step(&swaps) < 0) return;
+    if (r.heat.step(&swaps, max_moves) < 0) return;
     /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
     r.mover.swap_demand((int64_t)swaps.size());
     for (const Swap& s : swaps) {
@@ -3619,6 +3630,7 @@ void Engine::loan_tick(bool idle) {
     if (now - loan_last_ns_ < 100000000ull) return;    /* 100 ms */
     loan_last_ns_ = now;
 
+    const bool pf_cont = sched_.prefill_continues();
     /* Under the scheduler's lock: the loan moves rank 0's live mark and free count, which an HTTP
      * thread's cancel changes and /metrics reads under that lock. */
     const auto lk = sched_.hold();
@@ -3644,10 +3656,25 @@ void Engine::loan_tick(bool idle) {
         lending_ = false;
         return;
     }
+    /* Window-group idle prefill headroom (kLendKVWin): lend whenever no chunked prefill is in progress. */
+    const int64_t wcur   = lead.kv.win_loan_tokens();
+    const int64_t wspare = lead.kv.win_spare_tokens();
+    int64_t woffer = wcur;
+    if (wspare < wcur) {
+        woffer = wspare;
+    } else if (!pf_cont && (wspare >= wcur + 256 || (wcur == 0 && wspare > 0))) {
+        woffer = wspare;
+    }
+    int64_t wheld = 0;
+    for (auto& r : ranks_) wheld = std::max(wheld, r->mover.loan_held(Mover::kLendKVWin));
+    if (lead.kv.set_win_loan(std::max(woffer, wheld)) < 0) {
+        woffer = wcur;
+    }
     for (size_t i = 1; i < ranks_.size(); ++i) (void)ranks_[i]->kv.follow(lead.kv);
     for (auto& r : ranks_) {
         if (rad_dev_set(r->device) < 0) continue;
         (void)r->mover.set_loan(Mover::kLendKV, offer);
+        (void)r->mover.set_loan(Mover::kLendKVWin, woffer);
         if (idle) {
             const int st = r->mover.idle_tick(&r->heat);
             if (st < 0) RAD_WARN("rank %d: filling the lent slots while idle: %s", r->index,

@@ -420,7 +420,7 @@ int ar4_settle(ArInst* in, int rank, int world) {
 
 /* Sequence counter allocation in words: 2 * nbw (*_ar_seq.h), then *_ar_link_landed's block
  * counter, padded to a cache line. */
-long kSeqWords(long nbw) { return 2L * nbw + 32; }
+long kSeqWords(long nbw) { return 2L * nbw + 128; }
 #if RAD_AR_EXTENDED
 /* Behind a flags allocation's flags and check words: a 2-rank instance's wake word
  * (r4d_ar_link_wake, r4d_ar_seq.h), on a line of its own. */
@@ -877,8 +877,8 @@ static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, in
     const ArSlotGates g = ar_gates(p, n_p, row_window);
 #if RAD_AR_EXTENDED
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire(CacheKey{ group, rank, world, dt, numel, host, g.whole }, &in, g.row_window,
-                     g.model_window);
+    int rc = acquire_at_least(CacheKey{ group, rank, world, dt, numel, host, g.whole }, &in, g.row_window,
+                              g.model_window);
 #else
     int rc = acquire(CacheKey{ rank, world, dt, numel, host, g.whole }, &in, g.row_window,
                      g.model_window);
@@ -1008,6 +1008,9 @@ extern "C" int RAD_AR_FN(rad_ar_hc_wide_host_init)(const RadParam* p, int n_p, i
  * the ArInst cache key with r4d_rad_ar_hc_wide_init and r4d_rad_ar_init, freeing via
  * r4d_rad_ar_fini. No windowing init yet: its entry has no row loop to carry a message through, so
  * both inits below answer the row's gate with 0 and these instances are whole for any model. */
+#if RAD_AR_EXTENDED
+extern "C" void r4d_ob_pc2_ensure_init();
+#endif
 static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int host,
                             int row_window, void** out) {
     if (!out) return RAD_E_INVAL;
@@ -1031,9 +1034,13 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
     ArInst* in = nullptr;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
     const ArSlotGates g = ar_gates(p, n_p, row_window);
-    int rc = acquire_at_least(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host,
+    const long long M_slot = (world == 2 && wire == 0 && !host && M > 2048) ? 2048LL : M;
+    int rc = acquire_at_least(CacheKey{ group, rank, world, 0 /* bf16 */, M_slot * K, host,
                                         g.whole }, &in, g.row_window, g.model_window);
     if (rc != RAD_OK) return rc;
+#if RAD_AR_EXTENDED
+    if (!host && world == 2) r4d_ob_pc2_ensure_init();
+#endif
     *out = in;
     return RAD_OK;
 }
@@ -2469,9 +2476,12 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, Rad
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
         o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || xc.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    const bool pc2_cap = (in->world == 2 && wire == 0 && !in->host && n <= 5120 && hc <= 4 &&
+                          in->slot_bytes >= 2048L * n * 2L);
+    const long max_rows = pc2_cap ? 65536 : ((in->world == 2 && wire == 0) ? 2048 : 32);
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > max_rows) return RAD_E_SHAPE;
     const long rows = xi.shape[0];
-    if (rows * n > in->max_numel) return RAD_E_SHAPE;
+    if (!pc2_cap && rows * n > in->max_numel) return RAD_E_SHAPE;
 
     auto mat = [](const RadTensor& t, uint32_t dt, long r, long c) {
         return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == r && t.shape[1] == c &&
