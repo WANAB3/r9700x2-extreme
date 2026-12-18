@@ -2,7 +2,11 @@
 
 English | [日本語](README.ja.md)
 
-Strictly-lossless single-stream speculative decode optimizations for **DeepSeek-V4.1-Flash-1214 (UD-IQ1_S + DSpark, 233 GB)** and **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** and **1× R9700 (`TP=1`) AVX-512 hybrid MoE** — plus optional opt-in speed presets (`Lv 1` / `Lv 2`) for Flash-Next when mild quality relaxation is acceptable (default `Lv 0` remains 100% strictly lossless).
+Strictly-lossless single-stream speculative decode optimizations for **DeepSeek-V4.1-Flash-1214 (`UD-IQ1_S` 233 GB / `UD-IQ1_M` 250 GB + DSpark)** and **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** and **1× R9700 (`TP=1`) AVX-512 hybrid MoE** — plus optional opt-in speed presets (`Lv 1` / `Lv 2`) for Flash-Next when mild quality relaxation is acceptable (default `Lv 0` remains 100% strictly lossless).
+
+> **Branches**:
+> - `mod/r9700-extreme-v29` (tag `v2.9-ds41-freeze`, Radiance `v2.9.0` base): **DeepSeek-V4.1-Flash-1214** Wave 1–6 lossless decode & 16K prefill (`UD-IQ1_S` & `UD-IQ1_M` with lossless `IQ2_XS`/`IQ2_S` RDNA4 BF16 WMMA) + GPU-side `advance.hip` sample-prep/burst for Flash-Next.
+> - `mod/r9700-extreme` (Radiance `v2.4.0` base): Original 2×/1× R9700 Qwen3.8-Flash-Next & Qwen4-35B-A3B-FP8 branch (kept untouched).
 
 Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (`v2.9.0`), licensed under **Apache License 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). For general Radiance documentation and other models/GPUs, see upstream or [`docs/`](docs/).
 
@@ -192,7 +196,12 @@ for the full vocabulary. Compare accepted drafts and end-to-end decode, not just
 
 ### DeepSeek-V4.1-Flash-1214 on two R9700s
 
-Edit `model:` (and optional `expert-profile:`) in [`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml), then launch with the calm heat-mover and step-trim tuning (all core Wave 1–4 RDNA4 kernels, `gg_split`, `DS41_CHAIN`, and DSpark adaptive cutoff are enabled by default):
+Supports both **`UD-IQ1_S`** (`233 GB`, `120.77 tok/s` Prod20 / `5,739.9 tok/s` 16K prefill) and **`UD-IQ1_M`** (`250 GB`, lossless `IQ2_XS`/`IQ2_S` RDNA4 WMMA, `99.15 tok/s` Prod20 / `2,856.0 tok/s` 16K prefill, zero disk spill on 128 GiB RAM).
+
+Edit `model:` (and optional `expert-profile:`) in [`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml), then launch with the calm heat-mover and step-trim tuning (all core Wave 1–6 RDNA4 kernels, `gg_split`, `DS41_CHAIN`, `IQ2_XS`/`IQ2_S` WMMA, and DSpark adaptive cutoff are enabled by default):
+
+- **For `UD-IQ1_M`**: set `host-pool-mib: 96000` and `copyless-residents: false` (so the 140 GiB trunk fits cleanly in 64 GiB VRAM + 96 GiB host RAM without SSD spill).
+- **Optional NVMe low-latency tuning (for disk-backed Engram)**: disable NVMe APST power saving (`echo 0 | sudo tee /sys/module/nvme_core/parameters/default_ps_max_latency_us` and `echo on | sudo tee /sys/class/nvme/nvme*/power/control`).
 
 ```bash
 export RADIANCE_API_KEY="change-me"

@@ -2,7 +2,11 @@
 
 [English](README.md) | 日本語
 
-**2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** および **1× R9700（`TP=1`）AVX-512 ハイブリッド MoE** 上で、**DeepSeek-V4.1-Flash-1214（UD-IQ1_S + DSpark, 233 GB）** および **Qwen3.8-Flash-Next IQR-V4（113.32 GiB）** のシングルストリーム投機的デコードを**完全無劣化**のまま極限まで高速化する最適化フォークです。Flash-Next 向けにはデフォルト（`Lv 0`）を 100% 完全無劣化に維持しつつ、軽微な品質緩和を許容できる用途向けの任意スピードプリセット（`Lv 1` / `Lv 2`）も備えています。
+**2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** および **1× R9700（`TP=1`）AVX-512 ハイブリッド MoE** 上で、**DeepSeek-V4.1-Flash-1214（`UD-IQ1_S` 233 GB / `UD-IQ1_M` 250 GB + DSpark）** および **Qwen3.8-Flash-Next IQR-V4（113.32 GiB）** のシングルストリーム投機的デコードを**完全無劣化**のまま極限まで高速化する最適化フォークです。Flash-Next 向けにはデフォルト（`Lv 0`）を 100% 完全無劣化に維持しつつ、軽微な品質緩和を許容できる用途向けの任意スピードプリセット（`Lv 1` / `Lv 2`）も備えています。
+
+> **ブランチ構成**:
+> - `mod/r9700-extreme-v29`（タグ `v2.9-ds41-freeze`、Radiance `v2.9.0` ベース）：**DeepSeek-V4.1-Flash-1214** Wave 1–6 完全無劣化デコード＆16K プレフィル最適化（`UD-IQ1_S` および完全無劣化 `IQ2_XS`/`IQ2_S` RDNA4 BF16 WMMA 対応の `UD-IQ1_M`）＋ Flash-Next 向け GPU 側 `advance.hip` 高速化。
+> - `mod/r9700-extreme`（Radiance `v2.4.0` ベース）：2×/1× R9700 向け Qwen3.8-Flash-Next・Qwen4-35B-A3B-FP8 安定版ブランチ（そのまま保持）。
 
 **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)**（`v2.9.0`）をベースとしており、**Apache License 2.0**（[`LICENSE`](LICENSE), [`NOTICE`](NOTICE)）の下で配布されています。Radiance の一般的なドキュメントや他モデル・他 GPU 向け情報については、上流リポジトリまたは [`docs/`](docs/) を参照してください。
 
@@ -176,7 +180,12 @@ export RADIANCE_HOME="$PWD/build/radiance_home"
 
 ### 2× R9700 での DeepSeek-V4.1-Flash-1214
 
-[`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml) 内の `model:`（および任意の `expert-profile:`）を編集し、Calm ヒートムーバー・ステップトリム環境変数を指定して起動します（Wave 1–4 の RDNA4 カーネル、`gg_split`、`DS41_CHAIN`、DSpark 動的打ち切りはすべてデフォルト有効です）:
+**`UD-IQ1_S`**（233 GB、Prod20 **`120.77 tok/s`** / 16K プレフィル **`5,739.9 tok/s`**）と **`UD-IQ1_M`**（250 GB、完全無劣化 `IQ2_XS`/`IQ2_S` RDNA4 WMMA、Prod20 **`99.15 tok/s`** / 16K プレフィル **`2,856.0 tok/s`**、128 GiB RAM で SSD スピルなし）の両方に対応しています。
+
+[`configs/r9700-x2-ds41-uncensored-lossless.yaml`](configs/r9700-x2-ds41-uncensored-lossless.yaml) 内の `model:`（および任意の `expert-profile:`）を編集し、Calm ヒートムーバー・ステップトリム環境変数を指定して起動します（Wave 1–6 の RDNA4 カーネル、`gg_split`、`DS41_CHAIN`、`IQ2_XS`/`IQ2_S` WMMA、DSpark 動的打ち切りはすべてデフォルト有効です）:
+
+- **`UD-IQ1_M` を使う場合**：`host-pool-mib: 96000`・`copyless-residents: false` に変更してください（64 GiB VRAM + 96 GiB RAM に SSD スピルなしで収まります）。
+- **NVMe 低遅延チューニング（ディスク Engram 向け・任意）**：NVMe の APST 省電力を無効化すると Engram 読み込みレイテンシが安定します（`echo 0 | sudo tee /sys/module/nvme_core/parameters/default_ps_max_latency_us` と `echo on | sudo tee /sys/class/nvme/nvme*/power/control`）。
 
 ```bash
 export RADIANCE_API_KEY="change-me"
