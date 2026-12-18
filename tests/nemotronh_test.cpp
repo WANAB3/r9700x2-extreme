@@ -261,8 +261,8 @@ TEST(lilicorr_replicates_its_two_kv_heads_at_four_ranks) {
                     if (world == 4) {
                         CHECK_EQ(w->span_lo, kv0);
                         CHECK_EQ(w->span_hi, kv0 + 128);
-                        CHECK_EQ(s->span_lo, kv0 / 128);
-                        CHECK_EQ(s->span_hi, kv0 / 128 + 1);
+                        CHECK_EQ(s->span_lo, kv0);
+                        CHECK_EQ(s->span_hi, kv0 + 128);
                     }
                 }
                 const RecWeight* q =
@@ -299,8 +299,8 @@ TEST(nemotronh_tp4_steps_lint_clean_with_the_lilicorr_drafter) {
         /* the drafter ran: its five layers' sinked attention and its keys into the cache */
         const std::vector<std::string> q = issued_ops(b, *v[2]);
         CHECK_EQ(count_issued(q, "attn_paged_sink"), 5);
-        CHECK_EQ(count_issued(q, "kv_store"), 5);
-        CHECK_EQ(count_issued(issued_ops(b, *v[1]), "kv_store"), 5);
+        CHECK_EQ(count_issued(q, "qkv_norm_rope_kv_store"), 5);
+        CHECK_EQ(count_issued(issued_ops(b, *v[1]), "qkv_norm_rope_kv_store"), 5);
     }
 }
 
@@ -496,9 +496,11 @@ TEST(nemotronh_sizing_declares_match_the_real_graph_at_every_arena_level) {
             }
             CHECK_EQ(differ, 0);
             REQUIRE_EQ(small.bufs.size(), full.bufs.size());
-            for (size_t i = 0; i < full.bufs.size(); ++i)
+            for (size_t i = 0; i < full.bufs.size(); ++i) {
+                CHECK_EQ(small.bufs[i].name, full.bufs[i].name);
                 for (uint32_t d = 1; d < full.bufs[i].d.rank; ++d)
                     CHECK_EQ(small.bufs[i].d.shape[d], full.bufs[i].d.shape[d]);
+            }
         }
 }
 
@@ -613,6 +615,27 @@ TEST(an_int8_trunk_quantises_nothing_to_e4m3_that_no_op_reads) {
         auto v = run_passes(b, nemotronh::step, { trunk.get() }, world - 1, world);
         CHECK_PASSES(b, v);
         CHECK_EQ(count_issued(issued_ops(b, *v[0]), "quant_act_fp8"), 0);
+    }
+}
+
+TEST(nemotronh_probe_guards_enc_merge_overflow) {
+    const RadModelMeta empty{};
+    MetaKV ok(empty);
+    ok.set("vision_config.model_type", "radio")
+      .set("vision_config.num_hidden_layers", "2")
+      .set("downsample_ratio", "0.5");
+    RadArchProbe p{};
+    REQUIRE_EQ(nemotronh::probe(ok.meta(), &p), RAD_OK);
+    CHECK_EQ(p.enc_merge, 4);
+
+    for (const char* bad : { "0", "-0.5", "1e-12", "1e-300" }) {
+        MetaKV ov(empty);
+        ov.set("vision_config.model_type", "radio")
+          .set("vision_config.num_hidden_layers", "2")
+          .set("downsample_ratio", bad);
+        RadArchProbe q{};
+        REQUIRE_EQ(nemotronh::probe(ov.meta(), &q), RAD_OK);
+        CHECK_EQ(q.enc_merge, 0);
     }
 }
 

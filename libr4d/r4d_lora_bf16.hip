@@ -71,6 +71,7 @@ struct ShrinkArgs {
     const int32_t*  slot; long long slot_st;
     const uint16_t* la;   long long la_s0, la_s1, la_s2;
     float*          t;    long long t_rs, t_cs;
+    const float*    rs;   long long rs_rs, rs_cs;      /* null: no per-rank scale */
     int             K, group, R, S;                  /* K < 2^31: 32-bit k and k / group */
 };
 
@@ -201,7 +202,10 @@ __global__ __launch_bounds__(256) void lora_shrink_kernel(ShrinkArgs A) {
             acc += x * bf2f(arow[(long long)k * A.la_s2]);
         }
         acc = wave_sum(acc, lane);
-        if (lane == 0) A.t[m * A.t_rs + (long long)j * A.t_cs] = acc;
+        if (lane == 0) {
+            if (A.rs) acc *= A.rs[(long long)s * A.rs_rs + (long long)j * A.rs_cs];
+            A.t[m * A.t_rs + (long long)j * A.t_cs] = acc;
+        }
     }
 }
 
@@ -445,10 +449,12 @@ __global__ __launch_bounds__(kShThreads) void lora_shrink_wmma_kernel(ShrinkTArg
             float v = red[0][i];
             for (int w = 1; w < kShWaves; ++w) v = v + red[w][i];
             if (sh_slot[mm] != s || jg >= A.R) continue;
-            if (T.ks == 1)
+            if (T.ks == 1) {
+                if (A.rs) v *= A.rs[(long long)s * A.rs_rs + (long long)jg * A.rs_cs];
                 A.t[(long long)(m0 + mm) * A.t_rs + (long long)jg * A.t_cs] = v;
-            else
+            } else {
                 T.part[((long long)ks * T.M + m0 + mm) * A.R + jg] = v;
+            }
         }
         __syncthreads();
     }
@@ -477,8 +483,103 @@ __global__ __launch_bounds__(kShThreads) void lora_shrink_wmma_kernel(ShrinkTArg
         const long long o = (long long)(m0 + mm) * A.R + jg, pl = (long long)T.M * A.R;
         float v = T.part[o];
         for (int q = 1; q < T.ks; ++q) v = v + T.part[(long long)q * pl + o];
+        if (A.rs) v *= A.rs[(long long)s * A.rs_rs + (long long)jg * A.rs_cs];
         A.t[(long long)(m0 + mm) * A.t_rs + (long long)jg * A.t_cs] = v;
     }
+}
+
+/* The few-row expand (lora_expand_tiled at M <= kExRowM with V): one thread a column, as
+ * lora_expand_kernel, B's row read 16 bytes at a time, a round's eight loads issued before their
+ * adds and each value used for every row of the step. At decode the tiled block below has a few
+ * live rows of its 32 (one a chat, or a verify step's tokens): it stages [128 x 32] slabs for one
+ * wave of its eight. Here every lane reads its own row of B once a pass, a pass a distinct adapter
+ * among the rows, in row order; t's rows are staged in LDS once a block. MR is M rounded up
+ * (1, 4, 8). Every row's accumulator runs in a pass, with no test in the loop, and only the rows
+ * on the pass's adapter are stored. Each stored output is the scalar row's sequence (acc = 0, j
+ * ascending acc = acc + t*B, d = scale*acc, one rounding into y), so the bytes are the tiled row's
+ * and libref's. The body returns early; the kernel around it is where a chained form's wait and
+ * completion go. */
+constexpr int kExRowThreads = 64, kExRowJ = 64;     /* j a round: eight 16-byte loads */
+constexpr int kExRowM = 8, kExRowR = 256;           /* rows (a verify step's, a few chats'); t's j in LDS */
+typedef float lr_v4f __attribute__((ext_vector_type(4)));
+template <int YDT, int MR>
+__device__ __forceinline__ void lora_expand_row_body(const ExpandTArgs& T) {
+    const ExpandArgs& A = T.b;
+    const int M = T.M;
+    __shared__ __attribute__((aligned(16))) float ts[MR][kExRowR];   /* rows past M: read, never stored */
+#pragma unroll
+    for (int m = 0; m < MR; ++m)
+        if (m < M)
+            for (int j = threadIdx.x; j < A.R; j += kExRowThreads)
+                ts[m][j] = A.t[(long long)m * A.t_rs + (long long)j * A.t_cs];
+    __syncthreads();
+    const long long n = (long long)blockIdx.x * kExRowThreads + threadIdx.x;
+    if (n >= A.N) return;
+    int sl[MR];                                      /* each row's adapter, -1 a base row */
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+        const int s = m < M ? A.slot[(long long)m * A.slot_st] : -1;
+        sl[m] = s >= 0 && s < A.S ? s : -1;          /* a base row: y not read, not written */
+    }
+    for (int p = 0; p < M; ++p) {
+        int s = -1;
+        bool lead = true;                            /* row p is its adapter's first row */
+#pragma unroll
+        for (int m = 0; m < MR; ++m)
+            if (m == p) s = sl[m];
+#pragma unroll
+        for (int m = 0; m < MR; ++m)
+            if (m < p && sl[m] == s) lead = false;
+        if (s < 0 || !lead) continue;
+        const uint16_t* brow = A.lb + (long long)s * A.lb_s0 + n * A.lb_s1;
+        float acc[MR];
+#pragma unroll
+        for (int m = 0; m < MR; ++m) acc[m] = 0.0f;
+        for (int j0 = 0; j0 < A.R; j0 += kExRowJ) {
+            const int nv = imin(kExRowJ, A.R - j0) >> 3;
+            lr_v8s q[kExRowJ / 8];
+#pragma unroll
+            for (int v = 0; v < kExRowJ / 8; ++v)
+                q[v] = v < nv ? *(const lr_v8s*)(brow + j0 + v * 8) : (lr_v8s)(short)0;
+#pragma unroll
+            for (int v = 0; v < kExRowJ / 8; ++v) {
+                if (v >= nv) break;
+                float b[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) b[e] = bf2f((uint16_t)q[v][e]);
+#pragma unroll
+                for (int m = 0; m < MR; ++m) {
+                    const lr_v4f* tp = (const lr_v4f*)&ts[m][j0 + v * 8];
+                    const lr_v4f t0 = tp[0], t1 = tp[1];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) acc[m] = acc[m] + t0[e] * b[e];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) acc[m] = acc[m] + t1[e] * b[4 + e];
+                }
+            }
+        }
+        const float sc = A.sc[(long long)s * A.sc_rs + n * A.sc_cs];
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            if (sl[m] != s) continue;
+            const float d = sc * acc[m];
+            const long long o = (long long)m * A.y_rs + n * A.y_cs;
+            if (YDT == kBF16) {
+                uint16_t* y = (uint16_t*)A.y + o;
+                *y = f2bf(bf2f(*y) + d);
+            } else if (YDT == kF16) {
+                uint16_t* y = (uint16_t*)A.y + o;
+                *y = f32_to_f16(f16_to_f32(*y) + d);
+            } else {
+                float* y = (float*)A.y + o;
+                *y = *y + d;
+            }
+        }
+    }
+}
+template <int YDT, int MR>
+__global__ __launch_bounds__(kExRowThreads) void lora_expand_row_kernel(ExpandTArgs T) {
+    lora_expand_row_body<YDT, MR>(T);
 }
 
 /* Expand, one block a (128 columns, 32 rows, z), 8 waves: wave w owns rows 4w..4w+3 and lane l
@@ -853,6 +954,15 @@ static int shrink_operands(const RadArgs* a, ShrinkArgs* out, int* adt_out, int6
     P.la = (const uint16_t*)LA->data;
     pool3(LA, R, K, &P.la_s0, &P.la_s1, &P.la_s2);
     P.t = (float*)T->data; P.t_rs = t_rs; P.t_cs = t_cs;
+    const RadTensor* RS = a->n_t >= 6 ? rad_arg_in(a, 5) : nullptr;
+    if (RS && RS->dtype == RAD_DT_INVALID) RS = nullptr;
+    if (RS) {
+        if (RS->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (rad_tensor_numel(RS) < S * R) return RAD_E_SHAPE;
+        P.rs = (const float*)RS->data;
+        P.rs_rs = RS->rank >= 2 ? RS->stride[RS->rank - 2] : R;
+        P.rs_cs = RS->rank >= 2 ? RS->stride[RS->rank - 1] : 1;
+    }
     P.K = (int)K; P.R = (int)R; P.S = (int)S;
     if (!P.as) P.group = (int)K;
     *out = P;
@@ -983,13 +1093,14 @@ static void shrink_freed(const char* lo, const char* hi) {
             }
         }
     }
+    if (gone.empty()) return;
     int was = 0;
-    (void)hipGetDevice(&was);
+    const bool had = hipGetDevice(&was) == hipSuccess;
     for (auto& [dev, p] : gone) {
         (void)hipSetDevice(dev);
         (void)hipFree(p);
     }
-    (void)hipSetDevice(was);
+    if (had) (void)hipSetDevice(was);
 }
 [[maybe_unused]] static const int g_shrink_reg = r4d::on_freed(shrink_freed);
 
@@ -1030,6 +1141,20 @@ static void launch_expand_tiled(const ExpandTArgs& P, dim3 grid, RadStream strea
     (void)stream;
     R4D_KLAUNCH(R4D_KNAME(lora_expand_tiled_kernel<YDT, V>), grid, dim3(kExThreads),
                 (hipStream_t)stream, P);
+}
+
+template <int YDT, int MR>
+static void launch_expand_row_m(const ExpandTArgs& P, RadStream stream) {
+    (void)stream;
+    R4D_KLAUNCH(R4D_KNAME(lora_expand_row_kernel<YDT, MR>),
+                dim3((unsigned)((P.b.N + kExRowThreads - 1) / kExRowThreads)), dim3(kExRowThreads),
+                (hipStream_t)stream, P);
+}
+template <int YDT>
+static void launch_expand_row(const ExpandTArgs& P, RadStream stream) {
+    if (P.M == 1)      launch_expand_row_m<YDT, 1>(P, stream);
+    else if (P.M <= 4) launch_expand_row_m<YDT, 4>(P, stream);
+    else               launch_expand_row_m<YDT, kExRowM>(P, stream);
 }
 
 template <int YDT, bool V>
@@ -1145,6 +1270,15 @@ int r4d_rad_lora_expand_tiled(const RadArgs* a, RadStream stream) {
     T.Z = z_fan(rt * nt, P.S, M, kExMT);
     const bool v = P.lb_s2 == 1 && (uintptr_t)P.lb % 16 == 0 && P.lb_s1 % 8 == 0 &&
                    P.lb_s0 % 8 == 0 && P.R % 8 == 0;
+    if (M <= kExRowM && P.R <= kExRowR && v &&
+        (P.N + kExRowThreads - 1) / kExRowThreads <= 0x7fffffff) {
+        switch (ydt) {                                 /* the same bytes, a column a thread */
+            case kBF16: launch_expand_row<kBF16>(T, stream); break;
+            case kF16:  launch_expand_row<kF16>(T, stream);  break;
+            default:    launch_expand_row<kF32>(T, stream);  break;
+        }
+        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
     const dim3 grid((unsigned)nt, (unsigned)rt, (unsigned)T.Z);
     switch (ydt) {
         case kBF16: v ? launch_expand_tiled<kBF16, true>(T, grid, stream)

@@ -16,7 +16,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 
 #if defined(__HIPCC__)
 #define RAD_SPECHUB_HD __host__ __device__
@@ -35,6 +34,11 @@ struct RadMtpCoupleProposeCall {
     int64_t        vocab;
     int64_t        ld_idx, ld_val, ld_draw, st_round, st_row;
     int            round;
+    float          q_temp = 1.0f;    /* Q = softmax(score / q_temp); 1 = the shortlist's own law */
+    int32_t*       tokens = nullptr; /* [M] or [M, 1] optional OUT: column k of proposal tokens */
+    int32_t*       prev   = nullptr; /* [M] or [M, 1] optional OUT: next round's prev token */
+    int64_t        ld_tok  = 0;
+    int64_t        ld_prev = 0;
 };
 
 /* The verify's operands: the sampler's own candidate plane, its parameter rows, the bound state
@@ -89,8 +93,8 @@ int rad_dflash_couple_args(const RadArgs*, RadDflashCoupleCall*);
 /* The geometry/validation the shape hooks and the arg readers share. `op` 0 proposes, 1 verifies. */
 int rad_couple_validate(const RadArgs*, int op, int64_t* M, int64_t* vocab, int64_t* n_cand);
 
-/* The op set. Three schemas, three device rows and three host-reference rows; row/schema index 2 is
- * dflash_couple_propose. */
+/* The op set. Four schemas, four device rows and four host-reference rows; row/schema index 2 is
+ * dflash_couple_propose, index 3 is mtp_trav_verify. */
 #define RAD_SPECHUB_N_OPS 4
 int rad_spechub_schema_count();
 const RadOpSchema* rad_spechub_schema_at(int i);
@@ -118,8 +122,14 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
     for (int i = 0; i < 8; ++i) s.ids[i] = -1;
     if (s.draw.mode == 1) {
         s.status = -1;
+        const float* val = c.val + row * c.ld_val;
+        float kv[8];
+        if (c.q_temp != 1.0f) {
+            for (int i = 0; i < 8; ++i) kv[i] = val[i] / c.q_temp;
+            val = kv;
+        }
         if (s.draw.card == c.card[row] &&
-            rad_mtp_couple_build_q(idx, c.val + row * c.ld_val, c.vocab, &s)) {
+            rad_mtp_couple_build_q(idx, val, c.vocab, &s)) {
             const double u = rad_spechub_uniform(s.draw.seed, s.draw.base,
                                                  RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)c.round);
             s.x = s.ids[rad_mtp_couple_pick(s, u)];
@@ -129,19 +139,13 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
             s.count = 0;
             for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
         }
-    } else if (s.draw.mode == 0) {
-        /* Greedy row: keep idx[0] (greedy argmax) and status 0 so coupling verifiers ignore it,
-         * while recording top-8 softmax Q for adaptive draft depth confidence estimation. */
-        if (!(s.draw.card == c.card[row] &&
-              rad_mtp_couple_build_q(idx, c.val + row * c.ld_val, c.vocab, &s))) {
-            s.count = 0;
-            for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
-        }
     }
     *reinterpret_cast<RadMtpCoupleState*>(c.state + (c.round - 1) * c.st_round + row * c.st_row) = s;
+    if (c.tokens) c.tokens[row * c.ld_tok] = s.x;
+    if (c.prev)   c.prev[row * c.ld_prev]  = s.x;
 }
 
-/* --draft-verify block (abi/rad_mtp_block.h). The sampler marks the chain rows of a request it
+/* --draft-verify block (plugin/spechub/rad_mtp_block.h). The sampler marks the chain rows of a request it
  * verifies as one block by `blk` = the block's length g (the rows 0 .. g-1 bound to rounds 1 .. g,
  * consecutive); the row of round 1 decides the whole block and writes the tokens of rows 0 .. tau,
  * the other rows do nothing (their tokens are written by it). Row i of the block is admitted only
@@ -206,7 +210,7 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_verify_row(const RadMtpCoupleVe
         return;
     }
     int32_t out = -1;
-    /* A RheoSampling node (state.scheme, abi/rad_mtp_rrs.h): the greedy multi-draft verifier. */
+    /* A RheoSampling node (state.scheme, plugin/spechub/rad_mtp_rrs.h): the greedy multi-draft verifier. */
     if (s.scheme != 0) {
         if (rad_mtp_rrs_decide_rheo(s, c.idx + row * c.ld[0], c.val + row * c.ld[1], c.n_cand, c.vocab,
                                     p.seed, p.pos, &out))
@@ -274,126 +278,13 @@ struct RadMtpTravRows {
 /* One request's tree, if `row` is its root: walk it and write the path's tokens. The host
  * reference; the device kernel (spechub.hip, trav_verify) prepares the same tree with a workgroup
  * and runs the same walk. */
-static inline float rad_spechub_verify_tol() {
-    static const float kTol = []() {
-        const char* e = std::getenv("RADIANCE_VERIFY_TOL");
-        if (!e || !*e) return 0.0f;
-        const double v = std::strtod(e, nullptr);
-        if (!(v > 0.0)) return 0.0f;
-        return (float)(v > 0.98 ? 0.98 : v);
-    }();
-    return kTol;
-}
-
-static inline int rad_spechub_verify_entropy() {
-    static const int kEnt = []() {
-        const char* e = std::getenv("RADIANCE_VERIFY_ENTROPY");
-        if (!e || !*e) return 0;
-        return (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T' ||
-                (e[0] == 'o' && e[1] == 'n')) ? 1 : 0;
-    }();
-    return kEnt;
-}
-
 static inline void rad_mtp_trav_verify_root(const RadMtpTravCall& c, int64_t row) {
     if (c.topo[row * c.ld_topo] >= 0) return;
     const int64_t n = rad_mtp_trav_rows(c, row);
-    const auto& p = *reinterpret_cast<const RadSampleParams*>(c.v.params + row * c.v.ld[2]);
-    const float tol = rad_spechub_verify_tol();
-    const int   ent = rad_spechub_verify_entropy();
-    if (tol > 0.0f && p.temp <= 0.0f && !(p.flags & RAD_SP_GREEDY)) {
-        int32_t best_id[RAD_MTP_TRAV_MAX_ROWS];
-        float   best_val[RAD_MTP_TRAV_MAX_ROWS];
-        float   best_p1[RAD_MTP_TRAV_MAX_ROWS];
-        for (int64_t v = 0; v < n; ++v) {
-            const int32_t* ids = c.v.idx + (row + v) * c.v.ld[0];
-            const float*   val = c.v.val + (row + v) * c.v.ld[1];
-            int32_t bid = -1;
-            float   bval = -INFINITY;
-            for (int64_t j = 0; j < c.v.n_cand; ++j) {
-                const int32_t id = ids[j];
-                if (id < 0 || id >= c.v.vocab) continue;
-                const float lv = val[j];
-                if (lv != lv || lv == INFINITY || lv == -INFINITY) continue;
-                if (bid < 0 || lv > bval || (lv == bval && id < bid)) {
-                    bval = lv;
-                    bid = id;
-                }
-            }
-            best_id[v] = bid;
-            best_val[v] = bval;
-            float p1 = 1.0f;
-            if (ent && bid >= 0) {
-                float esum = 0.0f;
-                for (int64_t j = 0; j < c.v.n_cand; ++j) {
-                    const int32_t id = ids[j];
-                    if (id < 0 || id >= c.v.vocab) continue;
-                    const float lv = val[j];
-                    if (lv != lv || lv == INFINITY || lv == -INFINITY) continue;
-                    esum += std::exp(lv - bval);
-                }
-                if (esum > 0.0f) p1 = 1.0f / esum;
-            }
-            best_p1[v] = p1;
-            if (bid >= 0) c.v.token[(row + v) * c.v.ld[4]] = bid;
-        }
-        int cur = 0;
-        for (int step = 0; step < RAD_MTP_TRAV_MAX_DEPTH; ++step) {
-            const int32_t bid = best_id[cur];
-            const float bval = best_val[cur];
-            float eff_tol = tol;
-            if (ent) {
-                const float p1 = best_p1[cur];
-                if (p1 >= 0.85f)      eff_tol = tol * 0.50f;
-                else if (p1 <= 0.60f) eff_tol = std::fmin(0.96f, tol + (0.60f - p1) * 0.45f);
-                else {
-                    const float a = (p1 - 0.60f) / 0.25f;
-                    eff_tol = tol * (1.0f - 0.50f * a);
-                }
-            }
-            const float max_delta = -std::log(1.0f - eff_tol);
-            const int32_t* ids = c.v.idx + (row + cur) * c.v.ld[0];
-            const float*   val = c.v.val + (row + cur) * c.v.ld[1];
-            int pick_u = -1;
-            int32_t pick_tok = -1;
-            for (int64_t u = cur + 1; u < n; ++u) {
-                const int32_t* tp = c.topo + (row + u) * c.ld_topo;
-                if (tp[0] == (int32_t)(row + cur) && tp[1] == bid) {
-                    pick_u = (int)u;
-                    pick_tok = tp[1];
-                    break;
-                }
-            }
-            if (pick_u < 0 && bid >= 0) {
-                float best_cv = -INFINITY;
-                for (int64_t u = cur + 1; u < n; ++u) {
-                    const int32_t* tp = c.topo + (row + u) * c.ld_topo;
-                    if (tp[0] != (int32_t)(row + cur)) continue;
-                    const int32_t dtok = tp[1];
-                    float cv = -INFINITY;
-                    for (int64_t j = 0; j < c.v.n_cand; ++j) {
-                        if (ids[j] == dtok && val[j] == val[j] && val[j] != INFINITY && val[j] > cv)
-                            cv = val[j];
-                    }
-                    if (cv != -INFINITY && (bval - cv) <= max_delta && cv > best_cv) {
-                        best_cv = cv;
-                        pick_u = (int)u;
-                        pick_tok = dtok;
-                    }
-                }
-            }
-            if (pick_u < 0) break;
-            c.v.token[(row + cur) * c.v.ld[4]] = pick_tok;
-            cur = pick_u;
-        }
-        return;
-    }
     const RadMtpTravRows T{ c, row, n };
+    const auto& p = *reinterpret_cast<const RadSampleParams*>(c.v.params + row * c.v.ld[2]);
     RadMtpTravOut o;
-    RadMtpTravOpt opt{};
-    opt.verify_tol = (double)tol;
-    opt.verify_entropy = (ent != 0);
-    const bool walked = rad_mtp_trav_walk(T, 0, p.seed, p.pos, &o, opt);
+    const bool walked = rad_mtp_trav_walk(T, 0, p.seed, p.pos, &o);
     if (!walked) return;
     for (int i = 0; i + 1 < o.n; ++i)
         c.v.token[(row + o.node[i]) * c.v.ld[4]] = c.topo[(row + o.node[i + 1]) * c.ld_topo + 1];

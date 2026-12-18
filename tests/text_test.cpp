@@ -17,7 +17,7 @@
  * there, on the real one too.
  *
  * The tokenizer.json cases compare decoders, pre-tokenisers and a Gemma-shaped encoder with
- * HuggingFace `tokenizers`, whose answers tests/mk_tokenizer_goldens.py baked in below.
+ * HuggingFace `tokenizers`, whose answers tests/gen/mk_tokenizer_goldens.py baked in below.
  */
 #include "rad_test.h"
 
@@ -1001,7 +1001,8 @@ TEST(parse_tokenizer_json_refuses_unknown_components) {
 
 /* A step the tokenizer does not run is refused at load, not passed over on every encode. */
 TEST(a_vocab_with_an_unknown_step_does_not_load) {
-    for (uint32_t kind : { 10u, 41u, 70u, 200u }) {
+    /* 41 is RAD_PRE_DIGIT_GROUPS3 since the digit-groups3 step; 42 is the first kind past it. */
+    for (uint32_t kind : { 10u, 42u, 70u, 200u }) {
         VocabBuild vb;
         vb.kind = RAD_TOK_BPE;
         vb.tokens = { "a" };
@@ -2257,7 +2258,7 @@ TEST(gguf_vocabularies_are_rebuilt_from_the_pre_name) {
 /* ================================================================== normalisation, independently */
 
 /* The four normal forms against CPython's unicodedata, an implementation independent of the ICU
- * the tables were generated from (tests/mk_norm_vectors.py): a third of the codepoints with a
+ * the tables were generated from (tests/gen/mk_norm_vectors.py): a third of the codepoints with a
  * decomposition, every pair that composes, Hangul, and marks in shuffled canonical classes after
  * a base. A regenerated table that is wrong but self-consistent passes the inverse checks above
  * and fails here. The tokeniser's NFC shortcut must give the same text. */

@@ -9,33 +9,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 
 namespace rad {
-
-static float verify_tol_env() {
-    static const float kTol = []() {
-        const char* e = std::getenv("RADIANCE_VERIFY_TOL");
-        if (!e || !*e) return 0.0f;
-        const double v = std::strtod(e, nullptr);
-        if (!(v > 0.0)) return 0.0f;
-        return (float)(v > 0.98 ? 0.98 : v);
-    }();
-    return kTol;
-}
-
-static int verify_topk_env() {
-    static const int kTopK = []() {
-        const char* e = std::getenv("RADIANCE_VERIFY_TOPK");
-        if (!e || !*e) return 4;
-        const long v = std::strtol(e, nullptr, 10);
-        if (v < 2) return 2;
-        if (v > 32) return 32;
-        return (int)v;
-    }();
-    return kTopK;
-}
 
 /* ================================================================== grammar triggers
  *
@@ -188,7 +164,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
 
     cfg_ = cfg;
     couple_ = cfg.draft_coupling;
-    trav_ = (cfg.draft_coupling && cfg.draft_verify_traversal) || (verify_tol_env() > 0.0f);
+    trav_ = cfg.draft_coupling && cfg.draft_verify_traversal;
     if (cfg_.n_vocab_local <= 0) cfg_.n_vocab_local = cfg_.n_vocab / cfg_.world_size;
 
     /* The staged mask covers this rank's shard; the grammar's covers the whole vocabulary.
@@ -244,7 +220,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     /* The coupled state plane, one row per sampled position, PERSIST because an upload fills it
      * before the run phase issues anything. A round's state belongs to the verify row that
      * follows it, so it rides the sampler's row array. */
-    if (couple_ || trav_) {
+    if (couple_) {
         buf_couple_ = decl("sampler.mtp_couple", RAD_U32, rows, RAD_MTP_COUPLE_STATE_WORDS,
                            RAD_BUF_PERSIST);
         if (!buf_couple_) return RAD_E_NOMEM;
@@ -327,7 +303,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     op_pick_      = op_cand("sample_pick");
     /* The coupled verify, over the candidate plane the pick read. A row with no bound state keeps
      * the pick's token; a step with no bound row does not issue it. */
-    if (couple_ || trav_) {
+    if (couple_) {
         RadParam pc[3] = {
             RadParam{ "M", RAD_P_RANGE, 1, rows, nullptr },
             RadParam{ "n_cand", RAD_P_INT, (long long)ncand, 0, nullptr },
@@ -422,7 +398,7 @@ int Sampler::stage_alloc() {
     mask_stage_   = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
     /* The coupled rows, pinned: uploaded every coupled step, and a pageable source would turn the
      * async copy into a staged one with a host bounce (spec §8). */
-    if (couple_ || trav_)
+    if (couple_)
         couple_stage_ = (RadMtpCoupleState*)rad_dev_alloc(
             rows * (int64_t)sizeof(RadMtpCoupleState), RAD_MEM_HOST_PINNED);
     if (trav_)
@@ -443,7 +419,7 @@ int Sampler::stage_alloc() {
     }
 
     if (!params_stage_ || !greedy_stage_ || !late_stage_ || !hist_stage_ || !brk_stage_ ||
-        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || ((couple_ || trav_) && !couple_stage_) ||
+        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || (couple_ && !couple_stage_) ||
         (trav_ && !trav_stage_)) {
         RAD_ERR("sampler: could not pin %s of staging",
                 humanb(rows * (3 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 +
@@ -524,7 +500,10 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
         return refuse("min_p is outside [0,1]", RAD_E_INVAL);
     if (!(sp.typical_p > 0.0f && sp.typical_p <= 1.0f))
         return refuse("typical_p is outside (0,1]", RAD_E_INVAL);
-    if (!(sp.temp >= 0.0f))                 return refuse("temperature must be >= 0", RAD_E_INVAL);
+    if (!(sp.temp >= 0.0f) || !std::isfinite(sp.temp) || (sp.temp > 0.0f && sp.temp < 1e-6f))
+        return refuse("temperature must be 0 or finite and >= 1e-6", RAD_E_INVAL);
+    if (!std::isfinite(sp.freq_penalty) || !std::isfinite(sp.pres_penalty))
+        return refuse("frequency_penalty and presence_penalty must be finite", RAD_E_INVAL);
     if (!(sp.xtc_probability >= 0.0f && sp.xtc_probability <= 1.0f))
         return refuse("xtc_probability is outside [0,1]", RAD_E_INVAL);
     if (!(sp.xtc_threshold >= 0.0f && sp.xtc_threshold <= 1.0f))
@@ -535,18 +514,31 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                    "width of " + std::to_string(cfg_.max_candidates) + " tokens";
         return RAD_E_INVAL;
     }
-    /* The penalty divides a positive logit by rep_penalty, so 0 would make it infinite. */
-    if (penalties_on(sp) && !(sp.rep_penalty > 0.0f))
-        return refuse("rep_penalty must be > 0", RAD_E_INVAL);
+    /* The penalty divides a positive logit by rep_penalty, so 0 or subnormal would make it infinite. */
+    if (penalties_on(sp) && (!(sp.rep_penalty >= 1e-6f && sp.rep_penalty <= 1e6f) ||
+                             !std::isfinite(sp.rep_penalty)))
+        return refuse("rep_penalty must be finite and in [1e-6, 1e6]", RAD_E_INVAL);
     /* The DRY kernels read an allowed length below 1 as 2; refused rather than rewritten. */
-    if (dry_on(sp) && sp.dry_allowed_length < 1)
-        return refuse("dry_allowed_length must be >= 1", RAD_E_INVAL);
+    if (dry_on(sp)) {
+        if (!std::isfinite(sp.dry_multiplier) || !std::isfinite(sp.dry_base) ||
+            !(sp.dry_base >= 1.0f && sp.dry_base <= 1e6f))
+            return refuse("dry_multiplier and dry_base must be finite (dry_base in [1, 1e6])",
+                          RAD_E_INVAL);
+        if (sp.dry_allowed_length < 1)
+            return refuse("dry_allowed_length must be >= 1", RAD_E_INVAL);
+    }
     /* The n-gram ban: an n-gram shorter than 2 is a single-token ban, which the reference defines
      * (an empty prefix) and this chain implements, so 1 is accepted. A negative n or window has no
      * meaning; window 0 is the whole staged history. */
     if (sp.ngram_ban_n < 0)  return refuse("ngram_ban_n is negative", RAD_E_INVAL);
     if (sp.ngram_window < 0)
         return refuse("ngram_window is negative (0 searches the whole history)", RAD_E_INVAL);
+    if (sp.thinking_min_tokens < 0)
+        return refuse("thinking_min_tokens is negative", RAD_E_INVAL);
+    if (sp.thinking_budget < -1)
+        return refuse("thinking_budget is below -1", RAD_E_INVAL);
+    if (sp.thinking_budget >= 0 && sp.thinking_min_tokens > sp.thinking_budget)
+        return refuse("thinking_min_tokens is above thinking_budget", RAD_E_INVAL);
     if (sp.n_probs > RAD_MAX_LOGPROBS) {
         if (why) *why = "at most " + std::to_string(RAD_MAX_LOGPROBS) +
                         " logprobs alternatives may be asked for";
@@ -570,7 +562,7 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
      * rather than the argmax. run() issues the temperature stage only when some chain row has a
      * temperature other than 0 or 1, the two the stage leaves as they are. */
     const bool lp = sp.n_probs >= 0;
-    const bool greedy_chain = sp.greedy() && (vocab_parallel() || lp || (trav_ && verify_tol_env() > 0.0f));
+    const bool greedy_chain = sp.greedy() && (vocab_parallel() || lp);
     const char* missing = nullptr;
     if (!missing) missing = need(lp, op_logprobs_, "sample_logprobs");
     if (!missing) missing = need(sp.greedy() && !greedy_chain, op_argmax_, "sample_argmax");
@@ -587,8 +579,9 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                                  "sample_temp (over the candidates, for temperature last)");
     if (!missing) missing = need(dry_on(sp), op_dry_, "sample_dry");
     if (!missing) missing = need(ngram_ban_on(sp), op_ngram_ban_, "sample_ngram_ban");
-    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_budget >= 0, op_mask_,
-                                 "sample_mask");
+    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_min_tokens > 0 ||
+                                 sp.thinking_budget >= 0 || !sp.suppress_tokens.empty(),
+                                 op_mask_, "sample_mask");
     if (!missing) missing = need(penalties_on(sp), op_penalties_, "sample_penalties");
     if (missing) {
         if (why) *why = std::string("no kernel resolved for '") + missing + "'";
@@ -633,6 +626,7 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
          * whole assistant turn, which opens with text already in the prompt. A lazy grammar's
          * root starts at its trigger (e.g. `<tool_call>`) and would fail on that prefix. */
         spec.prefix = sp.grammar_lazy ? std::string() : sp.grammar_prefix;
+        spec.program = sp.grammar_program;
         RAD_TRY(resolve_triggers(*vocab_, sp.grammar_triggers, &spec.trigger_words,
                                  &spec.trigger_tokens, err));
         RAD_TRY(grammar_create(spec, *vocab_, &st.grammar, err));
@@ -656,6 +650,9 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
     }
 
     st.think.start(sp.reasoning);
+    st.gate = st.grammar && sp.grammar_lazy && sp.grammar_after_reasoning && sp.reasoning.known();
+    st.span = sp.reasoning;
+    st.gthink.start(sp.reasoning);
     seqs_[req_id] = std::move(st);
     return RAD_OK;
 }
@@ -669,10 +666,21 @@ std::vector<uint64_t> Sampler::take_failed() {
     return v;
 }
 
+/* Whether `token`, read after `c`, is reasoning a gated lazy grammar does not see: inside the
+ * block, its opener or its close. Advances `c`. */
+static bool reasoning_token(ReasoningCount& c, const ReasoningSpan& s, int32_t token) {
+    const bool before = c.inside();
+    c.push(s, token);
+    return before || c.inside();
+}
+
 int Sampler::accept_token(uint64_t req_id, int32_t token) {
     auto it = seqs_.find(req_id);
     if (it == seqs_.end()) return RAD_OK;      /* no grammar, nothing to advance */
     if (!it->second.grammar) return RAD_OK;
+    SeqState& sq = it->second;
+    if (sq.gate && reasoning_token(sq.gthink, sq.span, token) && !sq.grammar->constrains())
+        return RAD_OK;
     /* Timed at Debug, like build_step: runs once per accepted token per rank on the step thread,
      * so it is wall time on every constrained token. */
     if ((int)log_level() < (int)Log::Debug) return it->second.grammar->accept_token(token);
@@ -714,20 +722,6 @@ int Sampler::set_mtp_couple(uint64_t req_id, const RadMtpCoupleState* states, in
     SeqState& s = it->second;
     for (int i = 0; i < n; ++i) s.couple[i] = states[i];
     s.couple_n = n;
-    s.couple_is_tree = false;
-    return RAD_OK;
-}
-
-int Sampler::set_mtp_couple_tree(uint64_t req_id, const RadMtpCoupleState* states, int n) {
-    if (!couple_ || n < 0 || n > RAD_MTP_COUPLE_MAX_ROUNDS || (n && !states)) return RAD_E_STATE;
-    const auto it = seqs_.find(req_id);
-    if (it == seqs_.end()) return RAD_E_NOTFOUND;
-    for (int i = 0; i < n; ++i)
-        if (states[i].status == 1 && states[i].draw.seq != req_id) return RAD_E_STATE;
-    SeqState& s = it->second;
-    for (int i = 0; i < n; ++i) s.couple[i] = states[i];
-    s.couple_n = n;
-    s.couple_is_tree = true;
     return RAD_OK;
 }
 
@@ -828,12 +822,14 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         const bool walk_tree = gr && n_pos > 1 && tpar;
         if (walk) gr->push_state();
         bool dead = false;
+        ReasoningCount gwalk = st ? st->gthink : ReasoningCount{};
 
         /* The reasoning budget is walked over the window like the grammar: position k is
          * judged by the committed reply plus drafts 0..k-1. */
-        const bool budget = st && sp.thinking_budget >= 0 && sp.reasoning.known();
+        const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0) &&
+                             sp.reasoning.known();
         ReasoningCount think;
-        if (budget) {
+        if (bounded) {
             if (st->think_seen > (size_t)n_out) {
                 st->think.start(sp.reasoning);
                 st->think_seen = 0;
@@ -844,7 +840,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         }
         const ReasoningCount think0 = think;
         /* --draft-verify block: the chain rows bound from round 1 on, consecutively, are one block
-         * (abi/rad_mtp_block.h); each carries the block's length in `blk` so the verify's round-1
+         * (abi/rad_spechub.h); each carries the block's length in `blk` so the verify's round-1
          * row decides them together. */
         int64_t blk_row0 = -1;
         int     blk_len = 0;
@@ -864,19 +860,29 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             } else {
                 for (; dk < k; ++dk) anc[dk] = r->draft[dk];
             }
-            if (walk && k > 0 && !dead && gr->accept_token(r->draft[k - 1]) < 0) dead = true;
+            /* A gated lazy grammar is offered the drafts as accept_token offers tokens: none of
+             * the reasoning, while it waits for its trigger. */
+            if (walk && k > 0 && !dead &&
+                !(st->gate && reasoning_token(gwalk, st->span, r->draft[k - 1]) &&
+                  !gr->constrains()) &&
+                gr->accept_token(r->draft[k - 1]) < 0)
+                dead = true;
             bool row_dead = false;   /* a tree row whose path the grammar refuses */
             bool pushed   = false;
             if (walk_tree && dk > 0) {
                 RAD_TRY(gr->push_state());
                 pushed = true;
-                for (int32_t t = 0; t < dk && !row_dead; ++t)
+                ReasoningCount gk = st->gthink;
+                for (int32_t t = 0; t < dk && !row_dead; ++t) {
+                    if (st->gate && reasoning_token(gk, st->span, anc[t]) && !gr->constrains())
+                        continue;
                     row_dead = gr->accept_token(anc[t]) < 0;
+                }
             }
-            if (budget && tpar) {
+            if (bounded && tpar) {
                 think = think0;
                 for (int32_t t = 0; t < dk; ++t) think.push(sp.reasoning, anc[t]);
-            } else if (budget && k > 0) {
+            } else if (bounded && k > 0) {
                 think.push(sp.reasoning, r->draft[k - 1]);
             }
             const int64_t row = n_seq_++;
@@ -894,51 +900,36 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             /* Row k verifies draft k against the state its round left. A row with no bound state
              * (the bonus row, a greedy row, an uncoupled step) gets a zeroed one, and the verify
              * leaves the pick's token alone. */
-            if (couple_ || trav_) {
-                couple_stage_[row] = RadMtpCoupleState{};
-            }
             if (couple_) {
+                couple_stage_[row] = RadMtpCoupleState{};
                 const auto sit = seqs_.find(r->id);
-                /* A suffix chain (Request::draft_suffix) was not drawn from the head's law: no row of
-                 * it binds a state, so each is the target's plain draw. */
-                if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix) {
-                    if (tpar && sit->second.couple_is_tree && k < sit->second.couple_n) {
-                        const RadMtpCoupleState& c = sit->second.couple[k];
-                        if (c.status == 1 && c.draw.seq == r->id && c.draw.seed == sp.seed &&
-                            c.pos == (uint64_t)(n_out + dk) &&
-                            rad_mtp_couple_state_valid(c, cfg_.n_vocab)) {
-                            couple_stage_[row] = c;
-                            any_couple_ = true;
-                            ++couple_build_.rows;
-                            auto& q = couple_build_.seqs;
-                            size_t j = 0;
-                            while (j < q.size() && q[j].first != r->id) ++j;
-                            if (j == q.size()) q.emplace_back(r->id, 1);
-                            else               ++q[j].second;
-                        }
-                    } else if (!sit->second.couple_is_tree && k + 1 < n_pos &&
-                               k < sit->second.couple_n) {
-                        const RadMtpCoupleState& c = sit->second.couple[k];
-                        /* Same request and seed, this row's round, position and proposed token
-                         * (rad_mtp_couple_binds); anything else is a stale state from another step. */
-                        if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
-                                                 cfg_.n_vocab)) {
-                            couple_stage_[row] = c;
-                            if (cfg_.draft_verify_block && !tpar) {
-                                if (k == 0) { blk_row0 = row; blk_len = 0; }
-                                if (blk_row0 >= 0 && k == blk_len) {
-                                    ++blk_len;
-                                    for (int64_t j = blk_row0; j <= row; ++j) couple_stage_[j].blk = blk_len;
-                                }
+                /* A suffix or hybrid prompt-lookup chain (Request::draft_suffix / draft_ngram) was
+                 * not drawn from the head's law: no row of it binds a state, so each is the
+                 * target's plain draw. */
+                if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix &&
+                    !r->draft_ngram && k + 1 < n_pos && k < sit->second.couple_n) {
+                    const RadMtpCoupleState& c = sit->second.couple[k];
+                    /* Same request and seed, this row's round, position and proposed token
+                     * (rad_mtp_couple_binds); anything else is a stale state from another step. */
+                    if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
+                                             cfg_.n_vocab)) {
+                        couple_stage_[row] = c;
+                        couple_stage_[row].blk = 0;
+                        couple_stage_[row].pad_ = 0;
+                        if (cfg_.draft_verify_block && !tpar) {
+                            if (k == 0) { blk_row0 = row; blk_len = 0; }
+                            if (blk_row0 >= 0 && k == blk_len) {
+                                ++blk_len;
+                                for (int64_t j = blk_row0; j <= row; ++j) couple_stage_[j].blk = blk_len;
                             }
-                            any_couple_ = true;
-                            ++couple_build_.rows;
-                            auto& q = couple_build_.seqs;
-                            size_t j = 0;
-                            while (j < q.size() && q[j].first != r->id) ++j;
-                            if (j == q.size()) q.emplace_back(r->id, 1);
-                            else               ++q[j].second;
                         }
+                        any_couple_ = true;
+                        ++couple_build_.rows;
+                        auto& q = couple_build_.seqs;
+                        size_t j = 0;
+                        while (j < q.size() && q[j].first != r->id) ++j;
+                        if (j == q.size()) q.emplace_back(r->id, 1);
+                        else               ++q[j].second;
                     }
                 }
             }
@@ -999,23 +990,12 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * Such a row does not carry RAD_SP_GREEDY: candidate stages skip flagged rows, so the
              * pick does not overwrite the argmax's token. */
             const bool want_lp = sp.n_probs >= 0;
-            const bool relaxed_greedy = sp.greedy() && trav_ && n_pos > 1 && r->draft && !want_lp &&
-                                        verify_tol_env() > 0.0f;
             if (sp.greedy()) {
-                if (relaxed_greedy) {
-                    p.top_k     = verify_topk_env();
-                    p.top_p     = 1.0f;
-                    p.min_p     = 0.0f;
-                    p.typical_p = 1.0f;
-                    any_couple_ = true;
-                } else if (vocab_parallel() || want_lp) {
-                    p.top_k = 1;
-                } else {
-                    p.flags |= RAD_SP_GREEDY;
-                }
+                if (vocab_parallel() || want_lp) p.top_k = 1;
+                else                             p.flags |= RAD_SP_GREEDY;
             }
             if (want_lp) p.flags |= RAD_SP_LOGPROBS;
-            if (sp.xtc_probability > 0.0f && !relaxed_greedy) p.flags |= RAD_SP_XTC;
+            if (sp.xtc_probability > 0.0f) p.flags |= RAD_SP_XTC;
             /* Temperature last: the row's temperature goes in the late row and 1 (skipped) in the
              * early one; otherwise the reverse. Every row gets a late row, because the late stage
              * is issued over the whole batch. */
@@ -1134,8 +1114,12 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
-            if (budget && think.inside() && think.body >= sp.thinking_budget)
-                force_close(p, row, sp.reasoning.close);
+            if (bounded && think.inside()) {
+                if (think.body < sp.thinking_min_tokens)
+                    suppress_token(p, row, sp.reasoning.close);
+                else if (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget)
+                    force_close(p, row, sp.reasoning.close);
+            }
             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
 
             if (want_lp) {
@@ -1174,6 +1158,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 }
 
 void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
+    if (close < 0) return;
     uint32_t* dst = mask_stage_ + row * mask_words_;
     const int64_t at = (int64_t)close - cfg_.vocab_off;
     const bool local = at >= 0 && at < cfg_.n_vocab_local;
@@ -1182,7 +1167,7 @@ void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
          * be another rank's column. */
         const bool admitted =
             vocab_parallel()
-                ? close < (int64_t)mask_full_.size() * 32 &&
+                ? close >= 0 && close < (int64_t)mask_full_.size() * 32 &&
                       (mask_full_[(size_t)(close >> 5)] >> (uint32_t)(close & 31)) & 1u
                 : local && (dst[at >> 5] >> (uint32_t)(at & 31)) & 1u;
         if (!admitted) return;
@@ -1195,17 +1180,19 @@ void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
     p.flags |= RAD_SP_MASK;
 }
 
-void Sampler::suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids) {
+void Sampler::suppress_token(DeviceSampleParams& p, int64_t row, int32_t id) {
     uint32_t* dst = mask_stage_ + row * mask_words_;
     if (!(p.flags & RAD_SP_MASK)) {
         std::memset(dst, 0xff, (size_t)mask_words_ * 4);
         p.mask_row = (int32_t)row;
         p.flags |= RAD_SP_MASK;
     }
-    for (int32_t id : ids) {
-        const int64_t at = (int64_t)id - cfg_.vocab_off;
-        if (at >= 0 && at < cfg_.n_vocab_local) dst[at >> 5] &= ~(1u << (uint32_t)(at & 31));
-    }
+    const int64_t at = (int64_t)id - cfg_.vocab_off;
+    if (at >= 0 && at < cfg_.n_vocab_local) dst[at >> 5] &= ~(1u << (uint32_t)(at & 31));
+}
+
+void Sampler::suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids) {
+    for (int32_t id : ids) suppress_token(p, row, id);
 }
 
 int Sampler::build_greedy(int64_t n) {

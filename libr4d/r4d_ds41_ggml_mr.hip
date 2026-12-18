@@ -207,17 +207,15 @@ __device__ __forceinline__ float mr_reduce(const float (&a)[H]) {
 template <int MT, int R>
 constexpr int mr_pd() { return MT * R >= 24 ? 1 : (MT * R >= 8 ? 2 : 4); }
 
-template <int T, int H, int R, int MT, typename OT>
+/* CH `r4dchain`: the chained form (r4d_chain.h); no block returns before its add. */
+template <int T, int H, int R, int MT, typename OT, class CH = R4dUnchained>
 __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     using Q = Gg<T>;
+    if (CH::on) r4d_chain_wait();
     static_assert(H == 1 || H == 2 || H == 4 || H == 8, "row slots a wave");
     constexpr int LPR = 32 / H, VPS = 32 * LPR, PD = mr_pd<MT, R>();
-#ifdef R4D_EMU_HOST   /* tests/r4d_emu: the launch's dynamic LDS (no extern __shared__ on the host) */
-    float* const xs = (float*)emu_dyn_lds();
-#else
     extern __shared__ __attribute__((aligned(16))) float mr_xs[];
     float* const xs = mr_xs;
-#endif
     const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5, nw = (int)blockDim.x >> 5;
     const int g = lane / LPR, i = lane - g * LPR;
     const int nl = ((int)blockIdx.x * nw + wave) * (H * R) + g * R;   /* this lane's first weight row */
@@ -323,6 +321,7 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
             if (i == 0 && m < mc && n < A.N) gg_put((OT*)A.y + (long long)(m0 + m) * A.y_ld + n, v);
         }
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* ------------------------------------------------------------------ forms
@@ -344,40 +343,30 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     return n;
 }
 
-template <int T, typename OT>
+template <int T, typename OT, class CH = R4dUnchained>
 int mr_launch_t(RadStream s, int H, int R, int MT, const GgMrArgs& A, dim3 grid, unsigned thr, unsigned lds) {
 #define MR_CASE(h, r, mt)                                                                                  \
-    if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT>), grid, dim3(thr), lds, A);
+    if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT, CH>), grid, dim3(thr), lds, A);
     MR_FORMS(MR_CASE)
 #undef MR_CASE
     return R4D_GG_MR_DECLINE;
 }
 
+/* `chain`: the chained forms (r4d_chain.h). */
 int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMrArgs& A, dim3 grid, unsigned thr,
-              unsigned lds) {
-#ifdef R4D_EMU_HOST   /* tests/r4d_emu: f32 outputs at every type (a sharper order check than bf16's) */
-    if (f32out) {
-        switch (ty) {
-        case GG_Q5_K: return mr_launch_t<GG_Q5_K, float>(s, H, R, MT, A, grid, thr, lds);
-        case GG_Q6_K: return mr_launch_t<GG_Q6_K, float>(s, H, R, MT, A, grid, thr, lds);
-        case GG_Q8_0: return mr_launch_t<GG_Q8_0, float>(s, H, R, MT, A, grid, thr, lds);
-        default: return R4D_GG_MR_DECLINE;
-        }
-    }
-#endif
-    if (f32out) return ty == GG_Q6_K ? mr_launch_t<GG_Q6_K, float>(s, H, R, MT, A, grid, thr, lds) : R4D_GG_MR_DECLINE;
+              unsigned lds, bool chain = false) {
+#define MR_T(T, OT) (chain ? mr_launch_t<T, OT, r4dchain>(s, H, R, MT, A, grid, thr, lds)                            : mr_launch_t<T, OT>(s, H, R, MT, A, grid, thr, lds))
+    if (f32out) return ty == GG_Q6_K ? MR_T(GG_Q6_K, float) : R4D_GG_MR_DECLINE;
     switch (ty) {
-    case GG_Q5_K: return mr_launch_t<GG_Q5_K, uint16_t>(s, H, R, MT, A, grid, thr, lds);
-    case GG_Q6_K: return mr_launch_t<GG_Q6_K, uint16_t>(s, H, R, MT, A, grid, thr, lds);
-    case GG_Q8_0: return mr_launch_t<GG_Q8_0, uint16_t>(s, H, R, MT, A, grid, thr, lds);
+    case GG_Q5_K: return MR_T(GG_Q5_K, uint16_t);
+    case GG_Q6_K: return MR_T(GG_Q6_K, uint16_t);
+    case GG_Q8_0: return MR_T(GG_Q8_0, uint16_t);
     default: return R4D_GG_MR_DECLINE;
     }
+#undef MR_T
 }
 
 [[maybe_unused]] int mr_cu_count() {
-#ifdef R4D_EMU_HOST
-    return 64;
-#else
     static int cache[64];
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return 64;
@@ -387,7 +376,6 @@ int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMr
         cache[dev] = v;
     }
     return cache[dev];
-#endif
 }
 
 /* ------------------------------------------------------------------ the switch, the pin, the rule */
@@ -496,7 +484,8 @@ int r4d_gg_mr_gemm(RadStream s, const R4dGgMrCall& c) {
     A.x_al = c.x_al;
     std::snprintf(g_mr_last, sizeof g_mr_last, "H%d R%d MT%d WN%d SS%d grid %dx%d lds %u", f.H, f.R, f.MT, f.WN,
                   f.SS, f.gx, f.gy, f.lds);
-    return mr_launch(s, c.ty, c.f32out, f.H, f.R, f.MT, A, dim3((unsigned)f.gx, (unsigned)f.gy), 32u * f.WN, f.lds);
+    return mr_launch(s, c.ty, c.f32out, f.H, f.R, f.MT, A, dim3((unsigned)f.gx, (unsigned)f.gy), 32u * f.WN, f.lds,
+                     c.chain);
 }
 
 /* r4d_gg_mr_pin (bench / test hook, r4d_selftest --mrcheck / --perfmr): h 0 clears the pin (r4d_gg_mr_set
@@ -511,48 +500,3 @@ extern "C" void r4d_gg_mr_pin(int h, int r, int mt, int wn) {
 
 /* The last launch's form ("H4 R2 MT8 WN8 SS4 grid 256x1 lds 32768"), for the bench's lines. */
 extern "C" const char* r4d_gg_mr_last() { return g_mr_last; }
-
-#if defined(R4D_EMU_HOST)
-/* tests/r4d_emu (ds41mr): the stock decode band's launch as gg_gemm issues it (gg_xbuf's staging, rows a wave
- * `rpw`), from this unit's copy of gg_gemv_kernel -- the same source as the plugin's. The grid is capped at 256
- * where gg_gemm launches a block per row group; the rows are independent, so the bits are the same. */
-long long mr_emu_xbuf(int xm, long long K, int* xlm, int* xr, int* kc) {
-    *xr = (int)(K + K / 8);
-    const long long f = 9216 / (K + K / 8);
-    *xlm = (int)(f < xm ? f : xm);
-    long long cc = 9216 / ((long long)xm * 1152);
-    if (cc < 1) cc = 1;
-    const long long kr = (K + 1023) / 1024 * 1024;
-    *kc = (int)(1024LL * cc < kr ? 1024LL * cc : kr);
-    const long long whole = (long long)*xlm * *xr, chunk = (long long)xm * (*kc + *kc / 8);
-    return *xlm >= xm ? whole : (whole > chunk ? whole : chunk);
-}
-template <int T, int RPW, typename OT>
-int mr_emu_stock_t(const R4dGgMrCall& c, unsigned grid, unsigned lds, const GgGemvArgs& A) {
-    return R4D_EMIT(nullptr, (gg_gemv_kernel<T, RPW, false, OT>), dim3(grid), dim3(kGgThreads), lds, A);
-}
-int r4d_gg_mr_emu_stock(const R4dGgMrCall& c, int rpw) {
-    GgGemvArgs A{};
-    A.x = c.x; A.x_ld = c.x_ld;
-    A.w = c.w; A.wtab = nullptr; A.w_ld = c.w_ld; A.w_es = 0;
-    A.y = c.y; A.y_ld = c.y_ld;
-    A.M = c.M; A.N = c.N; A.K = c.K;
-    A.XM = c.M < kGgXM ? c.M : kGgXM;
-    const long long xbuf = mr_emu_xbuf(A.XM, c.K, &A.XLM, &A.XR, &A.KC);
-    const long long nrg = (c.N + 8 * rpw - 1) / (8 * rpw);
-    A.rgpi = 1; A.ipe = (int)nrg;
-    A.x_al = c.x_al;
-    A.live_off = 0; A.x_off = 0;
-    const unsigned grid = (unsigned)(nrg < 256 ? nrg : 256), lds = (unsigned)(xbuf * 4);
-#define MR_EMU_ST(T) \
-    (rpw == 2 ? (c.f32out ? mr_emu_stock_t<T, 2, float>(c, grid, lds, A) : mr_emu_stock_t<T, 2, uint16_t>(c, grid, lds, A)) \
-              : (c.f32out ? mr_emu_stock_t<T, 1, float>(c, grid, lds, A) : mr_emu_stock_t<T, 1, uint16_t>(c, grid, lds, A)))
-    switch (c.ty) {
-    case GG_Q5_K: return MR_EMU_ST(GG_Q5_K);
-    case GG_Q6_K: return MR_EMU_ST(GG_Q6_K);
-    case GG_Q8_0: return MR_EMU_ST(GG_Q8_0);
-    default: return -1;
-    }
-#undef MR_EMU_ST
-}
-#endif

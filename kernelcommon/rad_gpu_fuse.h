@@ -259,17 +259,18 @@ extern "C" int RAD_FUSE_FN(fuse_gated_quant_fp8)(const RadParam* p, int n_p, uin
     /* The shim (r4d_fused_quant.hip) defaults this row's `mode` to 0 (silu). */
     if (!act_is(p, n_p, "silu", "silu")) return RAD_E_UNSUPPORTED;
 
+    const int16_t mid = RAD_FUSE_HAS(present, 3) ? (int16_t)3 : RAD_FUSE_TMP(0);
     switch (step) {
     case 0: {
         /* silu(gate) * up over the packed [M, 2n] plane, into the bf16 the codes are taken over. */
         Step s(out, "silu_mul");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "dtype");
-        return s.wire({ 0, 3 });                    /* gate_up, y */
+        return s.wire({ 0, mid });                  /* gate_up, y */
     }
     case 1: {
         Step s(out, "quant_act_fp8");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "group").mirror(p, n_p, "dtype");
-        return s.wire({ 3, 1, 2 });                 /* x, q, scale */
+        return s.wire({ mid, 1, 2 });               /* x, q, scale */
     }
     default:
         return RAD_E_NOTFOUND;
@@ -366,6 +367,41 @@ extern "C" int RAD_FUSE_FN(fuse_router_sigmoid_topk_scatter)(const RadParam* p, 
     }
 }
 
+/* ==========================================================================================
+ * router_ernie_topk_scatter -- ERNIE-5.5's selection and the sort over its ids in one launch.
+ * (kernel: libgeneric/gen_router.hip, router_ernie_scatter_kernel)
+ *
+ * Operands: [0] logits  [1] bias  [2] scale  [3] ids  [4] weights  [5] sorted_tok
+ *           [6] expert_offset  [7] expert_count  [8] inverse?
+ */
+extern "C" int RAD_FUSE_FN(fuse_router_ernie_topk_scatter)(const RadParam* p, int n_p,
+                                                           uint64_t present, int step,
+                                                           RadFuseStep* out) {
+
+    if (!out) return RAD_E_INVAL;
+    const int64_t ne = pi(p, n_p, "n_expert"), nl = pi(p, n_p, "n_local", ne);
+    if (ne <= 0 || nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+
+    switch (step) {
+    case 0: {
+        Step s(out, "router_ernie_topk");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n_expert").mirror(p, n_p, "top_k")
+         .mirror(p, n_p, "norm").mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2, 3, 4 });           /* logits, bias, scale, ids, weights */
+    }
+    case 1: {
+        const bool inv = RAD_FUSE_HAS(present, 8) != 0;
+        Step s(out, inv ? "moe_scatter_inv" : "moe_scatter");
+        s.mirror(p, n_p, "M").pint("n_expert", nl).mirror(p, n_p, "top_k")
+         .mirror_opt(p, n_p, "expert_base").mirror_opt(p, n_p, "protect");
+        if (inv) return s.wire({ 3, 5, 6, 7, 8 });  /* expert_ids, sorted_tok, offset, count, inverse */
+        return s.wire({ 3, 5, 6, 7 });              /* expert_ids, sorted_tok, offset, count */
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
 #if !RAD_FUSE_GEN_ONLY
 /* ==========================================================================================
  * gate_quant_fp8 -- the same epilogue with the gate in its own operand.
@@ -429,6 +465,7 @@ extern "C" int RAD_FUSE_FN(fuse_gate_quant_fp8)(const RadParam* p, int n_p, uint
     if (!act_is(p, n_p, "sigmoid", "sigmoid")) return RAD_E_UNSUPPORTED;
 #endif
 
+    const int16_t out_mid = RAD_FUSE_HAS(present, 4) ? (int16_t)4 : RAD_FUSE_TMP(1);
     switch (step) {
     case 0: {
         /* sigmoid(gate) rounded to bf16: the buffer the unfused pair had between them. */
@@ -439,12 +476,12 @@ extern "C" int RAD_FUSE_FN(fuse_gate_quant_fp8)(const RadParam* p, int n_p, uint
     case 1: {
         Step s(out, "mul");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "dtype");
-        return s.wire({ RAD_FUSE_TMP(0), 1, 4 });   /* a, b, y */
+        return s.wire({ RAD_FUSE_TMP(0), 1, out_mid }); /* a, b, y */
     }
     case 2: {
         Step s(out, "quant_act_fp8");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "group").mirror(p, n_p, "dtype");
-        return s.wire({ 4, 2, 3 });                 /* x, q, scale */
+        return s.wire({ out_mid, 2, 3 });           /* x, q, scale */
     }
     default:
         return RAD_E_NOTFOUND;
@@ -1088,7 +1125,8 @@ extern "C" int RAD_FUSE_FN(fuse_ar_mhc_post_collapse_rmsnorm)(const RadParam* p,
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     const int64_t world = pi(p, n_p, "world_size");
-    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 || world != 4)
+    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 ||
+        (world != 3 && world != 4))
         return RAD_E_UNSUPPORTED;
     switch (step) {
     case 0: {

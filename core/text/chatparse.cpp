@@ -1,5 +1,6 @@
 #include "text/chatparse.h"
 #include "text/chatfmt.h"
+#include "rad_internal.h"
 
 /* Bind time only: the schema resolution that decides which arguments are strings. The grammar
  * generator uses the same function, so parser and grammar agree on every type. Nothing from
@@ -128,7 +129,9 @@ private:
  * format's grammar accepts as a JSON-typed argument, quirks included, because the answer decides
  * whether the argument is typed or text:
  *
- *   * no whitespace before the value, any whitespace after and inside it;
+ *   * no whitespace before the value (St::ValJson strips at most one format-punctuation leading
+ *     newline when lead_newline() is true before feeding JsonScan), any whitespace after and
+ *     inside it;
  *   * a number may not be followed by a character that could have continued it (`01`, `1.`, `1-`
  *     are not numbers), while `true` and `null` may be followed by anything;
  *   * a raw control character or a non-JSON escape fails a string, as the schema's string rule
@@ -144,7 +147,10 @@ class JsonScan {
 public:
     enum Res : uint8_t { More, Fail, Done };
 
-    void reset() { st_ = Value; stack_.clear(); lit_ = nullptr; lpos_ = 0; need_ = 0; }
+    void reset(uint8_t root_types = COMMON_SCHEMA_TYPE_ALL) {
+        st_ = Value; stack_.clear(); lit_ = nullptr; lpos_ = 0; need_ = 0;
+        root_types_ = root_types;
+    }
 
     Res push(unsigned char c) {
         for (;;) {
@@ -185,15 +191,27 @@ public:
                 if (c >= '1' && c <= '9') { st_ = NumInt; return More; }
                 return Fail;
             case NumZero:
-                if (c == '.') { st_ = NumDot; return More; }
-                if (c == 'e' || c == 'E') { st_ = NumE; return More; }
+                if (c == '.') {
+                    if (stack_.empty() && !(root_types_ & COMMON_SCHEMA_TYPE_NUMBER)) return Fail;
+                    st_ = NumDot; return More;
+                }
+                if (c == 'e' || c == 'E') {
+                    if (stack_.empty() && !(root_types_ & COMMON_SCHEMA_TYPE_NUMBER)) return Fail;
+                    st_ = NumE; return More;
+                }
                 if (num_continues(c)) return Fail;
                 st_ = After;
                 continue;
             case NumInt:
                 if (c >= '0' && c <= '9') return More;
-                if (c == '.') { st_ = NumDot; return More; }
-                if (c == 'e' || c == 'E') { st_ = NumE; return More; }
+                if (c == '.') {
+                    if (stack_.empty() && !(root_types_ & COMMON_SCHEMA_TYPE_NUMBER)) return Fail;
+                    st_ = NumDot; return More;
+                }
+                if (c == 'e' || c == 'E') {
+                    if (stack_.empty() && !(root_types_ & COMMON_SCHEMA_TYPE_NUMBER)) return Fail;
+                    st_ = NumE; return More;
+                }
                 if (num_continues(c)) return Fail;
                 st_ = After;
                 continue;
@@ -270,26 +288,44 @@ private:
     }
 
     Res start_value(unsigned char c) {
+        const uint8_t allowed = stack_.empty() ? root_types_ : uint8_t(COMMON_SCHEMA_TYPE_ALL);
         switch (c) {
         case '{':
-            if (stack_.size() >= kMaxDepth) return Fail;
+            if (!(allowed & COMMON_SCHEMA_TYPE_OBJECT) || stack_.size() >= kMaxDepth) return Fail;
             stack_.push_back('{'); st_ = ObjOpen; return More;
         case '[':
-            if (stack_.size() >= kMaxDepth) return Fail;
+            if (!(allowed & COMMON_SCHEMA_TYPE_ARRAY) || stack_.size() >= kMaxDepth) return Fail;
             stack_.push_back('['); st_ = ArrOpen; return More;
-        case '"': st_ = Str; key_ = false; need_ = 0; return More;
-        case '-': st_ = NumMinus; return More;
-        case '0': st_ = NumZero; return More;
-        case 't': st_ = Lit; lit_ = "true";  lpos_ = 1; return More;
-        case 'f': st_ = Lit; lit_ = "false"; lpos_ = 1; return More;
-        case 'n': st_ = Lit; lit_ = "null";  lpos_ = 1; return More;
+        case '"':
+            if (!(allowed & COMMON_SCHEMA_TYPE_STRING)) return Fail;
+            st_ = Str; key_ = false; need_ = 0; return More;
+        case '-':
+            if (!(allowed & (COMMON_SCHEMA_TYPE_INTEGER | COMMON_SCHEMA_TYPE_NUMBER))) return Fail;
+            st_ = NumMinus; return More;
+        case '0':
+            if (!(allowed & (COMMON_SCHEMA_TYPE_INTEGER | COMMON_SCHEMA_TYPE_NUMBER))) return Fail;
+            st_ = NumZero; return More;
+        case 't':
+            if (!(allowed & COMMON_SCHEMA_TYPE_BOOLEAN)) return Fail;
+            st_ = Lit; lit_ = "true";  lpos_ = 1; return More;
+        case 'f':
+            if (!(allowed & COMMON_SCHEMA_TYPE_BOOLEAN)) return Fail;
+            st_ = Lit; lit_ = "false"; lpos_ = 1; return More;
+        case 'n':
+            if (!(allowed & COMMON_SCHEMA_TYPE_NULL)) return Fail;
+            st_ = Lit; lit_ = "null";  lpos_ = 1; return More;
         default:
-            if (c >= '1' && c <= '9') { st_ = NumInt; return More; }
+            if (c >= '1' && c <= '9') {
+                if (!(allowed & (COMMON_SCHEMA_TYPE_INTEGER | COMMON_SCHEMA_TYPE_NUMBER)))
+                    return Fail;
+                st_ = NumInt; return More;
+            }
             return Fail;
         }
     }
 
     St                st_ = Value;
+    uint8_t           root_types_ = COMMON_SCHEMA_TYPE_ALL;
     std::vector<char> stack_;
     const char*       lit_ = nullptr;
     size_t            lpos_ = 0;
@@ -303,7 +339,6 @@ private:
  * two-character escapes where JSON has one, \u00XX in lower-case hex for other control
  * characters, and everything else (DEL and UTF-8 included) verbatim. */
 void json_escape_into(std::string& out, const char* p, size_t n) {
-    static const char hex[] = "0123456789abcdef";
     const char* run = p;
     const char* e = p + n;
     for (; p < e; ++p) {
@@ -321,8 +356,8 @@ void json_escape_into(std::string& out, const char* p, size_t n) {
         case '\t': out += "\\t"; break;
         default:
             out += "\\u00";
-            out += hex[c >> 4];
-            out += hex[c & 15];
+            out += kHexDigits[c >> 4];
+            out += kHexDigits[c & 15];
         }
     }
     out.append(run, (size_t)(e - run));
@@ -479,10 +514,10 @@ public:
         std::string_view v(buf_);
         if (!head_) {
             if (lead_) v = strip_leading_newline(v);
-            if (trail_) v = strip_trailing_newline(v);
+            if (trail_ && !partial) v = strip_trailing_newline(v);
             if (cdata_) unwrap_cdata(v, partial);
         } else {
-            if (trail_) v = strip_trailing_newline(v);
+            if (trail_ && !partial) v = strip_trailing_newline(v);
             if (opened_) strip_cdata_close(v, partial);
         }
         emit(v.data(), v.size(), out);
@@ -736,7 +771,11 @@ struct ReplyFormat::Impl {
     /* call_close's core, when distinct from what else may follow inside a call, so a wrapped
      * call missing its own close is ended by its wrapper's. */
     std::string cc_core;
-    Dfa think, think_breaks, text, arg_name, value, junk, arg_name_loose, value_loose;
+    /* Tagged family that writes a value on lines of its own (Qwen's), with an argument tag and a
+     * call end: a text value's suffix closes the value only where what follows fits the call
+     * (St::ValClose), so a value may hold its own suffix. */
+    bool look_close = false;
+    Dfa think, think_breaks, text, arg_name, value, junk, arg_name_loose, value_loose, cdata_end;
     size_t longest = 0;       /* the longest delimiter */
 
     /* Object family. `object`: a call's arguments are one object. `ns_object`: the object's own
@@ -765,6 +804,8 @@ struct ReplyFormat::Impl {
     /* reasoning_anywhere: content is also scanned for a later block's opener and a stray close,
      * after the call openers (text_think) or alone when the request has no calls (think_only). */
     Dfa text_think, think_only;
+    /* Harmony (GPT-OSS): header terminator and body terminator automata. */
+    Dfa harmony_hdr, harmony_body;
 };
 
 ReplyFormat::ReplyFormat() : impl_(std::make_unique<Impl>()) {}
@@ -786,6 +827,13 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
     std::shared_ptr<ReplyFormat> r(new ReplyFormat());
     Impl& m = *r->impl_;
     m.f = f;
+    if (f.harmony()) {
+        m.harmony_hdr.build({ "<|message|>", "<|end|>", "<|call|>", "<|return|>" });
+        m.harmony_body.build({ "<|end|>", "<|call|>", "<|return|>", "<|start|>" });
+        m.longest = std::string("<|constrain|>").size();
+        *out = std::move(r);
+        return RAD_OK;
+    }
     split_ws(f.reasoning_open, &m.open_core, &m.open_trail);
     split_ws(f.reasoning_close, &m.close_core, &m.close_trail);
     split_ws(f.name_suffix, &m.ns_core, &m.ns_trail);
@@ -880,11 +928,13 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
         }
         m.value.build({ f.arg_value_suffix });
         m.value_loose.build({ m.value_core });
+        m.cdata_end.build({ std::string(kCdClose) });
         split_ws(f.call_close, &m.cc_core, &trail);
         auto apart = [](const std::string& a, const std::string& b) {
             return a.find(b) == std::string::npos && b.find(a) == std::string::npos;
         };
         if (!apart(m.cc_core, f.arg_prefix) || !apart(m.cc_core, m.end_core)) m.cc_core.clear();
+        m.look_close = f.value_newlines && !f.arg_prefix.empty() && !m.end_core.empty();
         std::vector<std::string> junk{ f.arg_prefix, m.end_core };
         if (!m.cc_core.empty()) junk.push_back(m.cc_core);
         if (!m.section_close_core.empty()) {
@@ -910,7 +960,9 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
 
 namespace {
 struct Param {
-    bool typed = false;       /* read as JSON when it parses as JSON */
+    enum Mode : uint8_t { String, Json, Mixed };
+    Mode    mode = String;    /* String: always text; Json: JSON/Python; Mixed: allowed JSON or text */
+    uint8_t json_types = 0;   /* Mixed: bitmask of allowed non-string common_schema_type */
 };
 struct Tool {
     std::string name;
@@ -921,6 +973,13 @@ struct Tool {
     bool has_props = false;
     bool has_required = false;
 };
+
+/* Deciding whether a value's suffix closed the value (St::ValClose) reads ahead over the
+ * whitespace the grammar's `space` admits (a blank, or up to two newlines and twenty blanks),
+ * then the next argument's tag or the call's close. A name is read up to the longest declared
+ * one or this long, whichever is longer. */
+constexpr size_t kCloseWs   = 24;
+constexpr size_t kLookName  = 64;
 
 /* DeepSeek-V4.1's unconstrained output has been seen to write DSML tags with the typed argument
  * tags but without the `invoke` prefix on the first call (`<skill_view">`), or with a bare
@@ -949,59 +1008,62 @@ static bool loose_call_open(std::string_view s, size_t at, const std::vector<Too
         p += kDsml.size();
         while (p < s.size() && is_ws((unsigned char)s[p])) ++p;
     }
-    if (p + 7 <= s.size() && s.compare(p, 7, "invoke ") == 0) {
-        const size_t q = s.find("name=\"", p);
-        if (q == std::string_view::npos || q + 6 >= s.size()) return false;
-        const size_t e = s.find('"', q + 6);
+    const size_t tag_end = s.find_first_of("<>", p);
+    if (tag_end == std::string_view::npos || s[tag_end] != '>') return false;
+    const std::string_view tag = s.substr(0, tag_end);
+    if (p + 7 <= tag.size() && tag.compare(p, 7, "invoke ") == 0) {
+        const size_t q = tag.find("name=\"", p);
+        if (q == std::string_view::npos || q + 6 >= tag.size()) return false;
+        const size_t e = tag.find('"', q + 6);
         if (e == std::string_view::npos) return false;
-        name.assign(s.substr(q + 6, e - (q + 6)));
+        name.assign(tag.substr(q + 6, e - (q + 6)));
         if (!tool_declared(tools, name)) return false;
-        body = s.find('>', e);
-        return body != std::string_view::npos && ++body != 0;
+        body = tag_end + 1;
+        return true;
     }
     size_t q = p;
-    while (q < s.size() && (isalnum((unsigned char)s[q]) || s[q] == '_' || s[q] == '.' ||
-                            s[q] == ':' || s[q] == '-')) ++q;
+    while (q < tag.size() && (isalnum((unsigned char)tag[q]) || tag[q] == '_' || tag[q] == '.' ||
+                              tag[q] == ':' || tag[q] == '-')) ++q;
     if (q == p) return false;
-    name.assign(s.substr(p, q - p));
+    name.assign(tag.substr(p, q - p));
     if (!tool_declared(tools, name)) return false;
-    while (q < s.size() && is_ws((unsigned char)s[q])) ++q;
-    if (q >= s.size() || (s[q] != '>' && s[q] != '"')) return false;
-    body = s.find('>', q);
-    return body != std::string_view::npos && ++body != 0;
+    while (q < tag.size() && is_ws((unsigned char)tag[q])) ++q;
+    if (q < tag.size() && tag[q] != '"') return false;
+    body = tag_end + 1;
+    return true;
 }
 
 /* The argument tag after `at`: `<... parameter name="ARG" string="true|false">value</parameter>`.
  * The value is returned with its tag removed; `is_text` follows the tag's `string` attribute. */
 static bool loose_argument(std::string_view s, size_t at, size_t end, std::string& name,
                            std::string& value, bool& is_text, size_t& next_arg) {
-    const size_t p = s.find("parameter", at);
-    if (p == std::string_view::npos || p >= end) return false;
-    const size_t q = s.find("name=\"", p);
-    if (q == std::string_view::npos || q + 6 >= end) return false;
-    const size_t e = s.find('"', q + 6);
-    if (e == std::string_view::npos || e >= end) return false;
-    name.assign(s.substr(q + 6, e - (q + 6)));
-    const size_t close = s.find('>', e);
-    if (close == std::string_view::npos || close >= end) return false;
-    const size_t tail1 = s.find("</parameter", close + 1);
-    const size_t tail2 = s.find("</" + std::string(kDsml) + " parameter", close + 1);
+    const std::string_view sub = s.substr(0, std::min(end, s.size()));
+    const size_t p = sub.find("parameter", at);
+    if (p == std::string_view::npos) return false;
+    const size_t q = sub.find("name=\"", p);
+    if (q == std::string_view::npos || q + 6 >= sub.size()) return false;
+    const size_t e = sub.find('"', q + 6);
+    if (e == std::string_view::npos) return false;
+    name.assign(sub.substr(q + 6, e - (q + 6)));
+    const size_t close = sub.find('>', e);
+    if (close == std::string_view::npos) return false;
+    const size_t tail1 = sub.find("</parameter", close + 1);
+    const size_t tail2 = sub.find("</" + std::string(kDsml) + " parameter", close + 1);
     size_t tail = std::string_view::npos;
-    if (tail1 != std::string_view::npos && tail1 <= end) tail = tail1;
-    if (tail2 != std::string_view::npos && tail2 <= end &&
-        (tail == std::string_view::npos || tail2 < tail))
+    if (tail1 != std::string_view::npos) tail = tail1;
+    if (tail2 != std::string_view::npos && (tail == std::string_view::npos || tail2 < tail))
         tail = tail2;
     if (tail == std::string_view::npos) return false;
-    const size_t gt = s.find('>', tail);
-    next_arg = (gt == std::string_view::npos || gt >= end) ? end : gt + 1;
+    const size_t gt = sub.find('>', tail);
+    next_arg = (gt == std::string_view::npos) ? sub.size() : gt + 1;
     is_text = true;
-    const size_t type = s.find("string=\"", e);
+    const size_t type = sub.find("string=\"", e);
     if (type != std::string_view::npos && type < close) {
-        const size_t type_end = s.find('"', type + 8);
+        const size_t type_end = sub.find('"', type + 8);
         if (type_end != std::string_view::npos && type_end < close)
-            is_text = s.compare(type + 8, type_end - (type + 8), "false") != 0;
+            is_text = sub.compare(type + 8, type_end - (type + 8), "false") != 0;
     }
-    value.assign(s.substr(close + 1, tail - (close + 1)));
+    value.assign(sub.substr(close + 1, tail - (close + 1)));
     return true;
 }
 
@@ -1081,12 +1143,19 @@ struct ReplyParser::Impl {
     std::string  tail;             /* the part of the generation prompt the reply continues */
     bool         calls = false;    /* the request sent tools and the format has calls */
     bool         breaks = false;   /* an unclosed reasoning block ends at a call */
+    /* ...but only once the block is known never to close: a call opener in an open block is held
+     * until the block's close (it was reasoning, a call quoted while thinking) or the reply's end
+     * (it was a call, after a close the model skipped). A format whose reasoning sits between
+     * calls (ChatFormat::reasoning_anywhere) reads the call at once, as before. */
+    bool         defer = false;
     bool         pure = false;     /* no reasoning, calls or document: every byte is content */
     /* A reasoning block may open later in the reply too (ChatFormat::reasoning_anywhere), and
      * this request extracts reasoning. */
     bool         anywhere = false;
     std::vector<Tool> tools;
     std::unordered_map<std::string, size_t> by_name;
+    size_t       longest_param = 0; /* the longest declared argument name, of any tool */
+    size_t       longest_tool = 0;  /* and the longest tool name */
     std::vector<std::string> terminators;
     Dfa          terms;
 };
@@ -1103,9 +1172,25 @@ size_t ReplyParser::hold_bound() const {
     size_t frame = 0;
     if (!F.f.message_open.empty())
         frame = F.f.message_open.size() + std::max(F.open_core.size(), F.f.content_open.size());
+    /* A value's suffix held while what follows decides it (St::ValClose): whitespace, then the
+     * next argument's tag and name, or the call's close, whitespace, and the wrapper's close or
+     * the next call's opener, whitespace and name. */
+    size_t look = 0;
+    if (F.look_close) {
+        const size_t next_call = F.co_core.size() + kCloseWs + F.f.name_prefix.size() +
+                                 impl_->longest_tool + F.ns_core.size();
+        look = F.f.arg_value_suffix.size() + kCloseWs +
+               std::max(F.f.arg_prefix.size() + std::max(impl_->longest_param, kLookName) +
+                            std::max(F.name_end_core.size(), F.name_end_json_core.size()),
+                        F.end_core.size() + kCloseWs +
+                            std::max({ F.cc_core.size(), F.section_close_core.size(), next_call }));
+    }
+    const size_t think_hold_cap = impl_->defer ? (size_t(32) << 10) : 0;
     return F.longest + frame + std::max(term, kFenceOpen.size()) + ValueOut::kHead + 1 +
-           3 * 3 + ValueOut::kScalar;
+           3 * 3 + ValueOut::kScalar + look + think_hold_cap;
 }
+
+bool ReplyParser::holds_calls_in_reasoning() const { return impl_->defer; }
 
 ReasoningMarkers ReplyParser::reasoning() const {
     const ReplyFormat::Impl& F = impl_->fmt->impl();
@@ -1133,6 +1218,7 @@ static int bind_tools(const ReplyFormat::Impl& F, const ojson& tools, ReplyParse
             const auto& func = tool.at("function");
             Tool t;
             t.name = func.at("name").get<std::string>();
+            P->longest_tool = std::max(P->longest_tool, t.name.size());
             auto params = func.contains("parameters") ? func.at("parameters") : ojson::object();
             const auto properties = params.contains("properties") ? params.at("properties")
                                                                  : ojson::object();
@@ -1146,7 +1232,18 @@ static int bind_tools(const ReplyFormat::Impl& F, const ojson& tools, ReplyParse
                  * undeclared arm as text (chatfmt.cpp); the parser does the same. */
                 if (!required.count(pname) && info.unsatisfiable(pschema)) continue;
                 Param p;
-                p.typed = F.f.other_value == ChatValue::Json && !info.resolves_to_string(pschema);
+                if (F.f.other_value == ChatValue::Json) {
+                    const uint8_t types = info.allowed_types(pschema);
+                    const uint8_t non_string = types & ~COMMON_SCHEMA_TYPE_STRING;
+                    /* Unconstrained schemas (`{}`, `{"description": "..."}` -> ALL) keep the pure
+                     * JSON path (preserving quoted strings and Python coercion). */
+                    if (!(types & COMMON_SCHEMA_TYPE_STRING) || types == COMMON_SCHEMA_TYPE_ALL) {
+                        p.mode = Param::Json;
+                    } else if (non_string != COMMON_SCHEMA_TYPE_NONE) {
+                        p.mode = Param::Mixed;
+                        p.json_types = non_string;
+                    }
+                }
                 t.has_props = true;
                 if (required.count(pname)) {
                     t.has_required = true;
@@ -1168,6 +1265,7 @@ static int bind_tools(const ReplyFormat::Impl& F, const ojson& tools, ReplyParse
                     }
                 }
                 t.params.emplace(pname, p);
+                P->longest_param = std::max(P->longest_param, pname.size());
             }
             t.arms.insert(t.arms.end(), optional.begin(), optional.end());
             if (F.name_open) {
@@ -1213,12 +1311,36 @@ int ReplyParser::create(std::shared_ptr<const ReplyFormat> fmt, const ReplyOptio
         return RAD_E_UNSUPPORTED;
     }
     if (want_calls) {
-        const int st = bind_tools(F, *opt.tools, &P, why);
-        if (st < 0) return st;
+        if (F.f.harmony()) {
+            for (const auto& tool : *opt.tools) {
+                if (!chat_function_tool(tool)) continue;
+                try {
+                    const auto& func = tool.at("function");
+                    Tool t;
+                    t.name = func.at("name").get<std::string>();
+                    if (!P.by_name.count(t.name)) P.by_name.emplace(t.name, P.tools.size());
+                    P.tools.push_back(std::move(t));
+                } catch (const std::exception& e) {
+                    *why = std::string("a tool definition could not be read: ") + e.what();
+                    return RAD_E_INVAL;
+                }
+            }
+        } else {
+            const int st = bind_tools(F, *opt.tools, &P, why);
+            if (st < 0) return st;
+        }
     }
     /* A response format replaces the call grammar outright; the calls are not parsed. */
     P.calls  = want_calls && !opt.response_format;
+    if (F.f.harmony()) {
+        for (const std::string& t : opt.terminators)
+            if (!t.empty()) P.terminators.push_back(t);
+        P.terms.build(P.terminators);
+        *out = std::move(r);
+        return RAD_OK;
+    }
     P.breaks = want_calls && F.f.has_reasoning() && !F.f.reasoning_breaks.empty();
+    P.defer  = P.breaks && !F.f.reasoning_anywhere && !F.close_core.empty();
     P.pure   = !F.f.has_reasoning() && !want_calls && !opt.response_format &&
                F.f.content_open.empty();
     P.anywhere = F.f.reasoning_anywhere && F.f.has_reasoning() && opt.extract_reasoning &&
@@ -1252,6 +1374,8 @@ enum class St : uint8_t {
     ThinkOpenWs,  /* the optional whitespace that ends reasoning_open */
     ContentOpen,  /* content_open, the header of a reply that does not reason */
     Think,        /* reasoning text */
+    ThinkHeld,    /* a call opener in an open block: held until the block closes or the reply
+                     ends (ReplyParser::Impl::defer) */
     ThinkCloseWs, /* the optional whitespace that ends reasoning_close */
     Text,         /* content, watching for the call opener when calls are on */
     OpenCoTail,   /* the whitespace that ends call_open, after its core */
@@ -1265,7 +1389,10 @@ enum class St : uint8_t {
     Body,         /* inside a call: whitespace, then an argument or the call's end */
     BodyLit,      /* arg_prefix or call_end */
     ArgName,      /* an argument name, to its end */
+    ValStart,
+    ValCdata,
     ValText,      /* a string (or raw) value, to arg_value_suffix */
+    ValClose,     /* after that suffix: does the call go on, or was it the value's text? */
     ValJson,      /* a JSON-typed value */
     ValJsonEnd,   /* arg_value_suffix, exactly, after a complete JSON value */
     EndTail,      /* the whitespace that ends call_end */
@@ -1308,6 +1435,7 @@ struct ReplyStream::Impl {
         content.init(P.terminators.empty() ? nullptr : &P.terms, &P.terminators);
         st = P.pure ? St::Text : St::LeadWs;
         think_hold_on = P.calls && !F.f.reasoning_breaks.empty();
+        harmony_init();
         frame_init();
         if (P.anywhere) {
             text_dfa = P.calls ? &F.text_think : &F.think_only;
@@ -1334,6 +1462,13 @@ struct ReplyStream::Impl {
     std::vector<ReplyEvent>* out = nullptr;
 
     St   st;
+    /* St::ThinkHeld: the bytes from the call opener on, and how far the close has been searched
+     * for. `held_off`: the held bytes are being read again as the call they turned out to be. */
+    std::string held, held_marker;
+    size_t      held_from = 0;      /* where the search for the next tag resumes */
+    size_t      held_done = 0;      /* just past the last held call's close; 0: none closed yet */
+    size_t      held_open = 0;      /* just past the opener that set held_in_call */
+    bool        held_in_call = false, held_in_arg = false, held_off = false;
     bool strict = true, finished = false, fed_tail = false;
     bool post_call = false;             /* content after a call */
     bool section_active = false;
@@ -1371,9 +1506,15 @@ struct ReplyStream::Impl {
     /* a value */
     ValueOut    val;
     ValueOut::Mode vmode = ValueOut::String;
+    uint8_t     val_mixed_types = 0;    /* Mixed union: allowed non-string JSON types */
+    bool        val_lead_done = false;  /* St::ValJson: optional leading newline already read */
     JsonScan    js;
     std::string vheld;
     size_t      vs_pos = 0;
+    /* The bytes after a value's suffix while they decide what it was (St::ValClose), and the
+     * argument names the open call has given, which a later tag cannot start again. */
+    std::string vtail;
+    std::vector<std::string> given;
     bool        fenced = false;
     /* Channel-scoped protocols (Muse): with tools on, a trailing `to=NAME<|message|>` while
      * reasoning streams is the handoff to a tool call, not reasoning text. The reasoning's
@@ -1424,7 +1565,9 @@ struct ReplyStream::Impl {
     size_t here(const char* p) const { return seg_at + (size_t)(p - seg_p); }
     std::deque<std::string> owned;
     std::string             refeed;
-    size_t                  reread = 0;        /* every byte ever queued in refeed */
+    /* every byte ever queued in refeed, but for the tags read ahead past a value's suffix that
+     * closed it (vc_done) */
+    size_t                  reread = 0;
 
     void lenient() { strict = false; }
 
@@ -1530,13 +1673,39 @@ struct ReplyStream::Impl {
             think_handoff = true;
         } else if (!final_feed) {
             /* Hold a tail that could still grow into the handoff framing: a partial
-             * `<|eom|>` / `<|start|>` / `<|message|>` marker, or a trailing ` to=NAME`. */
+             * `<|eom|>` / `<|start|>` / `<|message|>` marker, an `<|eom|>` followed by a valid
+             * prefix of `[<|start|>assistant][ws][to=...]`, or a trailing ` to=NAME`. */
             static const std::string markers[] = {"<|eom|>", "<|start|>", "<|message|>"};
             for (const std::string& mk : markers)
                 for (size_t k = std::min(mk.size(), think_hold.size()); k > 0; --k)
                     if (think_hold.compare(think_hold.size() - k, k, mk, 0, k) == 0)
                         emit = std::min(emit, think_hold.size() - k);
             const size_t wstart_t = think_hold.size() - std::min(kHoldWindow, think_hold.size());
+            {
+                static const std::string eom = "<|eom|>", start = "<|start|>assistant", to = "to=";
+                for (size_t q = think_hold.find(eom, wstart_t); q != std::string::npos;
+                     q = think_hold.find(eom, q + 1)) {
+                    size_t k = q + eom.size();
+                    if (k == think_hold.size()) { emit = std::min(emit, q); break; }
+                    /* Optional `<|start|>assistant` (complete or partial prefix at end of tail). */
+                    if (think_hold.compare(k, start.size(), start) == 0) {
+                        k += start.size();
+                    } else if (think_hold.size() - k < start.size() &&
+                               start.compare(0, think_hold.size() - k, think_hold, k,
+                                             think_hold.size() - k) == 0) {
+                        emit = std::min(emit, q);
+                        break;
+                    }
+                    while (k < think_hold.size() && is_ws((unsigned char)think_hold[k])) ++k;
+                    if (k == think_hold.size()) { emit = std::min(emit, q); break; }
+                    if (think_hold.size() - k < to.size() &&
+                        to.compare(0, think_hold.size() - k, think_hold, k,
+                                   think_hold.size() - k) == 0) {
+                        emit = std::min(emit, q);
+                        break;
+                    }
+                }
+            }
             size_t at = std::string::npos;
             for (size_t q = think_hold.find("to=", wstart_t); q != std::string::npos;
                  q = think_hold.find("to=", q + 1))
@@ -1844,6 +2013,7 @@ struct ReplyStream::Impl {
         event(ReplyEvent::CallBegin, (uint32_t)msg.calls.size() - 1, msg.calls.back().name);
         depth = 0; in_str = false; esc = false;
         argc = 0;
+        given.clear();
         ++calls;
         att.clear();
         post_call = false;
@@ -2246,6 +2416,7 @@ struct ReplyStream::Impl {
                 }
             }
         }
+        given.emplace_back(nm);
         std::string key = argc > 0 ? "," : "";
         key += json_quote(nm);
         key += ':';
@@ -2254,11 +2425,16 @@ struct ReplyStream::Impl {
         name.clear();
         /* With typed tags the reply's own tag says JSON or string, for any name; else the
          * declared schema does. */
-        if (F.f.typed_tags() ? json_tag : (param && param->typed)) {
-            js.reset();
+        if (F.f.typed_tags() ? json_tag : (param && param->mode != Param::String)) {
+            val_mixed_types = F.f.typed_tags()
+                                  ? 0
+                                  : (param->mode == Param::Mixed ? param->json_types : 0);
+            js.reset(val_mixed_types ? val_mixed_types : uint8_t(COMMON_SCHEMA_TYPE_ALL));
             vheld.clear();
+            val_lead_done = !lead_newline();
             st = St::ValJson;
         } else {
+            val_mixed_types = 0;
             start_text_value(ValueOut::String);
         }
     }
@@ -2288,7 +2464,10 @@ struct ReplyStream::Impl {
     }
 
     void begin_value_out(ValueOut::Mode m, bool json = false) {
-        val.begin(m, cdata(), lead_newline(), F.f.value_newlines, scratch, json);
+        const std::string& suffix = value_suffix();
+        const bool trailing = F.f.value_newlines &&
+            (suffix.empty() || (suffix.front() != '\n' && suffix.compare(0, 2, "\r\n") != 0));
+        val.begin(m, cdata(), lead_newline(), trailing, scratch, json);
     }
 
     void start_text_value(ValueOut::Mode m) {
@@ -2297,7 +2476,142 @@ struct ReplyStream::Impl {
         flush_scratch();
         ds = 0;
         hold.clear();
+        lhold.clear();
+        st = cdata() && F.f.value_newlines ? St::ValStart : St::ValText;
+    }
+
+    /* A text value is complete: its ends are trimmed and the string closed. */
+    void text_value_done() {
+        val.finish(false, scratch);
+        if (vmode == ValueOut::String) scratch += '"';
+        flush_scratch();
+        st = St::Body;
+    }
+
+    /* `s` against the literal `t`: 1 it starts with it, 0 it is a proper prefix of it, 2 neither
+     * (or `t` is empty). */
+    static int lit_at(std::string_view s, const std::string& t) {
+        if (t.empty()) return 2;
+        if (s.size() < t.size()) return t.compare(0, s.size(), s) == 0 ? 0 : 2;
+        return s.compare(0, t.size(), t) == 0 ? 1 : 2;
+    }
+
+    /* `r`, the text after a value's suffix and its whitespace, against the next argument's tag:
+     * 1 it is one, 0 not yet known, 2 it is not. Any arg_prefix is, as before, except one whose
+     * name this call has already given: that is a file quoting the format, writing a call to the
+     * same tool. A name that does not close within a name's length, or holds a tag, is left to
+     * the argument-name states, which read it as they always did. */
+    int vc_next_arg(std::string_view r) const {
+        const int a = lit_at(r, F.f.arg_prefix);
+        if (a != 1) return a;
+        r.remove_prefix(F.f.arg_prefix.size());
+        size_t at = std::string_view::npos;
+        for (const std::string* ne : { &F.name_end_core, &F.name_end_json_core })
+            if (!ne->empty()) at = std::min(at, r.find(*ne));
+        const std::string_view nm = at == std::string_view::npos ? r : r.substr(0, at);
+        if (nm.size() > std::max(P.longest_param, kLookName) ||
+            nm.find_first_of("<\n") != std::string_view::npos)
+            return 1;
+        if (at == std::string_view::npos) return 0;
+        const std::string_view key = trim_arg_name(nm);
+        for (const std::string& g : given)
+            if (g == key) return 2;
+        return 1;
+    }
+
+    /* `t`, the text after a wrapped call's close and its whitespace, against another call: the
+     * opener (or name_prefix alone, as models write it) and the name of a tool the request has.
+     * 1 it is one, 0 not yet known, 2 it is not. */
+    int vc_next_call(std::string_view t) const {
+        if (const int o = lit_at(t, F.co_core); o == 0) {
+            return 0;
+        } else if (o == 1) {
+            size_t k = F.co_core.size();
+            const size_t from = k;
+            while (k < t.size() && is_ws((unsigned char)t[k])) ++k;
+            if (k - from > kCloseWs) return 2;
+            if (k == t.size()) return 0;
+            t.remove_prefix(k);
+        }
+        const int np = lit_at(t, F.f.name_prefix);
+        if (np != 1) return np;
+        t.remove_prefix(F.f.name_prefix.size());
+        if (F.ns_core.empty()) return 1;
+        const size_t at = t.find(F.ns_core);
+        const std::string_view nm = at == std::string_view::npos ? t : t.substr(0, at);
+        if (nm.size() > P.longest_tool || nm.find_first_of("<\n") != std::string_view::npos)
+            return 2;
+        if (at == std::string_view::npos) return 0;
+        return P.by_name.count(std::string(trim_trailing_ws(nm))) ? 1 : 2;
+    }
+
+    /* After a value's suffix: 0 not yet known; 1 the suffix closed the value, since what follows
+     * is the next argument or the call's close (or the wrapper's, or the section's); 2 it was
+     * the value's own text, and the value goes on. A wrapped call's close counts only where the
+     * wrapper's close or another call follows it, so a value may quote a call, as a file about
+     * the format does. */
+    int vc_verdict() const {
+        const std::string& q = vtail;
+        const size_t n = q.size();
+        size_t i = 0;
+        while (i < n && is_ws((unsigned char)q[i])) ++i;
+        if (i > kCloseWs) return 2;
+        if (i == n) return 0;
+        const std::string_view r(q.data() + i, n - i);
+        if (const int a = vc_next_arg(r); a != 2) return a;
+        const std::string& fc = F.end_core;
+        if (const int f = lit_at(r, fc); f != 2) {
+            if (f == 0) return 0;
+            if (!wrapped || F.cc_core.empty()) return 1;
+            size_t j = i + fc.size();
+            const size_t from = j;
+            while (j < n && is_ws((unsigned char)q[j])) ++j;
+            if (j - from > kCloseWs) return 2;
+            if (j == n) return 0;
+            const std::string_view t(q.data() + j, n - j);
+            const int c = lit_at(t, F.cc_core);
+            return c == 2 ? vc_next_call(t) : c;
+        }
+        int best = 2;
+        if (wrapped) best = std::min(best, lit_at(r, F.cc_core));
+        best = std::min(best, lit_at(r, F.section_close_core));
+        return best;
+    }
+
+    /* The bytes after a value's suffix decided it, and are read again either way. Where the
+     * suffix was text, that is a near miss of the call syntax, counted in `reread` like any
+     * other. Where it closed the value, the bytes are the call's next tags, held only to decide:
+     * a well-formed call still counts as read once, and what is held is bounded per value
+     * (hold_bound). */
+    void vc_done(bool closed) {
+        std::string again;
+        again.swap(vtail);
+        if (closed) {
+            text_value_done();
+            refeed.append(again);
+            return;
+        }
+        const std::string& vs = value_suffix();
+        val.add(vs.data(), vs.size(), scratch);
+        flush_scratch();
         st = St::ValText;
+        read_again(again);
+    }
+
+    /* In St::ValJson, when lead_newline() is true, at most one leading '\n' or '\r\n' is format
+     * punctuation and skipped before JsonScan sees the value. Returns: 1 consumed (keep going),
+     * 0 not a leading newline (feed c to JsonScan), -1 lone '\r' followed by non-'\n' (fail JSON). */
+    int consume_json_lead(unsigned char c) {
+        if (vheld.empty()) {
+            if (c == '\n') { vheld.push_back('\n'); val_lead_done = true; return 1; }
+            if (c == '\r') { vheld.push_back('\r'); return 1; }
+            val_lead_done = true;
+            return 0;
+        }
+        /* vheld holds a lone '\r' waiting to see if '\n' follows. */
+        val_lead_done = true;
+        if (c == '\n') { vheld.push_back('\n'); return 1; }
+        return -1;
     }
 
     /* A JSON-typed value that parsed and then met its suffix: the JSON text and the whitespace
@@ -2306,7 +2620,16 @@ struct ReplyStream::Impl {
      * surrogate escape, a vertical tab or form feed after the value). Such a value is read by the
      * grammar's other arm, as text, so the arguments stay JSON. */
     void json_value_done(std::string_view text) {
-        begin_value_out(ValueOut::Raw, /*json=*/Json::accept(text));
+        const bool ok = Json::accept(text);
+        if (val_mixed_types && !ok) {
+            begin_value_out(ValueOut::String);
+            val.add(text.data(), text.size(), scratch);
+            val.finish(false, scratch);
+            scratch += '"';
+            flush_scratch();
+            return;
+        }
+        begin_value_out(ValueOut::Raw, /*json=*/ok);
         val.add(text.data(), text.size(), scratch);
         val.finish(false, scratch);
         flush_scratch();
@@ -2356,7 +2679,9 @@ struct ReplyStream::Impl {
         }
 
         case St::ThinkOpenWs:
-            if (trail >= F.open_trail.size()) { st = St::Think; ds = 0; hold.clear(); return p; }
+            if (trail >= F.open_trail.size()) {
+                st = St::Think; ds = 0; hold.clear(); think_handoff = false; return p;
+            }
             if (*p == F.open_trail[trail]) { ++trail; return p + 1; }
             ++trail;
             return p;
@@ -2364,11 +2689,23 @@ struct ReplyStream::Impl {
         case St::Think: {
             const Dfa& d = P.breaks ? F.think_breaks : F.think;
             p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
-            if (hit == 0) { flush_think_hold(true); trail = 0; st = St::ThinkCloseWs; }
+            if (hit == 0) { flush_think_hold(true); think_handoff = false; trail = 0; st = St::ThinkCloseWs; }
+            else if (hit > 0 && P.defer && !held_off &&
+                     (F.section_open_core.empty() || section_active ||
+                      d.pattern(hit) == F.section_open_core)) {
+                /* Not yet a call: decided by what follows (ThinkHeld). */
+                held = held_marker = d.pattern(hit);
+                held_from = held_open = held.size();
+                held_done = 0;
+                held_in_call = true;
+                held_in_arg = false;
+                st = St::ThinkHeld;
+            }
             else if (hit > 0) {
                 const std::string& marker = d.pattern(hit);
                 if (!F.section_open_core.empty() && marker == F.section_open_core) {
                     flush_think_hold(true);
+                    think_handoff = false;
                     open_section();
                     st = St::Text;
                 } else if (!F.section_open_core.empty() && !section_active) {
@@ -2382,6 +2719,77 @@ struct ReplyStream::Impl {
                 }
             }
             return p;
+        }
+
+        case St::ThinkHeld: {
+            /* The block's close ends the hold: everything held was reasoning, and the close is
+             * read again in St::Think. A close inside the held call (an argument's text, up to the
+             * call's own close) does not count. Without one, the hold ends at kHeldMax or at the
+             * reply's end (finish_all), and the held bytes are read again as the call they are.
+             * Only the held bytes are searched, and only for these three tags, and only the first
+             * kHeldMax + 1 of them: past the bound the hold has ended whatever follows, so a close
+             * beyond it decides nothing, however the bytes were cut into feeds. */
+            held.append(p, (size_t)(e - p));
+            const std::string_view win =
+                std::string_view(held).substr(0, std::min(held.size(), kHeldMax + 1));
+            const std::string& end = !F.section_open_core.empty() && held_marker == F.section_open_core
+                                         ? F.section_close_core
+                                         : (!F.cc_core.empty() ? F.cc_core : F.end_core);
+            const bool tagged_args = !F.object && !F.f.arg_prefix.empty() && !F.value_core.empty();
+            const std::string& arg_open = F.f.arg_prefix;
+            const std::string& arg_close = F.value_core;
+            for (;;) {
+                if (held_in_call) {
+                    if (held_in_arg) {
+                        const size_t ac = win.find(arg_close, held_from);
+                        if (ac == std::string::npos) {
+                            held_from = win.size() >= arg_close.size()
+                                            ? win.size() - arg_close.size() + 1 : 0;
+                            break;
+                        }
+                        held_in_arg = false;
+                        held_from = ac + arg_close.size();
+                        continue;
+                    }
+                    const size_t at = end.empty() ? held_from : win.find(end, held_from);
+                    const size_t ao = tagged_args ? win.find(arg_open, held_from)
+                                                  : std::string::npos;
+                    if (ao != std::string::npos && (at == std::string::npos || ao < at)) {
+                        held_in_arg = true;
+                        held_from = ao + arg_open.size();
+                        continue;
+                    }
+                    if (at == std::string::npos) {
+                        const size_t keep = tagged_args ? std::max(end.size(), arg_open.size())
+                                                        : end.size();
+                        held_from = win.size() >= keep ? win.size() - keep + 1 : 0;
+                        break;
+                    }
+                    held_in_call = false;
+                    held_from = held_done = at + end.size();
+                    continue;
+                }
+                const size_t c = win.find(F.close_core, held_from);
+                const size_t o = win.find(held_marker, held_from);
+                if (c != std::string::npos && (o == std::string::npos || c < o)) {
+                    think_out(held.data(), c);
+                    read_again(std::string_view(held).substr(c));
+                    held.clear();
+                    st = St::Think;
+                    return e;
+                }
+                if (o != std::string::npos) {
+                    held_in_call = true;
+                    held_in_arg = false;
+                    held_from = held_open = o + held_marker.size();
+                    continue;
+                }
+                const size_t keep = std::max(F.close_core.size(), held_marker.size());
+                held_from = win.size() >= keep ? win.size() - keep + 1 : 0;
+                break;
+            }
+            if (held.size() > kHeldMax) release_held();
+            return e;
         }
 
         case St::ThinkCloseWs:
@@ -2606,33 +3014,96 @@ struct ReplyStream::Impl {
             if (hit >= 0) { name += name_end(); begin_value(); }
             return p;
 
+        case St::ValStart: {
+            lhold.push_back(*p);
+            std::string_view candidate(lhold);
+            if (lead_newline()) {
+                if (candidate == "\r") return p + 1;
+                candidate = strip_leading_newline(candidate);
+            }
+            if (candidate.size() <= kCdOpen.size() &&
+                kCdOpen.compare(0, candidate.size(), candidate) == 0) {
+                if (candidate.size() == kCdOpen.size()) {
+                    val.add(lhold.data(), lhold.size(), scratch);
+                    lhold.clear();
+                    st = St::ValCdata;
+                }
+            } else {
+                st = St::ValText;
+                refeed.append(lhold);
+                lhold.clear();
+            }
+            return p + 1;
+        }
+
+        case St::ValCdata:
+            p = scan(F.cdata_end, p, e, &hit, [this](const char* bytes, size_t count) {
+                val.add(bytes, count, scratch);
+                flush_scratch();
+            });
+            if (hit >= 0) {
+                val.add(kCdClose.data(), kCdClose.size(), scratch);
+                st = St::ValText;
+            }
+            return p;
+
         case St::ValText:
             p = scan(loose ? F.value_loose : F.value, p, e, &hit, [this](const char* q, size_t n) {
                 val.add(q, n, scratch);
                 flush_scratch();
             });
             if (hit >= 0) {
-                val.finish(false, scratch);
-                if (vmode == ValueOut::String) scratch += '"';
-                flush_scratch();
-                st = St::Body;
+                if (F.look_close) { vtail.clear(); st = St::ValClose; }
+                else text_value_done();
             }
             return p;
+
+        case St::ValClose: {
+            vtail.push_back(*p);
+            const int v = vc_verdict();
+            if (v) vc_done(v == 1);
+            return p + 1;
+        }
 
         case St::ValJson: {
             for (; p < e; ++p) {
                 const unsigned char c = (unsigned char)*p;
+                /* Skip at most one punctuation leading \n or \r\n before feeding JsonScan. */
+                if (!val_lead_done) {
+                    const int lead = consume_json_lead(c);
+                    if (lead > 0) continue;
+                    if (lead < 0) {
+                        vheld.push_back((char)c);
+                        start_text_value(val_mixed_types ? ValueOut::String : ValueOut::Raw);
+                        read_again(vheld);
+                        vheld.clear();
+                        return p + 1;
+                    }
+                }
                 const JsonScan::Res r = js.push(c);
                 if (r == JsonScan::More) { vheld.push_back((char)c); continue; }
                 if (r == JsonScan::Fail) {
-                    /* Not JSON: the argument is its text, read again from its first byte. */
+                    /* Not JSON (or not an allowed non-string type in a mixed union): the argument
+                     * is its text, read again from its first byte. */
                     vheld.push_back((char)c);
-                    start_text_value(ValueOut::Raw);
+                    start_text_value(val_mixed_types ? ValueOut::String : ValueOut::Raw);
                     read_again(vheld);
                     vheld.clear();
                     return p + 1;
                 }
-                vs_pos = 0;
+                const std::string& vs = value_suffix();
+                size_t lead = 0;
+                while (lead < vs.size() &&
+                       (vs[lead] == ' ' || vs[lead] == '\t' || vs[lead] == '\n' || vs[lead] == '\r'))
+                    ++lead;
+                vs_pos = (lead > 0 && vheld.size() >= lead &&
+                          vheld.compare(vheld.size() - lead, lead, vs, 0, lead) == 0) ? lead : 0;
+                if (!vs.empty() && vs_pos == vs.size()) {
+                    json_value_done(std::string_view(vheld).substr(0, vheld.size() - vs.size()));
+                    vheld.clear();
+                    st = St::Body;
+                    return p;
+                }
                 st = St::ValJsonEnd;
                 return p;
             }
@@ -2641,9 +3112,15 @@ struct ReplyStream::Impl {
 
         case St::ValJsonEnd: {
             const std::string& vs = value_suffix();
+            if (vs.empty()) {
+                json_value_done(vheld);
+                vheld.clear();
+                st = St::Body;
+                return p;
+            }
             const char c = *p;
             vheld.push_back(c);
-            if (c == vs[vs_pos]) {
+            if (vs_pos < vs.size() && c == vs[vs_pos]) {
                 if (++vs_pos == vs.size()) {
                     json_value_done(std::string_view(vheld).substr(0, vheld.size() - vs.size()));
                     vheld.clear();
@@ -3522,6 +3999,52 @@ struct ReplyStream::Impl {
         }
     }
 
+    /* The most a call opener in an open reasoning block holds back, about 8K tokens: a call quoted
+     * while thinking is far shorter, and past it the held text is read as the call it may be, as
+     * before, so a long real call (a file's content) is not withheld from a stream to its end. */
+    static constexpr size_t kHeldMax = 32 << 10;
+
+    /* The held bytes are a call after all: read them again from the opener, which now starts one. */
+    void release_held() {
+        /* A later opener with no close of its own (a bare tag mentioned after a quoted call) keeps
+         * the scan inside a call, where the block's close does not count. Once one call was held
+         * whole, a close after it is the block's: what was held up to there is reasoning, not
+         * a call to replay. Searched within the same bound as the scan, so stream and buffer agree. */
+        if (held_done > 0 && held_in_call) {
+            const std::string_view win =
+                std::string_view(held).substr(0, std::min(held.size(), kHeldMax + 1));
+            const bool tagged_args = !F.object && !F.f.arg_prefix.empty() && !F.value_core.empty();
+            size_t pos = std::max(held_done, held_open);
+            size_t c = std::string::npos;
+            while (pos < win.size()) {
+                const size_t fc = win.find(F.close_core, pos);
+                if (fc == std::string::npos) break;
+                if (tagged_args) {
+                    const size_t ao = win.find(F.f.arg_prefix, pos);
+                    if (ao != std::string::npos && ao < fc) {
+                        const size_t ac = win.find(F.value_core, ao + F.f.arg_prefix.size());
+                        if (ac == std::string::npos) break;
+                        pos = ac + F.value_core.size();
+                        continue;
+                    }
+                }
+                c = fc;
+                break;
+            }
+            if (c != std::string::npos) {
+                think_out(held.data(), c);
+                read_again(std::string_view(held).substr(c));
+                held.clear();
+                st = St::Think;
+                return;
+            }
+        }
+        read_again(held);
+        held.clear();
+        held_off = true;
+        st = St::Think;
+    }
+
     void finish_all() {
         /* Reads the bytes a decision queued to be read again. */
         auto rerun = [this] {
@@ -3529,9 +4052,19 @@ struct ReplyStream::Impl {
             refeed.clear();
             run(again, fed >= again.size() ? fed - again.size() : 0);
         };
+        /* The reply ended inside an open block with a call opener held: the close never came, so
+         * it was a call. */
+        if (st == St::ThinkHeld) {
+            release_held();
+            rerun();
+        }
         /* The reply ended while a close was being decided: it was one. */
         while (st == St::ObjQLook) {
             q_done(true);
+            rerun();
+        }
+        while (st == St::ValClose) {
+            vc_done(true);
             rerun();
         }
         if (st == St::ObjStr || st == St::ObjQStr) str_flush();
@@ -3562,6 +4095,17 @@ struct ReplyStream::Impl {
         }
         case St::ArgName:
             finish_arg_name();
+            break;
+        case St::ValStart:
+            val.add(lhold.data(), lhold.size(), scratch);
+            lhold.clear();
+            val.finish(true, scratch);
+            flush_scratch();
+            break;
+        case St::ValCdata:
+            val.add(hold.data(), hold.size(), scratch);
+            val.finish(true, scratch);
+            flush_scratch();
             break;
         case St::ValText:
             /* A partly-matched suffix at the end means the value itself was complete. */
@@ -3597,7 +4141,8 @@ struct ReplyStream::Impl {
         /* The grammar opens a call only at name_prefix; an unconstrained DeepSeek reply can write
          * the typed tags without it. Recover that reply here, after content has been read, so a
          * finished message carries structured calls rather than markup. */
-        if (P.calls && msg.calls.empty() && parse_loose_dsml(msg, P.tools)) {
+        if (F.f.typed_tags() && P.calls && msg.calls.empty() && parse_loose_dsml(msg, P.tools)) {
+            if (sent_c > msg.content.size()) sent_c = msg.content.size();
             for (size_t i = 0; i < msg.calls.size(); ++i) {
                 event(ReplyEvent::CallBegin, (uint32_t)i, msg.calls[i].name);
                 if (!msg.calls[i].arguments.empty())
@@ -3606,6 +4151,304 @@ struct ReplyStream::Impl {
             }
             sent_a = msg.calls.back().arguments.size();
         }
+        if (cur >= 0) publish(cur, true);
+        publish(0, true);
+        publish(1, true);
+        publish(2, true);
+    }
+
+    /* ============================================================ Harmony (GPT-OSS) */
+    enum class HSt : uint8_t { Header, Body };
+    enum class HCh : uint8_t { Analysis, Commentary, Final, ToolCall, Drop };
+    bool        harmony_on = false;
+    HSt         hst = HSt::Header;
+    HCh         hch = HCh::Final;
+    uint16_t    hds = 0;
+    std::string hhold;
+    std::string hhdr;
+    std::string hcall_ws;
+    size_t      hcall_at = 0;
+
+    void harmony_init() {
+        harmony_on = F.f.harmony();
+        if (!harmony_on) return;
+        hst = HSt::Header;
+        hch = HCh::Final;
+        hds = 0;
+        hhold.clear();
+        hhdr.clear();
+        hcall_ws.clear();
+        /* Handle continuation prompts that already opened a channel in generation_prompt. */
+        const std::string& gp = P.opt.generation_prompt;
+        const size_t last_start = gp.rfind("<|start|>");
+        const std::string_view tail = last_start == std::string::npos
+                                          ? std::string_view(gp)
+                                          : std::string_view(gp).substr(last_start);
+        if (tail.find("<|message|>") != std::string_view::npos) {
+            hst = HSt::Body;
+            if (tail.rfind("<|channel|>analysis") != std::string_view::npos &&
+                (tail.rfind("<|channel|>final") == std::string_view::npos ||
+                 tail.rfind("<|channel|>analysis") > tail.rfind("<|channel|>final"))) {
+                hch = HCh::Analysis;
+            } else {
+                hch = HCh::Final;
+            }
+        }
+    }
+
+    static bool harmony_header_prefix_ok(std::string_view s) {
+        size_t i = 0;
+        while (i < s.size() && is_ws((unsigned char)s[i])) ++i;
+        if (i == s.size()) return true;
+        const std::string_view rest = s.substr(i);
+        if (rest[0] == '<') return true;
+        static constexpr std::string_view kTo = "to=";
+        const size_t n = std::min(rest.size(), kTo.size());
+        return rest.substr(0, n) == kTo.substr(0, n);
+    }
+
+    void harmony_emit_body(const char* p, size_t n) {
+        if (n == 0) return;
+        switch (hch) {
+        case HCh::Analysis:
+            if (P.opt.extract_reasoning) {
+                think_out(p, n);
+            } else {
+                touch(1);
+                content.add(p, n, msg.content);
+            }
+            break;
+        case HCh::Commentary:
+        case HCh::Final:
+            touch(1);
+            content.add(p, n, msg.content);
+            break;
+        case HCh::ToolCall:
+            if (!msg.calls.empty()) {
+                ReplyCall& c = msg.calls.back();
+                if (c.arguments.empty()) {
+                    /* Hold leading whitespace until the first non-whitespace argument byte arrives
+                     * so an empty/whitespace-only call can normalize to "{}" before anything is
+                     * streamed (preventing corrupt " }" JSON and sent_a > arguments.size()). */
+                    size_t i = 0;
+                    while (i < n && is_ws((unsigned char)p[i])) ++i;
+                    hcall_ws.append(p, i);
+                    if (i == n) break;
+                    touch(2);
+                    c.arguments.append(hcall_ws);
+                    hcall_ws.clear();
+                    c.arguments.append(p + i, n - i);
+                } else {
+                    touch(2);
+                    c.arguments.append(p, n);
+                }
+            }
+            break;
+        case HCh::Drop:
+            break;
+        }
+    }
+
+    void harmony_close_call(bool on_eof) {
+        if (hch != HCh::ToolCall || msg.calls.empty() || msg.calls.back().closed) return;
+        hcall_ws.clear();
+        ReplyCall& c = msg.calls.back();
+        size_t a = 0, b = c.arguments.size();
+        while (a < b && is_ws((unsigned char)c.arguments[a])) ++a;
+        while (b > a && is_ws((unsigned char)c.arguments[b - 1])) --b;
+        const std::string trimmed = c.arguments.substr(a, b - a);
+        bool valid_json = false;
+        if (trimmed.empty()) {
+            if (!on_eof) {
+                c.arguments = "{}";
+                valid_json = true;
+            }
+        } else {
+            valid_json = ojson::accept(trimmed);
+        }
+        if (!on_eof || valid_json) {
+            if (trimmed.empty()) c.arguments = "{}";
+            publish(2, true);
+            c.closed = true;
+            event(ReplyEvent::CallEnd, (uint32_t)msg.calls.size() - 1, {});
+        }
+    }
+
+    void harmony_open_channel(std::string_view hdr, size_t start_pos) {
+        hcall_ws.clear();
+        /* Extract recipient (`to=NAME`) and the final `<|channel|>NAME` in the header.
+         * Handles both:
+         *   ` to=functions.foo<|channel|>commentary <|constrain|>json`
+         *   `<|channel|>commentary to=functions.foo <|constrain|>json`
+         * and stray `<|channel|>commentary [to=assistant]` before `<|channel|>analysis|final`. */
+        std::string_view recip;
+        size_t search = 0;
+        while (search < hdr.size()) {
+            const size_t pos = hdr.find("to=", search);
+            if (pos == std::string_view::npos) break;
+            if (pos == 0 || is_ws((unsigned char)hdr[pos - 1]) || hdr[pos - 1] == '>') {
+                size_t end = pos + 3;
+                while (end < hdr.size() && !is_ws((unsigned char)hdr[end]) && hdr[end] != '<')
+                    ++end;
+                const std::string_view cand = hdr.substr(pos + 3, end - (pos + 3));
+                if (!cand.empty()) recip = cand;
+                search = end;
+            } else {
+                search = pos + 3;
+            }
+        }
+        std::string_view chan;
+        const size_t ch_pos = hdr.rfind("<|channel|>");
+        if (ch_pos != std::string_view::npos) {
+            size_t s = ch_pos + 11;
+            size_t e = s;
+            while (e < hdr.size() && !is_ws((unsigned char)hdr[e]) && hdr[e] != '<') ++e;
+            chan = hdr.substr(s, e - s);
+        }
+
+        static constexpr std::string_view kFnPrefix = "functions.";
+        if (P.calls && recip.size() > kFnPrefix.size() &&
+            recip.substr(0, kFnPrefix.size()) == kFnPrefix) {
+            hch = HCh::ToolCall;
+            ReplyCall c;
+            c.name = std::string(recip.substr(kFnPrefix.size()));
+            c.at = start_pos;
+            c.content_at = msg.content.size();
+            c.content_held = content.pending();
+            const uint32_t idx = (uint32_t)msg.calls.size();
+            if (cur >= 0) publish(cur, false);
+            msg.calls.push_back(std::move(c));
+            sent_a = 0;
+            cur = 2;
+            event(ReplyEvent::CallBegin, idx, msg.calls.back().name);
+            return;
+        }
+        if (!recip.empty() && recip != "assistant") {
+            /* Unsolicited builtin/tool recipient when tools are off or non-functions namespace. */
+            hch = HCh::Drop;
+            return;
+        }
+        if (chan == "analysis") {
+            hch = HCh::Analysis;
+        } else if (chan == "commentary") {
+            hch = HCh::Commentary;
+        } else if (chan == "final") {
+            hch = HCh::Final;
+        } else {
+            lenient();
+            hch = HCh::Final;
+        }
+    }
+
+    void harmony_feed(std::string_view bytes) {
+        static constexpr size_t kMaxHarmonyHeader = 512;
+        const char* p = bytes.data();
+        const char* const e = p + bytes.size();
+        while (p < e) {
+            if (hst == HSt::Header) {
+                if (hhdr.empty() && hhold.empty()) hcall_at = fed + (size_t)(p - bytes.data());
+                const unsigned char ch = (unsigned char)*p++;
+                hds = F.harmony_hdr.step(hds, ch);
+                hhold.push_back((char)ch);
+                const int w = F.harmony_hdr.word(hds);
+                if (w >= 0) {
+                    const size_t plen = F.harmony_hdr.pattern(w).size();
+                    if (hhold.size() > plen) hhdr.append(hhold, 0, hhold.size() - plen);
+                    hhold.clear();
+                    hds = 0;
+                    if (w == 0) {
+                        /* `<|message|>`: header complete, enter body. */
+                        harmony_open_channel(hhdr, hcall_at);
+                        hhdr.clear();
+                        hst = HSt::Body;
+                    } else {
+                        /* `<|end|>`, `<|call|>`, `<|return|>` in header: reset for next message. */
+                        hhdr.clear();
+                    }
+                    continue;
+                }
+                const size_t keep = F.harmony_hdr.depth(hds);
+                if (hhold.size() > keep) {
+                    hhdr.append(hhold, 0, hhold.size() - keep);
+                    hhold.erase(0, hhold.size() - keep);
+                }
+                const size_t hlen = hhdr.size() + hhold.size();
+                if ((!hhdr.empty() && !harmony_header_prefix_ok(hhdr)) ||
+                    hlen > kMaxHarmonyHeader) {
+                    /* Not a Harmony header (plain text reply): fall back to Final content. */
+                    lenient();
+                    const std::string fallback = hhdr + hhold;
+                    hhdr.clear();
+                    hhold.clear();
+                    hds = 0;
+                    hch = HCh::Final;
+                    hst = HSt::Body;
+                    harmony_emit_body(fallback.data(), fallback.size());
+                }
+            } else {
+                /* HSt::Body: fast-skip bytes that cannot start a terminator when at root. */
+                if (hds == 0) {
+                    const char* q = F.harmony_body.skip(p, e);
+                    if (q > p) {
+                        harmony_emit_body(p, (size_t)(q - p));
+                        p = q;
+                        if (p == e) break;
+                    }
+                }
+                const unsigned char ch = (unsigned char)*p++;
+                hds = F.harmony_body.step(hds, ch);
+                hhold.push_back((char)ch);
+                const int w = F.harmony_body.word(hds);
+                if (w >= 0) {
+                    const size_t plen = F.harmony_body.pattern(w).size();
+                    if (hhold.size() > plen) harmony_emit_body(hhold.data(), hhold.size() - plen);
+                    hhold.clear();
+                    hds = 0;
+                    harmony_close_call(/*on_eof=*/false);
+                    hhdr.clear();
+                    hst = HSt::Header;
+                    if (w == 3) {
+                        /* `<|start|>` directly terminated the body without `<|end|>`. */
+                        hhdr = "<|start|>";
+                        hcall_at = fed + (size_t)(p - bytes.data()) - plen;
+                    }
+                    continue;
+                }
+                const size_t keep = F.harmony_body.depth(hds);
+                if (hhold.size() > keep) {
+                    harmony_emit_body(hhold.data(), hhold.size() - keep);
+                    hhold.erase(0, hhold.size() - keep);
+                }
+            }
+        }
+        fed += bytes.size();
+    }
+
+    void harmony_finish() {
+        if (hst == HSt::Body) {
+            if (!hhold.empty()) {
+                harmony_emit_body(hhold.data(), hhold.size());
+                hhold.clear();
+            }
+            harmony_close_call(/*on_eof=*/true);
+        } else if (!hhdr.empty() || !hhold.empty()) {
+            const std::string rem = hhdr + hhold;
+            hhdr.clear();
+            hhold.clear();
+            size_t a = 0, b = rem.size();
+            while (a < b && is_ws((unsigned char)rem[a])) ++a;
+            while (b > a && is_ws((unsigned char)rem[b - 1])) --b;
+            const std::string_view sv(rem.data() + a, b - a);
+            if (!sv.empty() && sv != "<|start|>assistant" && sv != "<|start|>" &&
+                sv.find("<|channel|>") == std::string_view::npos) {
+                lenient();
+                touch(1);
+                content.add(rem.data(), rem.size(), msg.content);
+            }
+        }
+        hds = 0;
+        if (!think_text) think_pend.clear();
+        content.finish(msg.content);
         if (cur >= 0) publish(cur, true);
         publish(0, true);
         publish(1, true);
@@ -3628,7 +4471,8 @@ void ReplyStream::feed(std::string_view bytes, std::vector<ReplyEvent>* out) {
     m.out = out;
     m.feed_tail();
     if (!bytes.empty()) {
-        if (m.fr_on) m.frame_feed(bytes);
+        if (m.harmony_on) m.harmony_feed(bytes);
+        else if (m.fr_on) m.frame_feed(bytes);
         else m.feed(bytes);
     }
     if (m.cur >= 0) m.publish(m.cur, false);
@@ -3639,9 +4483,13 @@ void ReplyStream::finish(std::vector<ReplyEvent>* out) {
     Impl& m = *impl_;
     if (m.finished) return;
     m.out = out;
-    m.feed_tail();
-    if (m.fr_on) m.frame_finish();
-    m.finish_all();
+    if (m.harmony_on) {
+        m.harmony_finish();
+    } else {
+        m.feed_tail();
+        if (m.fr_on) m.frame_finish();
+        m.finish_all();
+    }
     m.finished = true;
     m.out = nullptr;
 }
@@ -3670,16 +4518,21 @@ ReplyHeld ReplyStream::held() const {
      * are in `att` already, counted as structure. */
     const size_t lhold = m.st == St::OpenPeekArg ? 0 : m.lhold.size();
     h.delimiter = m.hold.size() + lhold + m.val.held() + m.content.held_other() +
-                  (m.msg.reasoning.size() - m.sent_r) + (m.msg.content.size() - m.sent_c) +
-                  (m.msg.calls.empty() ? 0 : m.msg.calls.back().arguments.size() - m.sent_a) +
-                  m.srun.size() + m.qtail.size() +
+                  (m.msg.reasoning.size() > m.sent_r ? m.msg.reasoning.size() - m.sent_r : 0) +
+                  (m.msg.content.size() > m.sent_c ? m.msg.content.size() - m.sent_c : 0) +
+                  (m.msg.calls.empty() || m.msg.calls.back().arguments.size() <= m.sent_a
+                       ? 0
+                       : m.msg.calls.back().arguments.size() - m.sent_a) +
+                  m.srun.size() + m.qtail.size() + m.hhold.size() +
+                  (m.st == St::ValClose ? m.value_suffix().size() + m.vtail.size() : 0) +
                   (m.fr == ReplyStream::Impl::Fr::Scan || m.fr == ReplyStream::Impl::Fr::Head
                        ? m.fh.size() : 0);
-    h.space = m.content.held_space() + m.think_pend.size();
+    h.space = m.content.held_space() + m.think_pend.size() + m.hcall_ws.size();
     h.structure = m.att.size() + m.name.size() + m.vheld.size() + m.val.held_container() +
-                  m.jhi.size() +
+                  m.jhi.size() + m.hhdr.size() +
                   (m.fr == ReplyStream::Impl::Fr::EnvHead || m.fr == ReplyStream::Impl::Fr::EnvTail
-                       ? m.fh.size() : 0);
+                       ? m.fh.size() : 0) +
+                  m.held.size();
     return h;
 }
 

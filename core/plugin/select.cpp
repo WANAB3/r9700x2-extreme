@@ -64,8 +64,8 @@ std::vector<std::string> unsupplied_derived(const RadOpSchema* sch, const Geomet
  * supplies the row, the highest priority within it wins, ties to the row declared first. With
  * `only` set, rows of every other plugin are passed over. Every row considered goes into
  * `t.candidates` and each distinct refusal into `misses`. */
-const KernelRow* scan_rows(const std::vector<const KernelRow*>* rows, const Geometry& g,
-                           int domain, const Geometry& facts,
+const KernelRow* scan_rows(const Registry& reg, const std::vector<const KernelRow*>* rows,
+                           const Geometry& g, int domain, const Geometry& facts,
                            const std::vector<std::string>& derived_keys,
                            const Registry::RowFilter* accept, std::string_view only,
                            SelectionTrace& t, std::vector<std::string>* misses);
@@ -124,8 +124,8 @@ const KernelRow* Registry::select(std::string_view op, const Geometry& g, int do
     const std::vector<std::string> derived_keys = unsupplied_derived(schema(op), g);
     const std::vector<const KernelRow*>* rows = rows_for(op);
     std::vector<std::string> misses;
-    const KernelRow* best = scan_rows(rows, g, domain, device_facts_, derived_keys, accept, {},
-                                      t, &misses);
+    const KernelRow* best = scan_rows(*this, rows, g, domain, device_facts_, derived_keys, accept,
+                                      {}, t, &misses);
 
     if (best) {
         record_winner(*best, derived_keys, t);
@@ -158,7 +158,7 @@ const KernelRow* Registry::select_in(std::string_view plugin, std::string_view o
     }
     const std::vector<std::string> derived_keys = unsupplied_derived(schema(op), g);
     std::vector<std::string> misses;
-    const KernelRow* best = scan_rows(rows_for(op), g, domain, device_facts_, derived_keys,
+    const KernelRow* best = scan_rows(*this, rows_for(op), g, domain, device_facts_, derived_keys,
                                       accept, plugin, t, &misses);
     if (best) {
         record_winner(*best, derived_keys, t);
@@ -173,8 +173,8 @@ const KernelRow* Registry::select_in(std::string_view plugin, std::string_view o
 
 namespace {
 
-const KernelRow* scan_rows(const std::vector<const KernelRow*>* rows, const Geometry& g,
-                           int domain, const Geometry& facts,
+const KernelRow* scan_rows(const Registry& reg, const std::vector<const KernelRow*>* rows,
+                           const Geometry& g, int domain, const Geometry& facts,
                            const std::vector<std::string>& derived_keys,
                            const Registry::RowFilter* accept, std::string_view only,
                            SelectionTrace& t, std::vector<std::string>* misses) {
@@ -184,6 +184,10 @@ const KernelRow* scan_rows(const std::vector<const KernelRow*>* rows, const Geom
     int  cur_order = 0;
     for (const KernelRow* r : *rows) {
         if (!only.empty() && r->plugin != only) continue;
+        /* Device rows from a plugin whose fat binaries carry no code object for this registry's
+         * code_device_ are skipped before domain accounting so another architecture's library
+         * neither wins selection nor pretends a device implementation exists here. */
+        if (r->info->domain == RAD_DOMAIN_DEVICE && !reg.row_runs_on_device(*r)) continue;
         /* Rows of the other domain are neither candidates nor refusals, but their existence is
          * recorded for the placement planner (§5.1). */
         if (r->info->domain != domain) { t.other_domain_has_rows = true; continue; }
@@ -230,10 +234,23 @@ std::string weight_refusal(const RadKernelInfo* ki, const Geometry& g, int opera
         return std::string();
     }
     RadLayout L{};
-    if (ki->layout(g.params(), g.n_params(), operand, &enc, sel, planes, n_sel, &L) ==
-        RAD_E_DTYPE) {
+    const int st = ki->layout(g.params(), g.n_params(), operand, &enc, sel, planes, n_sel, &L);
+    if (st == RAD_E_DTYPE) {
         rad_enc_format(&enc, es, sizeof es);
         return fmt("does not read '%.*s' encoded %s", (int)name.size(), name.data(), es);
+    }
+    if (st == RAD_E_UNSUPPORTED) {
+        if (ki->domain == RAD_DOMAIN_DEVICE && n_sel > 1) {
+            rad_enc_format(&enc, es, sizeof es);
+            return fmt("reads '%.*s' as stored, and it is %d planes of %s", (int)name.size(),
+                       name.data(), n_sel, es);
+        }
+        return std::string();
+    }
+    if (st < 0) {
+        rad_enc_format(&enc, es, sizeof es);
+        return fmt("cannot lay out '%.*s' (%d planes of %s): %s", (int)name.size(), name.data(),
+                   n_sel, es, rad_strerror(st));
     }
     return std::string();
 }
@@ -326,8 +343,9 @@ Resolved Registry::resolve(std::string_view op, const Geometry& g, int domain, S
             chosen.emplace_back(ki->tunables[i].key, ki->tunables[i].deflt);
         r.tune_source = "axis defaults";
 
-        if (!set_->tune.empty()) {
-            if (const TuneRow* tr = set_->tune.find(ki->name, r.row->plugin, r.geom_key)) {
+        const TuneCache& tc = tune();
+        if (!tc.empty()) {
+            if (const TuneRow* tr = tc.find(ki->name, r.row->plugin, r.geom_key)) {
                 bool took = false;
                 for (const auto& kv : TuneCache::parse_choice(tr->choice))
                     for (int i = 0; i < ki->n_tunables; ++i)
@@ -468,15 +486,34 @@ int Registry::init_instance(Resolved& r, int rank, int world_size) {
     if (!k->init) { r.instance = nullptr; return RAD_OK; }
 
     void* inst = nullptr;
-    /* The parameters init reads: the frozen geometry, plus the engine's tensor-parallel group when
-     * one is set. The extended copy lives as long as the instance, as the frozen geometry does,
-     * since an init may keep pointers into what it was handed. */
+    /* The parameters init reads: the frozen geometry, plus what this engine is - its
+     * tensor-parallel group, and whether it serves bounded all-reduce scratch - and the plugin's
+     * options (rad_abi.h). The first two are per engine and neither is an op's to declare: one
+     * process serves several models, and a model that asked for neither must not be answered for.
+     * The options ride beside the geometry as `option.<key>`; unset for this engine, the declared
+     * defaults. The extended copy lives as long as the instance, as the frozen geometry does, since
+     * an init may keep pointers into what it was handed. */
     const Geometry* g = &r.geom;
-    if (tp_group_ >= 0) {
+    std::shared_ptr<const ResolvedPluginOptions> opts;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!options_) {
+            std::vector<PluginOptionSchema> declared;
+            for (const Plugin& p : set_->plugins) declared.push_back({ p.name, p.options });
+            auto d = std::make_shared<ResolvedPluginOptions>();
+            resolve_plugin_options(declared, {}, d.get());
+            options_ = std::move(d);
+        }
+        opts = options_;
+    }
+    if (tp_group_ >= 0 || ar_windowed_ || opts->of(r.row->plugin)) {
         std::lock_guard<std::mutex> lk(mu_);
         init_geoms_.push_back(r.geom);
-        init_geoms_.back().set_i("tp_group", tp_group_);
-        g = &init_geoms_.back();
+        Geometry& x = init_geoms_.back();
+        if (tp_group_ >= 0) x.set_i("tp_group", tp_group_);
+        if (ar_windowed_)   x.set_i("ar_windowed", 1);
+        opts->add_to(r.row->plugin, &x);
+        g = &x;
     }
     const int st = k->init(g->params(), g->n_params(), rank, world_size, &inst);
     if (st < 0) {

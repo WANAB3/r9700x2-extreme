@@ -209,6 +209,43 @@ History::Row History::model_row(const json& s, const json* prev, double dt) {
             put(row, "lkStream", d("stream_bytes") + d("kv_stream_bytes"));
         }
     }
+    /* KV given up, tokens a second (/stats `kv_dropped`, a counter per from and why). The chart
+     * stacks where it went; a drop because nothing could hit it (`dead`) is its own band whichever
+     * tier lost it, and a move to the host is drawn though nothing is lost. */
+    {
+        const json* kd = member(s, "kv_dropped");
+        const json* kp = member(p, "kv_dropped");
+        if (kd && kp) {
+            /* The whys of one from, `dead` alone or every other one; a counter that went back is
+             * nothing, not a negative rate. */
+            auto sum = [&](const char* from, bool dead) {
+                const json* a = member(*kd, from);
+                const json* b = member(*kp, from);
+                double v = 0;
+                if (!a || !b || !a->is_object()) return v;
+                for (auto it = a->begin(); it != a->end(); ++it)
+                    if ((it.key() == "dead") == dead)
+                        v += std::max(0.0, num0(*a, it.key().c_str()) - num0(*b, it.key().c_str()));
+                return v / dt;
+            };
+            put(row, "dropVram", sum("vram", false));
+            put(row, "dropDead", sum("vram", true) + sum("host", true));
+            put(row, "dropHost", sum("host", false));
+            put(row, "dropToHost", sum("vram_to_host", false) + sum("vram_to_host", true));
+            put(row, "dropRun", sum("running", false));
+            put(row, "dropHit", sum("hit", false));
+        }
+        const json* sd = member(s, "snapshots_dropped");
+        const json* sp = member(p, "snapshots_dropped");
+        if (sd && sp) {
+            auto d = [&](const char* f) { return std::max(0.0, (num0(*sd, f) - num0(*sp, f)) / dt); };
+            put(row, "snapRet", d("retention"));
+            put(row, "snapFull", d("store_full"));
+            put(row, "snapTtl", d("ttl"));
+            put(row, "snapRel", d("release"));
+            put(row, "snapDead", d("dead"));
+        }
+    }
     {
         const json* ex = member(s, "experts");
         const json* xp = member(p, "experts");
@@ -397,16 +434,9 @@ void History::fleet_sample(const json& fleet, double t, std::string body) {
     fleet_live_ = std::move(body);
 }
 
-namespace {
-int64_t steady_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-}  // namespace
-
 bool History::watched(double seconds) const {
     const int64_t at = asked_ns_.load(std::memory_order_relaxed);
-    return at != 0 && (double)(steady_ns() - at) * 1e-9 < seconds;
+    return at != 0 && (double)((int64_t)rad_mono_ns() - at) * 1e-9 < seconds;
 }
 
 void History::model_closed(const std::string& id) {
@@ -428,9 +458,12 @@ json History::model_since(const std::string& id, double since) const {
         Series().write(out, since);
     } else {
         it->second.series.write(out, since);
-        for (const json& h : it->second.finished)
-            /* In whole milliseconds on both sides, as `at` is. */
-            if (num0(h, "at") > (double)std::llround(since * 1000.0)) reqs.push_back(h);
+        if (std::isfinite(since)) {
+            const double since_ms = std::round(since * 1000.0);
+            for (const json& h : it->second.finished)
+                /* In whole milliseconds on both sides, as `at` is. */
+                if (num0(h, "at") > since_ms) reqs.push_back(h);
+        }
     }
     out["requests"] = std::move(reqs);
     return out;
@@ -456,7 +489,7 @@ std::string with_live(const json& o, const std::string& live) {
 }  // namespace
 
 std::string History::model_body(const std::string& id, double since) const {
-    asked_ns_.store(steady_ns(), std::memory_order_relaxed);
+    asked_ns_.store((int64_t)rad_mono_ns(), std::memory_order_relaxed);
     const json o = model_since(id, since);
     std::string live;
     {
@@ -467,7 +500,7 @@ std::string History::model_body(const std::string& id, double since) const {
 }
 
 std::string History::fleet_body(double since) const {
-    asked_ns_.store(steady_ns(), std::memory_order_relaxed);
+    asked_ns_.store((int64_t)rad_mono_ns(), std::memory_order_relaxed);
     const json o = fleet_since(since);
     std::string live;
     {

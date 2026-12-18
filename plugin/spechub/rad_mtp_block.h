@@ -35,7 +35,7 @@
  * unchanged. Block verification decides row k from the rows after it (h_i for i > k), so the two
  * rules cannot be applied to the same row; `--draft-verify block` replaces the coupling's verify
  * and requires the coupled drafting (it switches it on), and it is for a LINEAR chain; Traversal
- * Verification (abi/rad_mtp_traversal.h, 2505.12398) is the walk that also covers a node with
+ * Verification (plugin/spechub/rad_mtp_traversal.h, 2505.12398) is the walk that also covers a node with
  * several children.
  */
 #ifndef RAD_MTP_BLOCK_H
@@ -51,7 +51,7 @@
 #define RAD_BLK_HD
 #endif
 
-#define RAD_MTP_BLOCK_MAX      8                           /* g: the chain's longest block */
+#define RAD_MTP_BLOCK_MAX      RAD_MTP_COUPLE_MAX_ROUNDS   /* g: the chain's longest block */
 #define RAD_MTP_BLOCK_KEY_STOP 0x424c4b53544f5000ull       /* the h_i uniforms, per block */
 
 /* Summation structure. The device decides a block with one workgroup of RAD_MTP_BLOCK_LANES

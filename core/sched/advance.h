@@ -52,7 +52,33 @@ struct StepSlot {
      * which a block drafter's context pass mirrors. ADV_BLOCK hands it to the query pass
      * (RadBatch::anchor_rows): LiLiCorr's correlator reads the context state there. */
     int32_t hrow;
+    /* CAST reasoning phase state at the start of `ctx` (before `tok[0]` is pushed). */
+    int32_t cvec_active;      /* 1: CAST tracking active for this slot; 0: inactive */
+    int32_t cvec_slot;        /* CAST slot index for ((slot & 0xFFF) << 8) */
+    int32_t cvec_prompt_len;  /* prompt length for 0x10 reset at pos == prompt_len */
+    int32_t cvec_think_after; /* cast_think_after threshold */
+    int32_t cvec_open;        /* ReasoningSpan::open (-1 if none) */
+    int32_t cvec_close;       /* ReasoningSpan::close (-1 if none) */
+    int32_t cvec_known;       /* ReasoningSpan::known() (close >= 0) */
+    int32_t cvec_rc_st;       /* ReasoningCount::State (0=Lead, 1=Think, 2=Done) */
+    int32_t cvec_rc_body;     /* ReasoningCount::body */
+    int32_t cvec_skip_answer; /* 1: bypass Answer-phase (phase 4) steering (e.g. tools present) */
     int32_t pad[1];
+};
+
+/* Initial CAST state for host-staged rows (rows[i] == 0), carved into the step slab. */
+struct AdvCvecInit {
+    int32_t active;
+    int32_t is_prefill;
+    int32_t slot;
+    int32_t prompt_len;
+    int32_t think_after;
+    int32_t open;
+    int32_t close;
+    int32_t known;
+    int32_t rc_st;
+    int32_t rc_body;
+    int32_t skip_answer;
 };
 
 enum AdvMode : int32_t {
@@ -67,12 +93,11 @@ enum AdvMode : int32_t {
     /* A tree drafter (rad_drafter_tree), whose verify rows are a tree rather than a chain: */
     ADV_CTXTREE = 8,  /* before the context pass: the accepted path's rows at their depth, the
                        * rejected rows stored nowhere */
-    ADV_GRAFT   = 9,  /* zero-sync serial tree graft: append 1..2 sibling leaves onto chain node u */
 };
 
 /* The most paged KV groups one ADV_COMPACT moves (the trunk's sliding and global groups and a
  * drafter's own, with room). */
-enum { kAdvMaxPools = 7 };
+enum { kAdvMaxPools = 6 };
 
 /* What a pool holds, and so what ADV_COMPACT moves (advance_impl.h, adv_compact). */
 enum AdvPoolKind : int32_t {
@@ -89,7 +114,6 @@ enum AdvPoolKind : int32_t {
      * at state slot + copy_off, record j at j * rec_elems of each head's block. Record path[t]
      * moves to t + 1, so the next step replays the accepted path as its prefix. */
     ADV_POOL_ANCHOR = 2,
-    ADV_POOL_QSA_TAIL = 3,
 };
 
 /* One KV group's cache on one rank, as ADV_COMPACT addresses it: `n_layers` caches
@@ -189,6 +213,9 @@ struct AdvanceArgs {
     /* ADV_COMPACT: every paged group's cache on this rank. */
     AdvPool pool[kAdvMaxPools] = {};
     int32_t n_pool = 0;
+    /* CAST card-side projection_on tracking (null / -1 when CAST is inactive). */
+    int64_t  cvec_init_off = -1; /* [n_seq] AdvCvecInit in slab */
+    int32_t* proj_on = nullptr;  /* [n_tok] rank's projection_on device buffer */
 };
 
 /* Issue one advance on `s`. The rows are independent, so the card runs them in parallel. */
@@ -203,21 +230,7 @@ int step_advance(const AdvanceArgs& a, RadStream s);
  * bytes across the whole cache rather than patching a row's few integers. */
 int step_compact(const AdvanceArgs& a, RadStream s);
 
-
-struct DepthReadbackArgs {
-    const uint32_t* src   = nullptr;
-    uint32_t*       dst   = nullptr;
-    uint64_t*       flag  = nullptr;
-    uint64_t        seq   = 0;
-    int32_t         n_u32 = 0;
-};
-
-int depth_readback(const DepthReadbackArgs& a, RadStream s);
-
 }  /* namespace rad */
-
-extern "C" int rad_depth_readback_launch(const rad::DepthReadbackArgs* args, void* stream);
-
 
 /* The launcher in advance.hip: one kernel onto `stream` through hipLaunchKernel. */
 extern "C" int rad_step_advance_launch(const rad::AdvanceArgs* args, void* stream);

@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "util/json.h"
@@ -60,17 +61,17 @@ struct ChatOptions {
     bool        add_eos = false;
     std::map<std::string, std::string> template_kwargs;
     bool        quiet = false;                  /* a refusal is not logged: a startup probe */
+    /* Split Inkling 2 <__media__> blocks only when the request actually carries media. */
+    bool        split_media = true;
 };
 
 /* Everything the scheduler and the sampler need for one request, produced in one pass. */
 struct ChatPrompt {
     std::string prompt;
-    struct Segment {
-        std::string text;
-        bool control = false;
-        int64_t media_index = -1;
-    };
-    std::vector<Segment> segments;
+    /* Sorted, disjoint [begin, end) byte ranges in `prompt` that originated from caller-supplied
+     * message/tool content rather than template literals. Control tokens overlapping these ranges
+     * are tokenised as ordinary text so user content cannot inject them. */
+    std::vector<std::pair<size_t, size_t>> input_spans;
     std::string generation_prompt;    /* the assistant prefix already inside `prompt` */
 
     std::string grammar;              /* GBNF; empty when the request is unconstrained */

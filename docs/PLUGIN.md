@@ -8,16 +8,17 @@ links nothing of radiance's:
 - a **quantiser** turns a checkpoint's weights into the planes of an encoding, for `rad-convert`.
 
 A plugin is compiled against the installed `abi/` headers alone, so a third party can ship one
-without building the engine. The in-tree plugins (libr4d, libhalo, libr3d, libref, libavx,
-libquant, every architecture, and the plugins under `plugin/`: spechub and glm) use the same
-interface: each is built with `rad_add_plugin`, builds on
+without building the engine. The in-tree plugins (libgeneric, libr4d, libhalo, libr3d, libv20,
+libcdna, libref, libavx, libquant, every architecture, and the plugins under `plugin/`: spechub and
+glm) use the same interface: each is built with `rad_add_plugin`, builds on
 its own against an installed radiance, and is found and ranked by what it declares, never by its
 name. `ctest -L oot` (`tests/oot_plugins.sh`) rebuilds them out of tree against an installed prefix
 (the device library, libr4d, only when given a HIP compiler) and requires the
 same result.
 
 §1-§9 cover kernel libraries, §10 a library for a new card, §11 and §12 architectures and
-quantisers, and §13 building, installing and the search path.
+quantisers, §13 building, installing and the search path, and §14 options an operator can set on
+any kind of plugin.
 
 ---
 
@@ -61,17 +62,21 @@ exports both.
 `"gfx11-generic"`, several separated by spaces or commas), `"host"` for CPU kernels, or `""` for a
 portable plugin. The engine checks the code objects the library carries instead (§10).
 
-Seven more exports are optional, each looked up by exactly this name:
+Eleven more exports are optional, each looked up by exactly this name:
 
 | symbol | meaning |
 |---|---|
 | `int rad_plugin_open(void)` | called once after load. `RAD_E_UNSUPPORTED` declines this machine: the library is unloaded and the rest of the installation carries on. Any other negative status is an error |
 | `void rad_plugin_close(void)` | called once at shutdown |
+| `void rad_plugin_freed(void* ptr)` | optional cache-invalidation hook called when the engine frees a device/host allocation the plugin may have cached metadata against (`abi/rad_abi.h`) |
 | `int rad_kernel_concurrent(int i)` | nonzero: kernel `i` touches nothing but its operands and scratch, so independent launches may overlap |
 | `int rad_kernel_collective(int i)` | nonzero: kernel `i` exchanges data with the other ranks' cards, so the engine keeps its own bulk link traffic away while it runs. 2: each launch ends that hold itself once the other ranks' bytes have landed, through the `link_gate` parameter (`rad_abi.h`). Without this export only the `all_reduce` op is a collective |
 | `int rad_kernel_fetches_rows(int i)` | nonzero: kernel `i`, gathering rows of a table read in place from the container (the mapped tier, e.g. `--ngram-placement disk`), reads them itself (direct reads, a row cache of its own). Without it the engine asks the page cache for every page a host gather's rows cover before the launch, so the faults wait on reads issued together (`core/runtime/rowprefetch.h`); for such a kernel that would read each row twice. libavx's `embed_lookup_q` says so |
+| `int rad_kernel_chain(int i)` | nonzero: kernel `i` supports AQL chained-replay dispatch (`abi/rad_abi.h`) |
 | `int rad_plugin_reference(void)` | nonzero: a **reference implementation**, ranked below every unnamed library, refused for serving unless `server.debug-accept-reference-kernels`, and what `rad-kbench` checks the others against. libref declares itself this way |
 | `int rad_kernel_reference(int i)` | per row: nonzero marks kernel `i` as a reference implementation and 0 as a production one, overriding `rad_plugin_reference` for that library. For a plugin that ships a device row and its host oracle side by side (`plugin/spechub`) |
+| `int rad_plugin_generic(void)` | nonzero: hardware-neutral GPU fallback library (`libgeneric`), ranked behind target-specific GPU libraries |
+| `int rad_plugin_uses_generic(void)` | nonzero: tells the loader that this target-specific GPU library delegates hardware-neutral ops to `libgeneric` |
 
 ---
 
@@ -362,7 +367,9 @@ them by that spelling.
 ```c
 const char* rad_arch_id(void);          /* "llama" -- what a container's header names */
 const char* rad_arch_quant(void);       /* optional: "" unquantised, or the descriptor served */
+int         rad_arch_claims(const RadArchClaim** out); /* optional: multi-claim table (ABI 47+) */
 int         rad_arch_serves_imports(void);  /* optional: 0 declines an imported quantisation */
+int         rad_arch_multi_instance(void);  /* optional: 1 if plugin supports concurrent instances */
 int         rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx);
 void        rad_arch_step(struct RadCtx* c, const struct RadBatch* batch);
 int         rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);          /* optional */
@@ -370,17 +377,20 @@ const RadChatFormat* rad_arch_chat_format(const RadModelMeta* meta);            
 ```
 
 `rad_plugin_info` reports `RAD_PLUGIN_ARCH`. The engine picks the plugin whose
-`(rad_arch_id, rad_arch_quant)` pair equals the container's, with no fallback, so one model family
-at two weight formats is two plugins. A checkpoint's id is its `config.json` `model_type` without
-underscores; `rad-convert --arch ID` overrides it. Every configuration key reaches the plugin in
-`RadModelMeta`, and the plugin's name map says which checkpoint tensor each declared weight comes
-from, so `rad-convert` needs no knowledge of the model.
+`(rad_arch_id, rad_arch_quant)` pair (or an entry in `rad_arch_claims` via `RAD_ARCH_PLUGIN_CLAIMS`)
+equals the container's, with no fallback. A checkpoint's id is its `config.json` `model_type`
+without underscores; `rad-convert --arch ID` overrides it. Every configuration key reaches the
+plugin in `RadModelMeta`, and the plugin's name map says which checkpoint tensor each declared
+weight comes from, so `rad-convert` needs no knowledge of the model. Optional hooks
+(`rad_arch_pass_key`, `rad_arch_text_prepare`, `rad_arch_video_positions`, `rad_arch_video_pack`,
+`rad_arch_encode_geom`, `rad_arch_audio_format`) are documented in `abi/rad_abi.h`.
 
 A checkpoint whose quantisation was imported weight by weight (GUIDE §3.2: GPTQ, AutoRound,
 compressed-tensors, and the Quark, ParoQuant and NVFP4 releases a recipe re-quantises) names its
 producing tool, which no plugin claims; it goes to the family's one quantised
-plugin, and two are refused by name. A second quantised plugin that reads only its own containers
-says so with `RAD_ARCH_SERVES_IMPORTS(0)` (`qwen35_w8a8` does), and imports keep their plugin.
+plugin, and two are refused by name. A second quantised claim that reads only its own containers
+says so with `RAD_ARCH_SERVES_IMPORTS(0)` (or `RAD_ARCH_CLAIM_NO_IMPORTS` on a multi-claim entry,
+as `qwen35_fp8`'s `w8a8_fwht128` claims do), and imports keep their plugin.
 
 - **Ops from `docs/OPS.md` run on any library.** An op libref implements has a host fallback, an
   oracle and a specification to check kernel libraries against. An op you invent runs only on a
@@ -426,18 +436,28 @@ says so with `RAD_ARCH_SERVES_IMPORTS(0)` (`qwen35_w8a8` does), and imports keep
   below it. The pass's block is `n_tok / n_seq`; a block the plugin has no ops for should fail the
   step (`rad_block_dflash2.h` does). Appended in ABI 27.
 - **Media preprocessing is the core's** (`core/mm`): resizing, patching, placeholder-token
-  expansion and positions, in six processor families (Qwen-VL, Gemma 4, LFM2-VL, Unlimited-OCR,
-  GLM-5.3 and Pixtral for Nemotron 3.5) chosen by the container's `vision_config.model_type`
-  and owning-model checks (Unlimited-OCR's by its `model_type`). A vision model with another
+  expansion and positions, in ten processor families (`QwenVL`, `Gemma4`, `Lfm2`, `UnlimitedOcr`,
+  `Glm5Next`, `Pixtral`, `Radio`, `MuseGlimmer`, `Inkling2` and `DeepSeek41`) chosen by the
+  container's `vision_config.model_type` and owning-model checks. A vision model with another
   pipeline needs a core change.
-  Audio goes through one of two feature extractors, Gemma 4's and Qwen3-ASR's (Whisper's), chosen
-  by `audio_config.model_type`.
+  Audio goes through one of three feature extractors (`Gemma4`, `Qwen3ASR` Whisper, and
+  `Gemma4Unified`), chosen by `audio_config.model_type`.
 - **A speech model says how it hears**, through the optional
   `const RadAudioFormat* rad_arch_audio_format(const RadModelMeta*)` (`RAD_ARCH_AUDIO_FORMAT`): the
   tokens around a clip when its config names none, the turn a transcription is asked in, how a
   language is forced and named, and where the transcript starts in the reply. That is all
   `/v1/audio/transcriptions` knows about a model, so a new speech model is a plugin, not a server
   change. Like `rad_arch_chat_format`, the struct grows only at its end, behind its `struct_size`.
+- **Weights the checkpoint lacks.** An architecture can declare weights its release does not hold,
+  such as an adapter trained later. They ship as a weight sidecar of additions rather than a
+  rewritten container: `rad-sidecar model.rad -o extra.rad --add extra.safetensors` writes each
+  plain bf16 / f16 / f32 tensor under its own name (`blk.N.` names on layer N), and the model's
+  `weight-sidecar:` serves it (`docs/TOOLS.md`). Declare them like any other weight: a name is
+  looked up in the sidecar first, then the container, and the declared shape must match. Probe
+  with `rad_weight_encoding`, which answers `RAD_E_NOTFOUND` when neither file holds the name, to
+  serve without them or to say what is missing. An addition is never an expert's entry. A sidecar
+  of additions alone is not bound to the container it was written from, so it can serve every
+  container of the model with the same architecture id; one that also replaces entries is bound.
 
 ---
 
@@ -526,3 +546,46 @@ matching nothing is warned about by name. Separate entries with commas or colons
 `$RADIANCE_KERNELS` follow this one rule, and an empty `$RADIANCE_KERNELS` counts as unset. A kernel library the list does not
 name is not loaded, so name every library you want, including the host library (`libavx`) and the
 reference (`libref`). With no list every library found loads, a reference library (§1) last.
+
+---
+
+## 14. Plugin options
+
+A plugin that wants a setting from the operator declares it, and the operator sets it in
+`radiance.yaml` under `plugin-options:` (docs/GUIDE.md): no flag, no environment variable, one
+visible answer per model. Any kind of plugin may; export both functions or neither:
+
+```c
+#include "rad_abi.h"
+
+static const char* const kVerify[] = { "auto", "on", "off" };
+static const RadOptionSpec kOptions[] = {
+    { "int8-verify", RAD_OPT_ENUM, "auto", kVerify, 3, "run the int8 verify pass: auto picks by model" },
+    { "block-rows",  RAD_OPT_INT,  "64",   NULL,    0, "rows per block" },
+};
+int                  rad_plugin_option_count(void) { return 2; }
+const RadOptionSpec* rad_plugin_option_at(int i)   { return i >= 0 && i < 2 ? &kOptions[i] : NULL; }
+```
+
+A key is lower case letters, digits and `-`. `type` is `RAD_OPT_BOOL` (`true`/`false`), `RAD_OPT_INT`,
+`RAD_OPT_FLOAT`, `RAD_OPT_ENUM` (`values` lists the allowed text) or `RAD_OPT_STRING`; `deflt` is the
+value as the file would spell it and must be a valid value, or the loader refuses the plugin. The
+plugin's name in the file is its `RadPluginInfo::name`. `rad-info --plugins` prints the table.
+
+Values arrive resolved (the model's, else the server-wide one, else `deflt`) and typed, for every
+declared option, so the code does not repeat the defaults:
+
+- **an architecture plugin** reads `meta->options` / `meta->n_options` in `rad_arch_probe`,
+  `rad_arch_declare` and the other hooks that take the `RadModelMeta`:
+  `rad_param_geti(meta->options, meta->n_options, "block-rows", 64)` (`rad_plugin.h`; bool is an
+  int 0 or 1, float is read with `rad_param_getf`, enum and string with `rad_param_gets`);
+- **a kernel plugin** gets them in `init`, beside the geometry, with the key prefixed by
+  `RAD_OPTION_PARAM_PREFIX`: `rad_param_gets(p, n_p, "option.int8-verify", "auto")`. An engine
+  initialises each of its kernel instances with its own model's values; keep what you read in the
+  instance, not in a global, since one process may serve two models that differ. A tool that runs
+  no model (`rad-kbench`, `rad-tune`) delivers the defaults.
+- **a quantiser plugin** may declare options (`rad-info --plugins` lists them and `--check` validates
+  them), but this ABI delivers them to no quantiser entry point yet.
+
+A setting that changes what the model computes should be an option, not an environment variable,
+and the plugin should say what it did with `auto` when it logs.

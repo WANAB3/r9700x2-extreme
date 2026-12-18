@@ -18,6 +18,8 @@ namespace rad {
 
 /* One sequence's participation in one step. The scheduler fills these; the builder turns them
  * into device arrays. */
+struct CvecCastState;
+
 struct StepEntry {
     const Request* req = nullptr;
     uint64_t seq = 0;             /* the KV manager's key (the request id) */
@@ -45,12 +47,6 @@ struct StepEntry {
      * node index (0 the anchor, j + 1 draft[j]). Null for a chain. Read only on a tree step
      * (StepPlan::spec_is_tree), where a null one is staged as the chain. */
     const int32_t* draft_parent = nullptr;
-    /* Batched serial MTP tree round (plan.draft_pass > 1): explicit per-node token, rotary pos,
-     * incremental tree parent bitmask, and parent carry row in `w.hin`. Null outside tree rounds. */
-    const int32_t* tree_toks = nullptr;
-    const int32_t* tree_pos = nullptr;
-    const int32_t* tree_par = nullptr;
-    const int32_t* tree_carry = nullptr;
     /* First logits row, written into `out_ids`, that this entry reads, or -1 for the default
      * rule. The MTP history pass uses it to gather the 1 + n_spec trunk rows of a verifying
      * sequence; the DFlash2 query pass uses it to name the mask rows of its own block. Which
@@ -162,6 +158,8 @@ public:
     /* Whether a checkpoint inside a lone prefill's chunk is handed to the plugin as
      * RadBatch::ckpt_cut (Scheduler::set_ckpt_inside). Off: ckpt_cut is always 0. */
     void set_ckpt_cut(bool on) { ckpt_cut_on_ = on; }
+    /* Attach per-engine CAST routing state (null for non-CAST deployments). */
+    void set_cvec_cast(CvecCastState* st) { cvec_cast_ = st; }
 
     /* The last build's slab and offsets on one rank, for the advance. The caller supplies mode,
      * round, slot state and inputs (advance.h). */
@@ -219,7 +217,6 @@ private:
          * table entries, packed) followed by the ranges saying where each run lands (see
          * BtMirror). `dev_bytes` is the allocation, sized for every group's largest table. */
         int32_t* bt_h0 = nullptr;  int32_t* bt_d0 = nullptr;
-        int64_t  small_end = 0;
         int64_t  bt_base = 0;
         /* One device slab per rank, required for correctness: a single slab on rank 0 would leave
          * other ranks' reads unordered against rank 0's copies. Per rank, each upload is a
@@ -273,6 +270,8 @@ private:
         int32_t   *h_pwcu = nullptr, *d_pwcu = nullptr;
         /* [n_kv_groups][max_seqs]: every conv group's state slot per sequence (see init()). */
         int32_t*   h_convslot = nullptr;
+        /* [max_seqs] AdvCvecInit for host-staged rows when CAST is active. */
+        int32_t   *h_cvec_init = nullptr, *d_cvec_init = nullptr;
 
         std::vector<Group>           groups;
     };
@@ -395,6 +394,8 @@ private:
     int32_t                bidi_grp_ = -1;
     /* Program::plugin_words: the words a sequence may carry, 0 for none. */
     int64_t                pw_cap_ = 0;
+    rad_buf                proj_on_handle_ = RAD_NULL_HANDLE;
+    CvecCastState*         cvec_cast_ = nullptr;
     int64_t                n_embd_ = 0;
     std::vector<void*>     mm_dev_;
     uint16_t*              mm_host_ = nullptr;
@@ -432,7 +433,8 @@ private:
     void carve(Set& s, char* base);
     /* Reserve `need` bytes of the ring, waiting for old uploads when it is full. */
     int  reserve(int64_t need, int64_t* off);
-    int  run_derivations(const StepPlan& plan, Set& s);
+    int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
+                         int32_t ckpt_cut);
     int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
                       uint64_t* bad_seq = nullptr);
 };

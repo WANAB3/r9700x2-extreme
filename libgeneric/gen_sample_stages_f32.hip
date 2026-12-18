@@ -115,9 +115,10 @@ __device__ __forceinline__ float uniform01(uint64_t seed, uint64_t pos) {
 }
 
 // A float's order-preserving 32-bit key: flip the sign bit of a positive and every bit of a
-// negative, so unsigned comparison matches float comparison. -infinity maps to 0, so a dropped
-// candidate sorts last without a branch.
+// negative, so unsigned comparison matches float comparison. -infinity and NaN map to 0, so a
+// dropped or NaN candidate sorts last and never beats a finite logit.
 __device__ __forceinline__ uint32_t fkey(float f) {
+    if (isnan(f)) return 0u;
     const uint32_t u = __builtin_bit_cast(uint32_t, f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
@@ -132,18 +133,6 @@ __device__ __forceinline__ unsigned long long wave_max_u64(unsigned long long b)
     o = gen_xor_lane_u64<2>(b);  if (o > b) b = o;
     o = gen_xor_lane_u64<1>(b);  if (o > b) b = o;
     return b;
-}
-
-__device__ __forceinline__ float block_sum(float v, float* lds) {
-    v = gen_wave_sum32(v);
-    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
-    if (lane == 0) lds[wave] = v;
-    __syncthreads();
-    float s = 0.0f;
-#pragma unroll
-    for (uint32_t w = 0; w < kWaves; ++w) s += lds[w];
-    __syncthreads();
-    return s;
 }
 
 __device__ __forceinline__ float block_max(float v, float* lds) {
@@ -191,6 +180,21 @@ __global__ __launch_bounds__(kThreads) void mask_kernel(
     const uint32_t* __restrict__ mrow = bm + (size_t)p.mask_row * words;
     for (uint32_t i = threadIdx.x + blockIdx.y * kThreads; i < n_vocab; i += kThreads * gridDim.y)
         if (!((mrow[i >> 5] >> (i & 31)) & 1u)) row[i] = -INFINITY;
+}
+
+// ---------------------------------------------------------------------------- sample_logit_bias
+// Per-row single-token additive logit bias. Preserves non-finite entries (such as -inf masks).
+__global__ __launch_bounds__(64) void logit_bias_kernel(
+    float* __restrict__ lg, const int32_t* __restrict__ cols, const float* __restrict__ boosts,
+    uint32_t M, uint32_t n_vocab, uint32_t lg_ld) {
+    const uint32_t m = blockIdx.x * 64u + threadIdx.x;
+    if (m >= M) return;
+    const int32_t c = cols[m];
+    const float   b = boosts[m];
+    if (c < 0 || (uint32_t)c >= n_vocab || !isfinite(b) || b <= 0.0f) return;
+    const size_t idx = (size_t)m * lg_ld + (size_t)c;
+    const float  v   = lg[idx];
+    if (isfinite(v)) lg[idx] = v + b;
 }
 
 // ---------------------------------------------------------------------------- sample_penalties
@@ -617,57 +621,6 @@ __global__ __launch_bounds__(kTopkThreads) void topk_kernel(
         }
         __syncthreads();
         got = 1;
-    } else if (k >= 2 && k <= 4 && pad >= kTopkWaves * 4 && n_vocab >= 4) {
-        static_assert(kTopkWaves == kWave, "wave-0 block merge assumes kTopkWaves == kWave");
-        unsigned long long t0 = 0, t1 = 0, t2 = 0, t3 = 0;
-        auto ins = [&](unsigned long long e) {
-            if (e > t3) {
-                t3 = e;
-                if (t3 > t2) { unsigned long long z = t2; t2 = t3; t3 = z; }
-                if (t2 > t1) { unsigned long long z = t1; t1 = t2; t2 = z; }
-                if (t1 > t0) { unsigned long long z = t0; t0 = t1; t1 = z; }
-            }
-        };
-        const bool v4 = ((uintptr_t)row & 15u) == 0 && (n_vocab & 3u) == 0;
-        if (v4) {
-            const float4* __restrict__ r4 = (const float4*)row;
-            const uint32_t n4 = n_vocab >> 2;
-            for (uint32_t j = threadIdx.x; j < n4; j += kTopkThreads) {
-                const float4 f = r4[j];
-                const uint32_t i0 = j << 2;
-                ins(((unsigned long long)fkey(f.x) << 32) | (unsigned long long)(~(i0 + 0)));
-                ins(((unsigned long long)fkey(f.y) << 32) | (unsigned long long)(~(i0 + 1)));
-                ins(((unsigned long long)fkey(f.z) << 32) | (unsigned long long)(~(i0 + 2)));
-                ins(((unsigned long long)fkey(f.w) << 32) | (unsigned long long)(~(i0 + 3)));
-            }
-        } else {
-            for (uint32_t i = threadIdx.x; i < n_vocab; i += kTopkThreads) {
-                ins(((unsigned long long)fkey(row[i]) << 32) | (unsigned long long)(~i));
-            }
-        }
-        const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
-#pragma unroll
-        for (uint32_t r = 0; r < 4; ++r) {
-            const unsigned long long mx = wave_max_u64(t0);
-            if (lane == 0) shared_cand[wave * 4 + r] = mx;
-            if (t0 == mx) { t0 = t1; t1 = t2; t2 = t3; t3 = 0ull; }
-        }
-        __syncthreads();
-        if (wave == 0) {
-            t0 = shared_cand[lane * 4 + 0];
-            t1 = shared_cand[lane * 4 + 1];
-            t2 = shared_cand[lane * 4 + 2];
-            t3 = shared_cand[lane * 4 + 3];
-#pragma unroll
-            for (uint32_t r = 0; r < 4; ++r) {
-                const unsigned long long mx = wave_max_u64(t0);
-                if (lane == 0) lds[r] = mx;
-                if (t0 == mx) { t0 = t1; t1 = t2; t2 = t3; t3 = 0ull; }
-            }
-            if (lane < 4) shared_cand[lane] = lds[lane];
-        }
-        __syncthreads();
-        got = k;
     } else {
         got = radix_topk_sort(row, n_vocab, k, kMaxCand, shared_cand, hist, scan, wt, &fill);
     }
@@ -783,12 +736,39 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
         return;
     }
 
-    // The other three need the normalised probabilities.
-    float sum = 0.0f;
-    for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads)
-        if (oi[i] >= 0) sum += expf(ov[i] - mx);
-    sum = block_sum(sum, red);
-    if (threadIdx.x == 0) sh_inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    // The other three need the normalised probabilities. Sum in candidate order (like libref) so
+    // the normaliser matches bit for bit and boundary cuts in top_p / typical / xtc cannot flip
+    // from parallel reduction rounding (issue #795).
+    extern __shared__ float sh_qd[];
+    const bool staged = n_cand <= kMaxCand;
+    if (staged) {
+        for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
+            const float e = oi[i] >= 0 ? expf(ov[i] - mx) : -1.0f;
+            sh_qd[i] = (e >= 0.0f) ? e : -1.0f;
+        }
+        __syncthreads();
+    }
+    if (staged && threadIdx.x < kWave) {
+        const uint32_t lane = threadIdx.x;
+        float sum = 0.0f;
+        for (uint32_t i0 = 0; i0 < n_cand; i0 += kWave) {
+            const float mine = i0 + lane < n_cand ? sh_qd[i0 + lane] : -1.0f;
+#pragma unroll
+            for (uint32_t j = 0; j < kWave; ++j) {
+                const float e = __int_as_float(__shfl(__float_as_int(mine), (int)j, 32));
+                if (e >= 0.0f) sum += e;
+            }
+        }
+        if (lane == 0) sh_inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    } else if (!staged && threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < n_cand; ++i)
+            if (oi[i] >= 0) {
+                const float e = expf(ov[i] - mx);
+                if (e >= 0.0f) sum += e;
+            }
+        sh_inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    }
     __syncthreads();
     const float inv = sh_inv;
 
@@ -803,18 +783,8 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
         // at its first candidate.
         if (!(p.top_p < 1.0f) || !(p.top_p > 0.0f)) return;
         __shared__ uint32_t sh_cut;
-        /* The walk's operands come from LDS, staged by the whole block: each live candidate's
-         * expf(v - mx) (the walk's own expression, so the same value), -1 for a hole. Read from
-         * global memory, every step of the walk waited out a load (~130 us at 1024 candidates).
-         * The adds are the walk's, in its order, as separate multiply and add (the ISA keeps
-         * them unfused either way). */
-        extern __shared__ float sh_qd[];
-        const bool staged = n_cand <= kMaxCand;
-        if (staged) {
-            for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads)
-                sh_qd[i] = oi[i] >= 0 ? expf(ov[i] - mx) : -1.0f;
-            __syncthreads();
-        }
+        /* The walk's operands are already in sh_qd: each live candidate's expf(v - mx), -1 for a
+         * hole. The adds are the walk's, in its order, as separate multiply and add (-ffp-contract=off). */
         if (staged && threadIdx.x < kWave) {
             /* Wave 0 fetches 32 operands a load, one a lane, and the walk reads them back lane by
              * lane in candidate order: its arithmetic is uniform, so it runs on the scalar unit. */
@@ -827,7 +797,7 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
 #pragma unroll
                 for (uint32_t j = 0; j < kWave; ++j) {
                     const float e = __int_as_float(__shfl(__float_as_int(mine), (int)j, 32));
-                    if (done || e < 0.0f) continue;
+                    if (done || !(e >= 0.0f)) continue;
                     cum += e * inv;
                     if (cum >= p.top_p) { cut = i0 + j + 1; done = true; }   // keep at least one
                 }
@@ -838,7 +808,9 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
             uint32_t cut = n_cand;
             for (uint32_t i = 0; i < n_cand; ++i) {
                 if (oi[i] < 0) continue;
-                cum += expf(ov[i] - mx) * inv;
+                const float e = expf(ov[i] - mx);
+                if (!(e >= 0.0f)) continue;
+                cum += e * inv;
                 if (cum >= p.top_p) { cut = i + 1; break; }   // always keep at least one
             }
             sh_cut = cut;
@@ -855,40 +827,54 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
         // by |surprisal - H|), so it is a threshold on the distance with ties kept, which can
         // overshoot p slightly, rather than an order that depends on the candidate index.
         if (!(p.typical_p < 1.0f) || !(p.typical_p > 0.0f)) return;
-        float H = 0.0f;
-        for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
-            if (oi[i] < 0) continue;
-            const float q = expf(ov[i] - mx) * inv;
-            if (q > 0.0f) H -= q * logf(q);
-        }
-        H = block_sum(H, red);
-        if (threadIdx.x == 0) {
-            sh_H = H;
-            /* A non-negative float's bit pattern orders like the float, so the minimum can be an
-             * integer atomicMin. */
-            sh_cut_bits = __float_as_int(INFINITY);
-            sh_have_cut = 0;
-        }
-        __syncthreads();
-
-        /* Stage q and its distance once (n_cand expf/logf pairs) instead of recomputing
-         * them in the quadratic scan below (n_cand^2 pairs, ~370 us at 1024 candidates).
-         * The staged values are the same expressions the scan evaluated, and the scan
-         * still sums in candidate order per threshold, so the cut is bit-identical. */
-        extern __shared__ float sh_qd[];
+        /* Stage q and log(q) once (n_cand expf/logf pairs), then sum H in candidate order (like
+         * libref) so the entropy matches bit for bit, then turn sh_d into |(-log(q)) - H|. */
         float* const sh_q = sh_qd;
         float* const sh_d = sh_qd + n_cand;
-        const bool staged = n_cand <= kMaxCand;
         if (staged) {
             for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
-                float q = 0.0f, d = INFINITY;
-                if (oi[i] >= 0) {
-                    q = expf(ov[i] - sh_mx) * inv;
-                    if (q > 0.0f) d = fabsf(-logf(q) - sh_H);
-                    else q = 0.0f;
-                }
+                const float e = sh_q[i];
+                const float q = e >= 0.0f ? e * inv : 0.0f;
                 sh_q[i] = q;
-                sh_d[i] = d;
+                sh_d[i] = q > 0.0f ? logf(q) : 0.0f;
+            }
+            __syncthreads();
+            if (threadIdx.x < kWave) {
+                const uint32_t lane = threadIdx.x;
+                float H = 0.0f;
+                for (uint32_t i0 = 0; i0 < n_cand; i0 += kWave) {
+                    const float mq = i0 + lane < n_cand ? sh_q[i0 + lane] : 0.0f;
+                    const float ml = i0 + lane < n_cand ? sh_d[i0 + lane] : 0.0f;
+#pragma unroll
+                    for (uint32_t j = 0; j < kWave; ++j) {
+                        const float q = __int_as_float(__shfl(__float_as_int(mq), (int)j, 32));
+                        const float lq = __int_as_float(__shfl(__float_as_int(ml), (int)j, 32));
+                        if (q > 0.0f) H -= q * lq;
+                    }
+                }
+                if (lane == 0) {
+                    sh_H = H;
+                    /* A non-negative float's bit pattern orders like the float, so the minimum can be an
+                     * integer atomicMin. */
+                    sh_cut_bits = __float_as_int(INFINITY);
+                    sh_have_cut = 0;
+                }
+            }
+            __syncthreads();
+            for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads)
+                sh_d[i] = sh_q[i] > 0.0f ? fabsf(-sh_d[i] - sh_H) : INFINITY;
+            __syncthreads();
+        } else {
+            if (threadIdx.x == 0) {
+                float H = 0.0f;
+                for (uint32_t i = 0; i < n_cand; ++i) {
+                    if (oi[i] < 0) continue;
+                    const float q = expf(ov[i] - sh_mx) * inv;
+                    if (q > 0.0f) H -= q * logf(q);
+                }
+                sh_H = H;
+                sh_cut_bits = __float_as_int(INFINITY);
+                sh_have_cut = 0;
             }
             __syncthreads();
         }
@@ -1000,7 +986,6 @@ __device__ __forceinline__ void pick_body(
     const int32_t* __restrict__ ci, const float* __restrict__ cv, const SP* __restrict__ sp,
     int32_t* __restrict__ tok, uint32_t n_cand, uint32_t ci_ld, uint32_t cv_ld) {
     __shared__ float red[kWaves];
-    __shared__ float sh_mx, sh_inv;
 
     const uint32_t m = blockIdx.x;
     if (sp[m].flags & SP_GREEDY) return;
@@ -1013,14 +998,10 @@ __device__ __forceinline__ void pick_body(
     mx = block_max(mx, red);
     if (mx == -INFINITY) { if (threadIdx.x == 0) tok[m] = -1; return; }
 
-    float sum = 0.0f;
-    for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads)
-        if (oi[i] >= 0) sum += expf(ov[i] - mx);
-    sum = block_sum(sum, red);
-    if (threadIdx.x == 0) { sh_mx = mx; sh_inv = sum > 0.0f ? 1.0f / sum : 0.0f; }
     /* The walk's operands, staged by the whole block when the launch gave the LDS: a live
      * candidate's expf(v - mx) (-1 for a hole) and its id, the top bit set when v is -infinity
-     * (such a candidate is never the fallback). */
+     * (such a candidate is never the fallback). The normaliser is summed in candidate order
+     * (like libref) so boundary draws cannot flip from parallel reduction rounding (issue #795). */
     extern __shared__ float sh_pk[];
     const bool staged = n_cand <= kMaxCand;
     float* const sh_e = sh_pk;
@@ -1029,11 +1010,12 @@ __device__ __forceinline__ void pick_body(
         for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
             const int32_t id = oi[i];
             const float v = ov[i];
-            sh_e[i] = id >= 0 ? expf(v - mx) : -1.0f;
+            const float e = id >= 0 ? expf(v - mx) : -1.0f;
+            sh_e[i] = (e >= 0.0f) ? e : -1.0f;
             sh_w[i] = (uint32_t)id | (v > -INFINITY ? 0u : 0x80000000u);
         }
+        __syncthreads();
     }
-    __syncthreads();
     if (threadIdx.x >= (staged ? kWave : 1u)) return;
 
     const float u = uniform01(sp[m].seed ^ RAD_SAMPLE_KEY_PICK, sp[m].pos);
@@ -1043,7 +1025,16 @@ __device__ __forceinline__ void pick_body(
         /* As sample_top_p's walk: wave 0 fetches 32 candidates a load and reads them back lane by
          * lane in candidate order, the arithmetic on the scalar unit. */
         const uint32_t lane = threadIdx.x;
-        const float inv = sh_inv;
+        float sum = 0.0f;
+        for (uint32_t i0 = 0; i0 < n_cand; i0 += kWave) {
+            const float me = i0 + lane < n_cand ? sh_e[i0 + lane] : -1.0f;
+#pragma unroll
+            for (uint32_t j = 0; j < kWave; ++j) {
+                const float e = __int_as_float(__shfl(__float_as_int(me), (int)j, 32));
+                if (e >= 0.0f) sum += e;
+            }
+        }
+        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
         bool done = false;
         for (uint32_t i0 = 0; i0 < n_cand && !done; i0 += kWave) {
             const float me = i0 + lane < n_cand ? sh_e[i0 + lane] : -1.0f;
@@ -1052,7 +1043,7 @@ __device__ __forceinline__ void pick_body(
             for (uint32_t j = 0; j < kWave; ++j) {
                 const float e = __int_as_float(__shfl(__float_as_int(me), (int)j, 32));
                 const uint32_t w = (uint32_t)__shfl((int)mw, (int)j, 32);
-                if (done || e < 0.0f) continue;
+                if (done || !(e >= 0.0f)) continue;
                 const int32_t id = (int32_t)(w & 0x7fffffffu);
                 if (!(w & 0x80000000u)) last = id;
                 cum += e * inv;
@@ -1061,12 +1052,21 @@ __device__ __forceinline__ void pick_body(
         }
         if (lane != 0) return;
     } else {
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < n_cand; ++i)
+            if (oi[i] >= 0) {
+                const float e = expf(ov[i] - mx);
+                if (e >= 0.0f) sum += e;
+            }
+        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
         for (uint32_t i = 0; i < n_cand; ++i) {
             const int32_t id = oi[i];
             if (id < 0) continue;
             const float v = ov[i];
+            const float e = expf(v - mx);
+            if (!(e >= 0.0f)) continue;
             if (v > -INFINITY) last = id;
-            cum += expf(v - sh_mx) * sh_inv;
+            cum += e * inv;
             if (u < cum) { chosen = id; break; }
         }
     }
@@ -1372,6 +1372,24 @@ extern "C" int gen_rad_sample_mask(const RadArgs* a, RadStream s) {
     if (rows <= 0) return GEN_NO(RAD_E_SHAPE);
     return gen_sample_mask_f32(gen_addr(lg), gen_addr(pr), gen_addr(bm), (int)M, (int)nv,
                                (int)rows, (int)ld, (long)(uintptr_t)s);
+}
+
+extern "C" int gen_rad_sample_logit_bias(const RadArgs* a, RadStream s) {
+    const RadTensor* lg;
+    long long M = 0, nv = 0, ld = 0;
+    GEN_NEED(logits_of(a, &lg, &M, &nv, &ld));
+    const RadTensor* cols   = gen_opt(a, 1);
+    const RadTensor* boosts = gen_opt(a, 2);
+    if (!cols || !boosts || !lg->data || !cols->data || !boosts->data) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(dt_i32(cols));
+    GEN_NEED(dt_f32(boosts));
+    if (!gen_contig(cols) || !gen_contig(boosts)) return GEN_NO(RAD_E_STRIDE);
+    if (gen_numel(cols) < M || gen_numel(boosts) < M) return GEN_NO(RAD_E_SHAPE);
+    const uint32_t grid = (uint32_t)((M + 63) / 64);
+    return stage_rc(gen_emit(s, logit_bias_kernel, dim3(grid), dim3(64), 0,
+                             (float*)lg->data, (const int32_t*)cols->data,
+                             (const float*)boosts->data, (uint32_t)M, (uint32_t)nv,
+                             (uint32_t)ld));
 }
 
 /* `history` is [M, max_hist] int32 of global token ids, row m's window addressed by its hist_off /

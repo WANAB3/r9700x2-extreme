@@ -79,7 +79,18 @@ int rad_tools_load_plugins(const std::string& radiance_home,
                            const std::string& arch_id,
                            const std::string& quant,
                            LoadedPlugins* out,
-                           bool imported = false);
+                           bool imported = false,
+                           bool load_tune = true);
+
+/* The options every plugin of `radiance_home` declares (rad_abi.h, "plugin options"), read as
+ * rad_tools_load_plugins would find the plugins -- kernels in `hierarchy`, architectures,
+ * quantisers -- but without opening any of them, and with every library closed again. Touches no
+ * process state, so a configuration can be checked before any engine exists, and on a machine that
+ * serves none of the plugins. Returns the first negative status (a missing directory, a plugin
+ * refused), after logging it. */
+int rad_tools_scan_plugin_options(const std::string& radiance_home,
+                                  const std::vector<std::string>& hierarchy,
+                                  std::vector<PluginOptionSchema>* out);
 
 /* The architecture plugin's rad_arch_probe answers, given before declare. */
 /* `gen_max_pixels`, `gen_max_refs`: the probe's inputs (RadArchProbe), the deployment's

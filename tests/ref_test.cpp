@@ -127,7 +127,8 @@ int64_t dt_bytes(uint32_t dt, int64_t n) {
         case RAD_I64:                                        return n * 8;
         case RAD_F16: case RAD_BF16: case RAD_I16:           return n * 2;
         case RAD_I8: case RAD_U8: case RAD_BOOL:
-        case RAD_F8E4M3: case RAD_F8E5M2:                    return n;
+        case RAD_F8E4M3: case RAD_F8E5M2:
+        case RAD_I4R: case RAD_I6R:                          return n;   /* cache rows are bytes */
         case RAD_I4: case RAD_FP4E2M1:                         return (n + 1) / 2;
         case RAD_I2:                                         return (n + 3) / 4;
         default:                                             return n * 4;
@@ -408,6 +409,208 @@ TEST(router_scored_topk_names_its_score_function) {
     A d; d.t(lg).t(bias).t(ids).t(w).i("M", 2).i("n_expert", 5).i("top_k", 3).i("norm", 1)
         .d("route_scale", 1.5).s("score", "relu").s("dtype", "f32");
     CHECK_EQ(run("router_scored_topk", d), RAD_E_UNSUPPORTED);
+}
+
+/* stop_status (Ming-3.0-tts): a lane that stopped at its previous frame ends now; a stop counts
+ * from min_frame; the context's last row stops the lane whatever the head says; frame 0 starts
+ * afresh; and p1 is rounded to the logits' dtype before the 0.5 test, so bf16 logits a hair apart
+ * do not stop where f32 ones do. */
+TEST(stop_status_keeps_the_stop_frame_and_ends_the_next) {
+    T lg(RAD_F32, {4, 2}); lg.f({0, 1,  0, 1,  1, 0,  0, 1});
+    T lane(RAD_I32, {4}); lane.n({2, 0, 1, 3});
+    T fr(RAD_I32, {4}); fr.n({5, 2, 7, 0});
+    T pos(RAD_I32, {4}); pos.n({100, 50, 511, 40});
+    T ended(RAD_I32, {4}); ended.n({0, 0, 1, 1});
+    T st(RAD_I32, {4}); st.n({9, 9, 9, 9});
+    REQUIRE_EQ(run("stop_status", A().t(lg).t(lane).t(fr).t(pos).t(ended).t(st).i("M", 4)
+                                      .i("min_frame", 4).i("cap", 512)), RAD_OK);
+    /* lane 2 had stopped: it ends, and stops again; lane 0 is before min_frame; lane 1 reached
+     * the cap; lane 3 is at frame 0, so its stale flag is no end. */
+    CHECK_EQ(st.iat(2), -1); CHECK_EQ(ended.iat(2), 1);
+    CHECK_EQ(st.iat(0), 2);  CHECK_EQ(ended.iat(0), 0);
+    CHECK_EQ(st.iat(1), 7);  CHECK_EQ(ended.iat(1), 1);
+    CHECK_EQ(st.iat(3), 0);  CHECK_EQ(ended.iat(3), 0);
+
+    for (const uint32_t dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32 }) {
+        T l2(dt, {1, 2}); l2.f({0.5f, 0.50390625f});
+        T ln(RAD_I32, {1}); ln.n({0});
+        T f2(RAD_I32, {1}); f2.n({9});
+        T p2(RAD_I32, {1}); p2.n({10});
+        T e2(RAD_I32, {1}); e2.n({0});
+        T s2(RAD_I32, {1}); s2.n({0});
+        REQUIRE_EQ(run("stop_status", A().t(l2).t(ln).t(f2).t(p2).t(e2).t(s2).i("M", 1)
+                                          .i("min_frame", 4).i("cap", 512)), RAD_OK);
+        CHECK_EQ(s2.iat(0), 9);
+        CHECK_EQ(e2.iat(0), dt == RAD_BF16 ? 0 : 1);
+    }
+}
+
+/* spec_polar (Ming-3.0-tts's ISTFT head): mag = min(exp(m), clip) in f32, the cosine and sine
+ * rounded to x's dtype before the product; a log-magnitude past log(clip) is clipped. */
+TEST(spec_polar_rounds_the_phase_to_the_inputs_dtype_and_clips_the_magnitude) {
+    for (const uint32_t dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32 }) {
+        T x(dt, {2, 4}); x.f({0.0f, 10.0f, 1.0f, 0.5f,   -1.0f, 2.0f, -2.0f, 3.0f});
+        T y(RAD_F32, {2, 4});
+        REQUIRE_EQ(run("spec_polar", A().t(x).t(y).i("M", 2).i("n", 2)
+                                         .s("dtype", dt == RAD_BF16 ? "bf16" : "f32")
+                                         .d("clip", 100.0)), RAD_OK);
+        T one(dt, {1});
+        auto rd = [&](float v) { one.set(0, v); return one.at(0); };
+        auto xv = [&](int i) { return x.at(i); };   /* x as stored (bf16 rounds its inputs) */
+        const float m0 = std::exp(xv(0)), m1 = 100.0f;
+        CHECK_NEAR(y.at(0), m0 * rd(std::cos(xv(2))), 1e-6f);
+        CHECK_NEAR(y.at(1), m1 * rd(std::cos(xv(3))), 1e-4f);
+        CHECK_NEAR(y.at(2), m0 * rd(std::sin(xv(2))), 1e-6f);
+        CHECK_NEAR(y.at(3), m1 * rd(std::sin(xv(3))), 1e-4f);
+        CHECK_NEAR(y.at(4), std::exp(xv(4)) * rd(std::cos(xv(6))), 1e-6f);
+        CHECK_NEAR(y.at(7), std::exp(xv(5)) * rd(std::sin(xv(7))), 1e-5f);
+    }
+}
+
+/* irfft: bin 1 alone is 2 cos(2 pi n / N) / N, Nyquist alone (-1)^n / N, DC's and Nyquist's
+ * imaginary parts are ignored, bin 1's imaginary part is -2 sin(2 pi n / N) / N; the window
+ * multiplies each sample. */
+TEST(irfft_inverts_the_half_spectrum_and_windows_each_sample) {
+    const int N = 8, K = N / 2 + 1;
+    T w(RAD_F32, {N}); w.f({ 1, 2, 1, 0.5f, 1, 1, 3, 1 });
+    T x(RAD_F32, {3, 2 * K});
+    std::vector<float> xv((size_t)(3 * 2 * K), 0.0f);
+    xv[1] = 1.0f;                               /* row 0: re[1] */
+    xv[(size_t)(2 * K + N / 2)] = 1.0f;         /* row 1: re[N/2], with DC's and Nyquist's */
+    xv[(size_t)(2 * K + K)] = 5.0f;             /*        imaginary parts set (ignored) */
+    xv[(size_t)(2 * K + K + N / 2)] = -7.0f;
+    xv[(size_t)(4 * K + K + 1)] = 1.0f;         /* row 2: im[1] */
+    x.f(xv);
+    T y(RAD_F32, {3, N});
+    REQUIRE_EQ(run("irfft", A().t(x).t(w).t(y).i("M", 3).i("n_fft", N)), RAD_OK);
+    for (int n = 0; n < N; ++n) {
+        const double t = 2.0 * 3.14159265358979323846 * n / N;
+        CHECK_NEAR(y.at(n), (float)(w.at(n) * 2.0 * std::cos(t) / N), 1e-7f);
+        CHECK_NEAR(y.at(N + n), (float)(w.at(n) * ((n & 1) ? -1.0 : 1.0) / N), 1e-7f);
+        CHECK_NEAR(y.at(2 * N + n), (float)(-w.at(n) * 2.0 * std::sin(t) / N), 1e-7f);
+    }
+}
+
+/* kaldi_fbank over a two-sample frame, one bin and one mel band: the basis's real row sums the
+ * frame, its imaginary row takes the second sample; power, the band's gain of 2 and the log. With
+ * `cmn` the column mean over the frames comes off; a band with no energy is log(FLT_EPSILON). */
+TEST(kaldi_fbank_frames_the_samples_through_the_basis_and_subtracts_the_mean) {
+    T x(RAD_F32, {3}); x.f({1, 2, 3});
+    T B(RAD_F32, {2, 2}); B.f({1, 1,   0, 1});
+    T mel(RAD_F32, {2, 1}); mel.f({2, 0});
+    for (int cmn = 0; cmn < 2; ++cmn) {
+        T y(RAD_F32, {2, 2});
+        REQUIRE_EQ(run("kaldi_fbank", A().t(x).t(B).t(mel).t(y).i("M", 2).i("frame", 2)
+                                          .i("shift", 1).i("bins", 1).i("n_mel", 2).i("cmn", cmn)
+                                          .s("dtype", "f32")), RAD_OK);
+        /* frame 0 [1, 2]: re 3, im 2, power 13; frame 1 [2, 3]: re 5, im 3, power 34. */
+        const float l0 = std::log(26.0f), l1 = std::log(68.0f), m = cmn ? (l0 + l1) / 2 : 0.0f;
+        const float le = std::log(1.1920928955078125e-7f);
+        CHECK_NEAR(y.at(0), l0 - m, 1e-5f);
+        CHECK_NEAR(y.at(2), l1 - m, 1e-5f);
+        CHECK_NEAR(y.at(1), cmn ? 0.0f : le, 1e-5f);
+        CHECK_NEAR(y.at(3), cmn ? 0.0f : le, 1e-5f);
+    }
+}
+
+/* attn_dense_rope is its definition: ds41_rope_rows over copies of q and k, then attn_dense
+ * bidirectional, exactly; q and k are left as they were. Two heads of two, two segments, the
+ * second row rotated by (0.6, 0.8), the third at a position past the table (left). */
+TEST(attn_dense_rope_is_the_rotary_on_copies_then_attn_dense) {
+    const std::vector<float> qv{ 1, 2, -1, 0.5f,   0.25f, -2, 3, 1,   -1, 1, 2, -0.5f };
+    const std::vector<float> kv{ 0.5f, 1, 2, -1,   -1, 0.75f, 1, 2,   2, -2, 0.5f, 1 };
+    T q(RAD_F32, {3, 4}); q.f(qv);
+    T k(RAD_F32, {3, 4}); k.f(kv);
+    T v(RAD_F32, {3, 4}); v.f({ 1, 2, 3, 4,   -1, 0, 1, 2,   5, 6, 7, 8 });
+    T cs(RAD_F32, {2, 2}); cs.f({ 1, 0,   0.6f, 0.8f });
+    T pos(RAD_I32, {3}); pos.n({ 0, 1, 2 });
+    T cu(RAD_I32, {3}); cu.n({ 0, 2, 3 });
+    T out(RAD_F32, {3, 4});
+    REQUIRE_EQ(run("attn_dense_rope", A().t(q).t(k).t(v).t(cs).t(pos).t(cu).t(out).i("M", 3)
+                                          .i("head_dim", 2).i("n_head", 2).i("rot", 2)
+                                          .s("mode", "gptj").s("dtype", "f32").d("scale", 0.5)
+                                          .i("max_seqlen", 2)), RAD_OK);
+    T q2(RAD_F32, {3, 4}); q2.f(qv);
+    T k2(RAD_F32, {3, 4}); k2.f(kv);
+    for (T* x : { &q2, &k2 })
+        REQUIRE_EQ(run("ds41_rope_rows", A().t(*x).t(cs).t(pos).i("M", 3).i("n_head", 2)
+                                             .i("head_dim", 2).i("rot", 2).i("off", 0)
+                                             .s("mode", "gptj").i("inverse", 0).s("dtype", "f32")),
+                   RAD_OK);
+    CHECK(q2.at(4) != qv[4]);   /* the second row did turn */
+    T want(RAD_F32, {3, 4});
+    REQUIRE_EQ(run("attn_dense", A().t(q2).t(k2).t(v).t(cu).t(want).i("M", 3).i("head_dim", 2)
+                                     .i("gqa", 1).i("causal", 0).s("dtype", "f32").d("scale", 0.5)
+                                     .i("max_seqlen", 2)), RAD_OK);
+    for (int i = 0; i < 12; ++i) {
+        CHECK_EQ(out.at(i), want.at(i));
+        CHECK_EQ(q.at(i), qv[(size_t)i]);
+        CHECK_EQ(k.at(i), kv[(size_t)i]);
+    }
+}
+
+/* stats_pool: a segment's mean and its unbiased std; a one-row segment's std is 0. */
+TEST(stats_pool_gives_each_segments_mean_and_unbiased_std) {
+    T x(RAD_F32, {4, 1}); x.f({1, 2, 4, 5});
+    T cu(RAD_I32, {3}); cu.n({0, 3, 4});
+    T y(RAD_F32, {2, 2});
+    REQUIRE_EQ(run("stats_pool", A().t(x).t(cu).t(y).i("M", 4).i("n", 1).s("dtype", "f32")), RAD_OK);
+    CHECK_NEAR(y.at(0), 7.0f / 3.0f, 1e-6f);
+    CHECK_NEAR(y.at(1), std::sqrt(7.0f / 3.0f), 1e-6f);
+    CHECK_NEAR(y.at(2), 5.0f, 1e-6f);
+    CHECK_EQ(y.at(3), 0.0f);
+}
+
+/* gauss_sample: mean + (softplus(scale) + min_std) z, z from the seed's stream `stream`; at bf16
+ * every step is rounded. */
+TEST(gauss_sample_draws_the_seeds_stream_through_a_softplus_std) {
+    const uint64_t seed = 0x1234567890abcdefull;
+    for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
+        T x(dt, {2, 2}); x.f({0.5f, -3.0f,   0.0f, 25.0f});   /* rows [mean | scale] */
+        T sd(RAD_I32, {2}); sd.n({(int64_t)(int32_t)(uint32_t)seed, (int64_t)(int32_t)(uint32_t)(seed >> 32)});
+        T y(dt, {2, 1});
+        REQUIRE_EQ(run("gauss_sample", A().t(x).t(sd).t(y).i("M", 2).i("n", 1).i("stream", 1)
+                                           .d("min_std", 1e-4)
+                                           .s("dtype", dt == RAD_BF16 ? "bf16" : "f32")), RAD_OK);
+        T one(dt, {1});
+        auto rd = [&](float v) { one.set(0, v); return one.at(0); };
+        const float sp0 = std::log1p(std::exp(x.at(1))), sp1 = x.at(3);   /* 25 > 20: identity */
+        const float z0 = rd(rad_philox_normal_s(seed, 1, 0)), z1 = rd(rad_philox_normal_s(seed, 1, 1));
+        const float e0 = rd(x.at(0) + rd(rd(rd(sp0) + 1e-4f) * z0));
+        const float e1 = rd(x.at(2) + rd(rd(rd(sp1) + 1e-4f) * z1));
+        CHECK_NEAR(y.at(0), e0, dt == RAD_F32 ? 1e-6f : 0.0f);
+        CHECK_NEAR(y.at(1), e1, dt == RAD_F32 ? 1e-5f : 0.0f);
+    }
+}
+
+/* conv2d's stride_w steps the width alone: a 1x1 kernel at stride_w 2 keeps the even columns of
+ * every row, all rows kept. */
+TEST(conv2d_stride_w_strides_the_width_and_keeps_every_row) {
+    T x(RAD_F32, {2, 4}); x.f({1, 2, 3, 4,   5, 6, 7, 8});
+    T w(RAD_F32, {1, 1, 1, 1}); w.f({1});
+    T cu(RAD_I32, {2}); cu.n({0, 2});
+    T y(RAD_F32, {2, 2});
+    REQUIRE_EQ(run("conv2d", A().t(x).t(w).t(cu).tnull().t(y).i("M", 2).i("width", 4).i("cin", 1)
+                                 .i("cout", 1).i("kh", 1).i("kw", 1).i("stride", 1).i("pad", 0)
+                                 .i("stride_w", 2).s("dtype", "f32")), RAD_OK);
+    CHECK_EQ(y.at(0), 1.0f); CHECK_EQ(y.at(1), 3.0f);
+    CHECK_EQ(y.at(2), 5.0f); CHECK_EQ(y.at(3), 7.0f);
+}
+
+/* istft_ola: overlap-add divided by the window envelope over the rows present. n_fft 4, hop 2:
+ * row r covers [2r, 2r + 4); a lead skips samples; the last samples, under one row, divide by
+ * that row's square alone; a zero envelope gives 0. */
+TEST(istft_ola_divides_the_overlap_add_by_the_rows_window_envelope) {
+    T fr(RAD_F32, {3, 4}); fr.f({1, 2, 3, 4,   5, 6, 7, 8,   9, 10, 11, 12});
+    T w(RAD_F32, {4}); w.f({0.5f, 1.0f, 1.0f, 0.0f});
+    T y(RAD_F32, {7});
+    REQUIRE_EQ(run("istft_ola", A().t(fr).t(w).t(y).i("M", 7).i("n_fft", 4).i("hop", 2)
+                                   .i("lead", 1)), RAD_OK);
+    /* t = 1..7: t1 row0[1]; t2 row0[2]+row1[0]; t3 row0[3]+row1[1]; t4 row1[2]+row2[0];
+     * t5 row1[3]+row2[1]; t6 row2[2]; t7 row2[3] (envelope 0). */
+    const float e[7] = { 2.0f / 1.0f, (3 + 5) / 1.25f, (4 + 6) / 1.0f, (7 + 9) / 1.25f,
+                         (8 + 10) / 1.0f, 11.0f / 1.0f, 0.0f };
+    for (int i = 0; i < 7; ++i) CHECK_NEAR(y.at(i), e[i], 1e-6f);
 }
 
 /* rope_rows over DeepSeek-V4's layout: the last rot columns of each head, adjacent pairs, angles
@@ -1659,10 +1862,71 @@ TEST(mla_i8_latent_refuses_a_missing_scale_plane_odd_dimension_or_overlapping_ro
     refused(bad, 512, RAD_E_STRIDE);
 }
 
-TEST(mla_latent_shape_keeps_queries_wide_and_appends_only_i8_scale_bytes) {
+TEST(mla_attention_reads_a_rotated_int6_latent_cache) {
+    constexpr int64_t D = 512, HD = D / 2, BS = 4, ROW = 388;
+    static_assert(ROW == (D / 2) * 6 / 4 + 4, "i6r's row at GLM's latent");
+    /* Deterministic, O(1) values; the rows go through the codec, so the expectation is the
+     * attention over the decoded latent, not over the input. */
+    std::vector<float> lat((size_t)(BS * D));
+    for (int64_t i = 0; i < BS * D; ++i)
+        lat[(size_t)i] = std::sin(0.37f * (float)i) * (1.0f + (float)(i % 7) * 0.1f);
+    T kv(RAD_I6R, { 1, 1, BS, ROW });
+    std::vector<float> dec((size_t)(BS * D));
+    for (int64_t t = 0; t < BS; ++t) {
+        uint8_t* row = kv.mem.data() + t * ROW;
+        rad_kvr_put(row, (int)HD, 6, 0, lat.data() + t * D);
+        rad_kvr_put(row, (int)HD, 6, 1, lat.data() + t * D + HD);
+        rad_kvr_get(row, (int)HD, 6, 0, dec.data() + t * D);
+        rad_kvr_get(row, (int)HD, 6, 1, dec.data() + t * D + HD);
+    }
+    T q(RAD_F32, { 1, 1, D });
+    for (int64_t c = 0; c < D; ++c) q.set(c, std::cos(0.11f * (float)c));
+    T bt(RAD_I32, { 1, 1 }); bt.n({ 0 });
+    T len(RAD_I32, { 1 }); len.n({ BS });
+    T out(RAD_F32, { 1, 1, D });
+    A a;
+    a.t(q).t(kv).t(bt).t(len).t(out).i("M", 1).i("latent_dim", D).i("heads", 1)
+     .i("blocks", 1).i("block_size", BS).d("scale", 0.0625).s("dtype", "f32")
+     .s("kv_dtype", "i6r");
+    REQUIRE_EQ(run("mla_attn", a), RAD_OK);
+    const double scale = 0.0625;
+    double score[BS], mx = -INFINITY;
+    for (int64_t t = 0; t < BS; ++t) {
+        double s = 0;
+        for (int64_t c = 0; c < D; ++c) s += (double)q.at(c) * dec[(size_t)(t * D + c)];
+        score[t] = s * scale;
+        mx = std::max(mx, score[t]);
+    }
+    double want[D] = {}, den = 0;
+    for (int64_t t = 0; t < BS; ++t) {
+        const double w = std::exp(score[t] - mx);
+        den += w;
+        for (int64_t c = 0; c < D; ++c) want[c] += w * dec[(size_t)(t * D + c)];
+    }
+    /* Same order of summation as the reference: the channels in ascending order, f32. */
+    for (int64_t c = 0; c < D; ++c) CHECK_NEAR(out.at(c), want[c] / den, 1e-5);
+
+    /* And the loss against the exact latent, so the cache's width is measured here too. Every
+     * value is a 64-level midrise code, so the read-back attention is close but not identical. */
+    double got = 0, err = 0;
+    for (int64_t c = 0; c < D; ++c) {
+        double e = 0;
+        for (int64_t t = 0; t < BS; ++t) e += dec[(size_t)(t * D + c)];
+        got += e * e;
+    }
+    for (int64_t c = 0; c < D; ++c) {
+        double e = 0;
+        for (int64_t t = 0; t < BS; ++t)
+            e += (double)lat[(size_t)(t * D + c)] - dec[(size_t)(t * D + c)];
+        err += e * e;
+    }
+    CHECK(std::sqrt(err) < 0.05 * std::sqrt(got));
+}
+
+TEST(mla_latent_shape_keeps_queries_wide_and_appends_only_cache_metadata_bytes) {
     const RadKernelInfo* k = kern("mla_attn");
     REQUIRE(k && k->opd_shape);
-    for (const char* cache : { "", "bf16", "fp8_e4m3", "i8" }) {
+    for (const char* cache : { "", "bf16", "fp8_e4m3", "i8", "i6r", "i4r" }) {
         A a;
         a.i("M", 3).i("latent_dim", 512).i("heads", 16).i("blocks", 2).i("block_size", 4)
          .d("scale", 0.0625).s("dtype", "bf16");
@@ -1680,16 +1944,27 @@ TEST(mla_latent_shape_keeps_queries_wide_and_appends_only_i8_scale_bytes) {
         CHECK_EQ(kv.shape[0], 6LL);
         CHECK_EQ(kv.shape[2], 4LL);
         const bool i8 = !std::strcmp(cache, "i8");
-        const uint32_t want_dt = i8 ? (uint32_t)RAD_I8 : !std::strcmp(cache, "fp8_e4m3")
-                                                      ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
+        const bool i6r = !std::strcmp(cache, "i6r");
+        const bool i4r = !std::strcmp(cache, "i4r");
+        const uint32_t want_dt = i8 ? (uint32_t)RAD_I8 : i6r ? (uint32_t)RAD_I6R
+                               : i4r ? (uint32_t)RAD_I4R
+                               : !std::strcmp(cache, "fp8_e4m3") ? (uint32_t)RAD_F8E4M3
+                                                                 : (uint32_t)RAD_BF16;
         CHECK_EQ(kv.dtype, want_dt);
-        CHECK_EQ(kv.shape[3], i8 ? 516LL : 512LL);
+        const int64_t want_row = i6r ? 388 : i4r ? 260 : i8 ? 516 : 512;
+        CHECK_EQ(kv.shape[3], want_row);
     }
     A odd;
     odd.i("M", 1).i("latent_dim", 511).i("heads", 1).i("blocks", 1).i("block_size", 4)
        .d("scale", 1).s("dtype", "bf16").s("kv_dtype", "i8");
     const RadArgs* args = odd.get();
     RadOpdDesc kv{};
+    CHECK_EQ(k->opd_shape(args->p, args->n_p, 1, &kv), RAD_E_UNSUPPORTED);
+    /* An even latent whose halves are not a power-of-two head width: 510 -> 255. */
+    A halved;
+    halved.i("M", 1).i("latent_dim", 510).i("heads", 1).i("blocks", 1).i("block_size", 4)
+          .d("scale", 1).s("dtype", "bf16").s("kv_dtype", "i6r");
+    args = halved.get();
     CHECK_EQ(k->opd_shape(args->p, args->n_p, 1, &kv), RAD_E_UNSUPPORTED);
 }
 
@@ -2385,13 +2660,15 @@ TEST(op_vocabulary) {
         "gelu_umt5",
         "attn_dense_ref",
 
-        "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
+        "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_write_read", "hc_project",
+        "hc_cast_route", "hc_cast_add", "hc_token_gate_eval", "hc_token_gate_pid",
+        "hc_token_gate_add", "hc_cast_tgate_add",
         "mtp_enter",
         "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "embed_lookup_planes",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "mhc_head",
         "swiglu_clamped", "router_sigmoid_topk", "router_ernie_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
-        "kda_update", "ssd_update",
+        "kda_update", "ssd_update", "rda_v_scale",
         "layernorm", "add", "mul", "mul_weight", "silu_mul", "gelu_mul", "act_mul", "seg_mean",
         "seg_softmax_pool",
         "seg_mean_bf16_sum",
@@ -2418,11 +2695,13 @@ TEST(op_vocabulary) {
         "rmsnorm_had_quant_i8",
         "gated_had_quant_i8",
         "dequant", "dequant_w4",
-        "gemm_nt", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias", "grid_embed",
+        "gemm_nt", "gemm_nt_multi", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias",
+        "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
         "lora_shrink", "lora_expand", "lora_expand_mm",
         "grid_embed_aa", "grid_embed_cpe", "grid_embed_hw", "grid_embed_pad", "window_order", "posemb_resample",
-        "attn_paged", "attn_dense", "kv_store", "kv_store_streamed", "rope", "rope_table",
+        "attn_paged", "attn_dense", "attn_dense_rope", "kv_store", "rmsnorm_kv_store", "kv_store_streamed",
+        "rope", "rope_table",
         "attn_paged_sink", "attn_paged_rel",
         "qk_norm_rope", "qsa_block_key",
         /* libr4d's row-form names, served by the base op's row. */
@@ -2440,7 +2719,8 @@ TEST(op_vocabulary) {
         "all_reduce", "all_gather",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
-        "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
+        "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask",
+        "sample_logit_bias", "sample_pick",
         "sample_argmax", "sample_merge_topk", "sample_logprobs",
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
          * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
@@ -2450,6 +2730,10 @@ TEST(op_vocabulary) {
         /* SDXL's (arch/sdxl): CLIP-L's activation and the k-diffusion sampler over a
          * discrete-time denoiser. */
         "gelu_quick", "kd_input", "kd_step",
+        /* The upscalers' (arch/esrgan, arch/realplksr, arch/dat): scaled residuals, depth/space
+         * shuffles, DAT's depthwise conv, window and channel attention and gated mix. */
+        "add_scaled", "pixel_unshuffle", "pixel_shuffle", "conv2d_dw", "attn_swin", "attn_xca_map",
+        "attn_xca_apply", "gate_mix",
         /* The music generator's (arch/minimaxmusic3): the codec's convolutions and activation, the
          * guided frame sampler and the frame embeddings, the window states of the latent
          * denoiser, and the index helpers that feed them. */
@@ -2459,10 +2743,16 @@ TEST(op_vocabulary) {
         /* Fish Audio drama-3's (arch/fishomni): the repetition-aware choice between two draws,
          * and its codec encoder's residual quantiser step. */
         "ras_pick", "vq_encode", "vq_euclidean", "elu",
+        /* Ming-3.0-tts's (arch/ming3tts): its stop head's status, the stop frame kept, and its
+         * vocoder's ISTFT head. */
+        "stop_status", "spec_polar", "irfft", "istft_ola",
+        /* and its reference clip's: the speaker encoder's filterbank and statistics pooling, the
+         * prompt encoder's posterior. */
+        "kaldi_fbank", "stats_pool", "gauss_sample",
         /* The video generator's (MiniMax-H3): its DiT's modulated norm and sampler step, its
          * decoder's patch unfold, tiles, stitch and positions, and the vocoder's alias-free
          * activation. */
-        "rms_mod", "flow_x0_step", "flow_res_multistep", "patch_unfold",
+        "rms_mod", "rms_mod_had_quant_i8g", "flow_x0_step", "flow_res_multistep", "patch_unfold",
         "vtile_gather",
         "vtile_stitch", "grid_pos3", "snake_aa",
         /* Its step-distilled form's video sparse attention: the tile selection and the
@@ -2499,12 +2789,18 @@ TEST(op_vocabulary) {
         "lili_cand", "lili_attn", "lili_factor", "lili_walk",
         /* Block attention residuals and SiTU (Inkling 2). */
         "attn_res_mix", "situ_mul", "l2_clip",
+        /* Raon-1's multi-stream residual (Raon_mHC). */
+        "raon_mhc_route", "raon_mhc_agg", "raon_mhc_mix",
         /* The GEMMs and the gather over llama.cpp's native blocks (a GGUF's own block types). */
         "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
         /* ERNIE-5.5 HCA & VHA ops. */
-        "vha_postmix", "hca_compress", "hca_attn",
+        "vha_postmix", "vha_postmix_partial", "vha_postmix_finish", "hca_compress", "hca_attn",
         /* ERNIE-5.5 DSA & Sparse MLA ops. */
         "dsa_index_store", "dsa_token_score", "dsa_token_select", "mla_attn_sparse",
+        /* GPT-OSS: alpha-scaled clamped SwiGLU with +1 up offset, and per-expert MoE bias. */
+        "swiglu_oss", "moe_bias_add",
+        /* Hy4-Flash ops. */
+        "attn_kv_sink", "dfly_sel", "dsa_query_i8", "engram_gate", "engram_gate_ihc_attn", "engram_ids", "engram_ids_multi", "engram_norm", "gate_mul", "grid_embed_sf", "idx_pool_gated", "idx_pool_gated_fp8", "idx_pool_gated_i8", "idx_score", "ihc_post", "ihc_pre", "mla_attn_paged_sink", "mla_attn_sel_sink", "mla_expand_gate", "mla_expand_gate_had_quant_i8g", "mla_kv_split", "mla_project_kv", "rmsnorm_ihc_junction", "swiglu_clamped_had_quant_i8g",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -2612,6 +2908,85 @@ TEST(vha_postmix_mixes_heads_and_refuses_aliasing) {
 
     CHECK_EQ(run("vha_postmix", A().t(x3).t(u).t(v).t(x3).i("M", M).i("heads", H).i("head_dim", D).i("rank", R)
                   .s("dtype", "bf16")), RAD_E_INVAL);
+}
+
+/* The head-range pair against the whole mix, which is how the attention ranks divide it: each adds
+ * its own heads' part, the world sums the parts, and the finish folds the sum back into the rows of
+ * the heads it holds. Not bit-identical by design: the whole form rounds I + V U^T one head pair at
+ * a time, so the comparison carries a bf16 mix's rounding rather than an equality. */
+TEST(vha_postmix_split_over_head_ranges_matches_the_whole_mix) {
+    const int64_t M = 2, H = 6, D = 8, R = 4, H1 = 4, H2 = H - H1;
+    std::vector<float> xv((size_t)(M * H * D)), uv((size_t)(H * R)), vv((size_t)(H * R));
+    for (size_t i = 0; i < xv.size(); ++i)
+        xv[i] = round_dt(RAD_BF16, 0.25f * (float)((int)(i % 11) - 5));
+    for (size_t i = 0; i < uv.size(); ++i)
+        uv[i] = round_dt(RAD_BF16, 0.08f * (float)((int)(i % 7) - 3));
+    for (size_t i = 0; i < vv.size(); ++i)
+        vv[i] = round_dt(RAD_BF16, 0.06f * (float)((int)(i % 5) - 2));
+
+    std::vector<float> xlo((size_t)(M * H1 * D)), xhi((size_t)(M * H2 * D));
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < H; ++i)
+            for (int64_t d = 0; d < D; ++d) {
+                const float val = xv[(m * H + i) * D + d];
+                (i < H1 ? xlo : xhi)[(m * (i < H1 ? H1 : H2) + (i < H1 ? i : i - H1)) * D + d] = val;
+            }
+    T x_lo(RAD_BF16, {M, H1, D}), x_hi(RAD_BF16, {M, H2, D});
+    T u_lo(RAD_BF16, {H1, R}), u_hi(RAD_BF16, {H2, R});
+    T v_lo(RAD_BF16, {H1, R}), v_hi(RAD_BF16, {H2, R});
+    x_lo.f(xlo); x_hi.f(xhi);
+    u_lo.f(std::vector<float>(uv.begin(), uv.begin() + H1 * R));
+    u_hi.f(std::vector<float>(uv.begin() + H1 * R, uv.end()));
+    v_lo.f(std::vector<float>(vv.begin(), vv.begin() + H1 * R));
+    v_hi.f(std::vector<float>(vv.begin() + H1 * R, vv.end()));
+
+    T part_lo(RAD_F32, {M, R, D}), part_hi(RAD_F32, {M, R, D}), part_sum(RAD_F32, {M, R, D});
+    T out_lo(RAD_BF16, {M, H1, D}), out_hi(RAD_BF16, {M, H2, D});
+    A p1; p1.t(x_lo).t(u_lo).t(part_lo).i("M", M).i("heads", H1).i("head_dim", D).i("rank", R)
+            .s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix_partial", p1), RAD_OK);
+    A p2; p2.t(x_hi).t(u_hi).t(part_hi).i("M", M).i("heads", H2).i("head_dim", D).i("rank", R)
+            .s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix_partial", p2), RAD_OK);
+
+    std::vector<float> psum((size_t)(M * R * D));
+    for (int64_t i = 0; i < M * R * D; ++i) psum[(size_t)i] = part_lo.at(i) + part_hi.at(i);
+    part_sum.f(psum);
+
+    A f1; f1.t(x_lo).t(v_lo).t(part_sum).t(out_lo).i("M", M).i("heads", H1).i("head_dim", D)
+            .i("rank", R).s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix_finish", f1), RAD_OK);
+    A f2; f2.t(x_hi).t(v_hi).t(part_sum).t(out_hi).i("M", M).i("heads", H2).i("head_dim", D)
+            .i("rank", R).s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix_finish", f2), RAD_OK);
+
+    T xall(RAD_BF16, {M, H, D}), uall(RAD_BF16, {H, R}), vall(RAD_BF16, {H, R});
+    T outall(RAD_BF16, {M, H, D});
+    xall.f(xv); uall.f(uv); vall.f(vv);
+    A w; w.t(xall).t(uall).t(vall).t(outall).i("M", M).i("heads", H).i("head_dim", D).i("rank", R)
+          .s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix", w), RAD_OK);
+
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < H; ++i) {
+            const T& got = i < H1 ? out_lo : out_hi;
+            const int64_t li = i < H1 ? i : i - H1;
+            for (int64_t d = 0; d < D; ++d) {
+                const float want = outall.at((m * H + i) * D + d);
+                CHECK_NEAR(got.at((m * (i < H1 ? H1 : H2) + li) * D + d), want,
+                           0.02f * (1.0f + std::fabs(want)));
+            }
+        }
+
+    /* The part is the world's, in f32, whatever the activation dtype: a bf16 part would round every
+     * rank's contribution before the sum. */
+    T part_bf(RAD_BF16, {M, R, D});
+    A pb; pb.t(x_lo).t(u_lo).t(part_bf).i("M", M).i("heads", H1).i("head_dim", D).i("rank", R)
+            .s("dtype", "bf16");
+    CHECK_EQ(run("vha_postmix_partial", pb), RAD_E_DTYPE);
+    A fa; fa.t(x_lo).t(v_lo).t(part_sum).t(x_lo).i("M", M).i("heads", H1).i("head_dim", D)
+            .i("rank", R).s("dtype", "bf16");
+    CHECK_EQ(run("vha_postmix_finish", fa), RAD_E_INVAL);
 }
 
 TEST(hca_compress_pools_norms_rotates_and_scatters_pages) {
@@ -3200,6 +3575,65 @@ TEST(mla_attn_sparse_combines_latent_rope_and_sink) {
     REQUIRE_EQ(run("mla_attn_sparse", a0), RAD_OK);
 }
 
+/* kv_dtype i8: the latent and rope row stored by kv_store into kv_store_i8's row (head_dim
+ * (L + R) / 2, a f16 scale a half) and read back by mla_attn_sparse gives the bf16 cache's answer
+ * to within the int8 rounding, the rope columns reading the second half's scale. A cache row of
+ * the wrong width, or i8 named over a bf16 cache, is refused. */
+TEST(mla_attn_sparse_reads_the_int8_latent_row) {
+    const int64_t M = 2, H = 3, L = 16, R = 8, bs = 4, pages = 3, max_sel = 6, hd = (L + R) / 2;
+    const float scale = 0.2f;
+    T q(RAD_BF16, {M, H, L}), qr(RAD_BF16, {M, H, R});
+    T kvb(RAD_BF16, {pages, 1, bs, L + R}), kv8(RAD_I8, {pages, 1, bs, 2 * hd + 4});
+    T src(RAD_BF16, {pages * bs, L + R}), sm(RAD_I32, {pages * bs});
+    T slots(RAD_I32, {M, max_sel}), len(RAD_I32, {M}), sinks(RAD_F32, {H});
+    T ob(RAD_BF16, {M, H, L}), o8(RAD_BF16, {M, H, L});
+    for (int64_t i = 0; i < M * H * L; ++i) st_dt(RAD_BF16, q.t.data, i, 0.1f * (float)((i % 9) - 4));
+    for (int64_t i = 0; i < M * H * R; ++i) st_dt(RAD_BF16, qr.t.data, i, 0.12f * (float)((i % 5) - 2));
+    /* The two halves at different magnitudes, so a wrong half's scale shows. */
+    for (int64_t t = 0; t < pages * bs; ++t) {
+        for (int64_t c = 0; c < L + R; ++c) {
+            const float v = (c < hd ? 0.05f : 0.4f) * (float)(((t * 7 + c * 3) % 13) - 6);
+            st_dt(RAD_BF16, src.t.data, t * (L + R) + c, v);
+            st_dt(RAD_BF16, kvb.t.data, t * (L + R) + c, v);
+        }
+        st_int(RAD_I32, sm.t.data, t, t);
+    }
+    /* k = the first half, v = the second: the plugin's two views of its 576-wide row. */
+    T k(RAD_BF16, {pages * bs, hd}), v(RAD_BF16, {pages * bs, hd});
+    k.t.data = src.t.data;
+    k.t.stride[0] = L + R;
+    v.t.data = (uint8_t*)src.t.data + hd * 2;
+    v.t.stride[0] = L + R;
+    A st;
+    st.t(k).t(v).t(sm).t(kv8).i("M", pages * bs).i("head_dim", hd).i("n_head_kv", 1)
+      .i("block_size", bs).s("kv_dtype", "i8");
+    REQUIRE_EQ(run("kv_store", st), RAD_OK);
+
+    slots.n({ 5, 0, 11, -1, 3, 7,   2, 9, 4, 1, 6, 10 });
+    len.n({ 6, 5 });
+    sinks.f({ 0.3f, -0.4f, 1.1f });
+    auto attend = [&](T& kv, T& out, const char* kvd) {
+        A a;
+        a.t(q).t(qr).t(kv).t(slots).t(len).t(sinks).t(out)
+         .i("M", M).i("heads", H).i("latent_dim", L).i("rope_dim", R)
+         .i("block_size", bs).d("scale", scale).s("dtype", "bf16").s("kv_dtype", kvd);
+        return run("mla_attn_sparse", a);
+    };
+    REQUIRE_EQ(attend(kvb, ob, "bf16"), RAD_OK);
+    REQUIRE_EQ(attend(kv8, o8, "i8"), RAD_OK);
+    float worst = 0.0f;
+    for (int64_t i = 0; i < M * H * L; ++i) {
+        const float d = std::fabs(o8.at(i) - ob.at(i));
+        worst = std::max(worst, d);
+        CHECK_NEAR(o8.at(i), ob.at(i), 0.02f + 0.02f * std::fabs(ob.at(i)));
+    }
+    CHECK(worst > 0.0f); /* the int8 cache was read, not the bf16 one */
+
+    T bad(RAD_I8, {pages, 1, bs, L + R});
+    CHECK_EQ(attend(bad, o8, "i8"), RAD_E_SHAPE);
+    CHECK_EQ(attend(kvb, o8, "i8"), RAD_E_DTYPE);
+}
+
 /* ================================================================== the numerics
  * Hand-written bit patterns, not round-trips: a round-trip through a broken pair of converters
  * passes. */
@@ -3619,6 +4053,106 @@ TEST(op_attn_res_mix) {
           .s("dtype", "f32").d("eps", eps)), RAD_E_SHAPE);
     CHECK_EQ(run("attn_res_mix", A().t(S).t(C).tnull().t(Q).tnull().t(Y).i("M", M).i("n", n).i("n_state", MB + 1)
            .i("n_query", nQ).s("dtype", "f32").d("eps", eps)), RAD_E_SHAPE);
+}
+
+TEST(op_raon_mhc) {
+    const int64_t M = 2, n = 5, s = 4, hn = s * n, nm = s - 1, m = nm * nm, sel = 2 * s + m;
+    const double eps = 1e-5, pf = 2.0;
+    std::vector<float> st((size_t)(M * hn)), wsel((size_t)(sel * hn));
+    std::vector<float> b_pre((size_t)s), b_post((size_t)s), b_z((size_t)m);
+    auto frand = [&]() { return std::sin(0.41f * (float)(rand() % 97)) * 0.5f; };
+    for (auto& v : st) v = frand();
+    for (auto& v : wsel) v = 0.05f * frand();
+    for (int64_t i = 0; i < s; ++i) { b_pre[i] = 0.1f * (float)i - 0.15f; b_post[i] = 0.2f - 0.05f * (float)i; }
+    for (int64_t i = 0; i < m; ++i) b_z[i] = 0.07f * (float)i - 0.1f;
+
+    T S(RAD_F32, { M, hn }); S.f(st);
+    T FN(RAD_F32, { sel, hn }); FN.f(wsel);
+    std::vector<float> sc = { 1.3f, -0.7f, 0.9f, -0.6f };
+    std::vector<float> bs((size_t)sel);
+    for (int64_t i = 0; i < s; ++i) { bs[i] = b_pre[i]; bs[s + i] = b_post[i]; }
+    for (int64_t i = 0; i < m; ++i) bs[2 * s + i] = b_z[i];
+    T SC(RAD_F32, { 4 }); SC.f(sc);
+    T BS(RAD_F32, { sel }); BS.f(bs);
+    T HP(RAD_F32, { M, s }), HO(RAD_F32, { M, s }), HR(RAD_F32, { M, s, s });
+    A a; a.t(S).t(FN).t(SC).t(BS).t(HP).t(HO).t(HR)
+         .i("M", M).i("n", n).i("streams", s).s("dtype", "f32").d("eps", eps).d("post_factor", pf);
+    CHECK_OK(run("raon_mhc_route", a));
+
+    const double q[4][3] = { { 0.70710678118654752, 0.40824829046386302, 0.28867513459481288 },
+                             { -0.70710678118654752, 0.40824829046386302, 0.28867513459481288 },
+                             { 0.0, -0.81649658092772603, 0.28867513459481288 },
+                             { 0.0, 0.0, -0.86602540378443871 } };
+    const double gam = 1.0 / (1.0 + std::exp(0.6));
+    for (int64_t r = 0; r < M; ++r) {
+        double msq = 0, z[17];
+        for (int64_t i = 0; i < hn; ++i) msq += (double)st[r * hn + i] * st[r * hn + i];
+        const double inv = 1.0 / std::sqrt(msq / hn + eps);
+        for (int64_t k = 0; k < sel; ++k) {
+            double acc = 0;
+            for (int64_t i = 0; i < hn; ++i) acc += (double)st[r * hn + i] * wsel[k * hn + i];
+            z[k] = acc * inv;
+        }
+        for (int64_t c = 0; c < s; ++c) {
+            const double tp = 1.3 * z[c] + b_pre[c], to = -0.7 * z[s + c] + b_post[c];
+            CHECK_NEAR(HP.at(r * s + c), 1.0 / (1.0 + std::exp(-tp)), 1e-6);
+            CHECK_NEAR(HO.at(r * s + c), pf / (1.0 + std::exp(-to)), 1e-6);
+        }
+        double tz[3][3], e[4][4];
+        for (int64_t p = 0; p < 3; ++p)
+            for (int64_t qq = 0; qq < 3; ++qq)
+                tz[p][qq] = 0.9 * z[2 * s + p * 3 + qq] + b_z[p * 3 + qq];
+        double rho = 0.0;
+        for (int64_t i = 0; i < 4; ++i)
+            for (int64_t j = 0; j < 4; ++j) {
+                double acc = 0;
+                for (int64_t p = 0; p < 3; ++p)
+                    for (int64_t t2 = 0; t2 < 3; ++t2) acc += q[i][p] * tz[p][t2] * q[j][t2];
+                e[i][j] = acc;
+            }
+        for (int64_t i = 0; i < 4; ++i)
+            for (int64_t j = 0; j < 4; ++j) {
+                const double B = 0.5 * ((i == j) ? 1.25 : 0.25), v = -e[i][j] / B;
+                if (v > rho) rho = v;
+            }
+        for (int64_t i = 0; i < 4; ++i)
+            for (int64_t j = 0; j < 4; ++j) {
+                const double B = 0.5 * ((i == j) ? 1.25 : 0.25);
+                const double phi = B + e[i][j] / (1.0 + rho);
+                CHECK_NEAR(HR.at(r * 16 + i * 4 + j),
+                           (1.0 - gam) * (i == j ? 1.0 : 0.0) + gam * phi, 1e-5);
+            }
+    }
+
+    T Y(RAD_F32, { M, n });
+    A g; g.t(S).t(HP).t(Y).i("M", M).i("n", n).i("streams", s).s("dtype", "f32");
+    CHECK_OK(run("raon_mhc_agg", g));
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t k = 0; k < n; ++k) {
+            double acc = 0;
+            for (int64_t c = 0; c < s; ++c) acc += (double)HP.at(r * s + c) * st[r * hn + c * n + k];
+            CHECK_NEAR(Y.at(r * n + k), acc, 1e-6);
+        }
+
+    std::vector<float> br((size_t)(M * n));
+    for (auto& v : br) v = 0.3f * frand();
+    T BR(RAD_F32, { M, n }); BR.f(br);
+    T OUT(RAD_F32, { M, hn });
+    A x; x.t(S).t(BR).t(HO).t(HR).t(OUT).i("M", M).i("n", n).i("streams", s).s("dtype", "f32");
+    CHECK_OK(run("raon_mhc_mix", x));
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t i = 0; i < s; ++i)
+            for (int64_t k = 0; k < n; ++k) {
+                double acc = 0;
+                for (int64_t j = 0; j < s; ++j)
+                    acc += (double)HR.at(r * 16 + i * 4 + j) * st[r * hn + j * n + k];
+                acc += (double)HO.at(r * s + i) * br[r * n + k];
+                CHECK_NEAR(OUT.at(r * hn + i * n + k), acc, 1e-5);
+            }
+
+    A bad; bad.t(S).t(FN).t(SC).t(BS).t(HP).t(HO).t(HR)
+             .i("M", M).i("n", n).i("streams", 1).s("dtype", "f32").d("eps", eps).d("post_factor", pf);
+    CHECK_EQ(run("raon_mhc_route", bad), RAD_E_SHAPE);
 }
 
 /* Gemma's gated FFN, on paper: silu_mul's fused layout (gate the first half, up the second) but the
@@ -6489,6 +7023,106 @@ TEST(op_kv_store_streamed_writes_the_mirror_always_and_the_ring_when_resident) {
     for (int i = 8; i < 24; ++i) CHECK_EQ(host.at(i), 0.0f);
 }
 
+/* kv_store into the rotated int6 cache (abi/rad_kv_i4r.h): each 256-wide half of a token's row is
+ * the codec's row, so a token is 388 bytes and the bytes are rad_kvr_put's -- the function the
+ * device store reproduces (tests/r4d_emu/test_kvi6r holds that side byte for byte). The float
+ * values are drawn through sin/cos with an outlier, so the scale search picks a clipping candidate;
+ * a negative slot and a slot past the cache leave their rows as they were. */
+TEST(op_kv_store_i6r_writes_the_codec_rows) {
+    constexpr int64_t HD = 256, BS = 4, ROW = 388;
+    const int64_t nt = 3, n_blocks = 2;
+    std::vector<float> kf((size_t)(nt * HD)), vf((size_t)(nt * HD));
+    for (int64_t t = 0; t < nt; ++t)
+        for (int64_t d = 0; d < HD; ++d) {
+            kf[(size_t)(t * HD + d)] = std::sin(0.013f * (float)(t * HD + d)) * (1.0f + (float)(d % 5));
+            vf[(size_t)(t * HD + d)] = std::cos(0.017f * (float)(t * HD + d)) * (1.0f + (float)((d + 1) % 4));
+        }
+    kf[7] = 40.0f;                                    /* a head's outlier, for the scale search */
+    T k(RAD_BF16, { nt, 1, HD }); k.f(kf);
+    T v(RAD_BF16, { nt, 1, HD }); v.f(vf);
+    T sm(RAD_I32, { nt });        sm.n({ 5, -1, 2 }); /* block 1 offset 1, padding, block 0 offset 2 */
+    T kv(RAD_I6R, { n_blocks, 1, BS, ROW });
+    const std::vector<uint8_t> sentinel((size_t)(n_blocks * BS * ROW), 0xa5);
+    kv.raw(sentinel);
+    A a; a.t(k).t(v).t(sm).t(kv)
+          .i("M", nt).i("head_dim", HD).i("n_head_kv", 1).i("block_size", BS)
+          .s("kv_dtype", "i6r");
+    CHECK_OK(run("kv_store", a));
+    std::vector<uint8_t> want(sentinel);
+    for (int64_t t = 0; t < nt; ++t) {
+        const int32_t sl = t == 0 ? 5 : t == 1 ? -1 : 2;
+        if (sl < 0) continue;
+        uint8_t* row = want.data() + (size_t)(sl / BS * BS + sl % BS) * ROW;
+        float x[HD];
+        for (int64_t d = 0; d < HD; ++d) x[d] = k.at(t * HD + d);   /* the bf16 the kernel reads */
+        rad_kvr_put(row, (int)HD, 6, 0, x);
+        for (int64_t d = 0; d < HD; ++d) x[d] = v.at(t * HD + d);
+        rad_kvr_put(row, (int)HD, 6, 1, x);
+    }
+    size_t bad = 0, first = 0;
+    for (size_t i = 0; i < want.size(); ++i)
+        if (kv.mem[i] != want[i]) {
+            if (!bad) first = i;
+            ++bad;
+        }
+    CHECK_EQ(bad, (size_t)0);
+    if (bad)
+        std::fprintf(stderr, "    %zu of %zu bytes differ from rad_kvr_put_rot, first at %zu\n", bad,
+                     want.size(), first);
+    /* And the row reads back as the codec decodes it: the attention over this cache is the
+     * attention over the decoded latent (tests/ref_test's i6r case covers that read). */
+    std::vector<float> got((size_t)HD);
+    rad_kvr_get(kv.mem.data() + (size_t)(5 / BS * BS + 5 % BS) * ROW, (int)HD, 6, 0, got.data());
+    for (int64_t d = 0; d < HD; d += 37) CHECK(std::isfinite(got[(size_t)d]));
+}
+
+/* The streamed rotated int6 store: the mirror always, the ring slot only for a resident block, both
+ * planes the codec's bytes. */
+TEST(op_kv_store_streamed_i6r_writes_the_codec_rows_into_both_planes) {
+    constexpr int64_t HD = 256, BS = 4, ROW = 388;
+    const int64_t nt = 2, blocks = 2, slots = 1;
+    std::vector<float> kf((size_t)(nt * HD)), vf((size_t)(nt * HD));
+    for (int64_t i = 0; i < nt * HD; ++i) {
+        kf[(size_t)i] = std::sin(0.021f * (float)i) * 3.0f;
+        vf[(size_t)i] = std::cos(0.029f * (float)i) * 2.0f;
+    }
+    T k(RAD_BF16, { nt, 1, HD }); k.f(kf);
+    T v(RAD_BF16, { nt, 1, HD }); v.f(vf);
+    T sm(RAD_I32, { nt });        sm.n({ 0, 5 });     /* block 0 offset 0, block 1 offset 1 */
+    T res(RAD_I32, { blocks });   res.n({ -1, 0 });   /* block 0 absent, block 1 in ring slot 0 */
+    T host(RAD_U8, { blocks, BS * ROW });
+    T kv(RAD_I6R, { slots, 1, BS, ROW });
+    const std::vector<uint8_t> sentinel((size_t)(blocks * BS * ROW), 0xa5);
+    std::vector<uint8_t> sentinel_ring((size_t)(slots * BS * ROW), 0xa5);
+    host.raw(sentinel);
+    kv.raw(sentinel_ring);
+    A a; a.t(k).t(v).t(sm).t(kv).t(res).t(host)
+          .i("M", nt).i("head_dim", HD).i("n_head_kv", 1).i("block_size", BS)
+          .s("kv_dtype", "i6r");
+    CHECK_OK(run("kv_store_streamed", a));
+    std::vector<uint8_t> want_mirror(sentinel), want_ring(sentinel_ring);
+    for (int64_t t = 0; t < nt; ++t) {
+        const int32_t sl = t == 0 ? 0 : 5;
+        const int64_t blk = sl / BS, off = sl % BS;
+        float x[HD];
+        /* The mirror always, at the block's own row. */
+        uint8_t* mirror = &want_mirror[(size_t)(blk * BS + off) * ROW];
+        for (int64_t d = 0; d < HD; ++d) x[d] = k.at(t * HD + d);
+        rad_kvr_put(mirror, (int)HD, 6, 0, x);
+        for (int64_t d = 0; d < HD; ++d) x[d] = v.at(t * HD + d);
+        rad_kvr_put(mirror, (int)HD, 6, 1, x);
+        /* The ring only where the residency map says the block is in a slot. */
+        if (res.iat(blk) < 0) continue;
+        uint8_t* ring = &want_ring[(size_t)(res.iat(blk) * BS + off) * ROW];
+        for (int64_t d = 0; d < HD; ++d) x[d] = k.at(t * HD + d);
+        rad_kvr_put(ring, (int)HD, 6, 0, x);
+        for (int64_t d = 0; d < HD; ++d) x[d] = v.at(t * HD + d);
+        rad_kvr_put(ring, (int)HD, 6, 1, x);
+    }
+    CHECK_EQ(std::memcmp(host.mem.data(), want_mirror.data(), want_mirror.size()), 0);
+    CHECK_EQ(std::memcmp(kv.mem.data(), want_ring.data(), want_ring.size()), 0);
+}
+
 /* The bf16 streamed store: both planes hold the values themselves, two bytes an element, exactly
  * as kv_store_bf16 writes them. */
 TEST(op_kv_store_streamed_bf16_writes_the_values_into_both_planes) {
@@ -7638,6 +8272,41 @@ TEST(op_moe_chain) {
           .i("M", 2).i("n", 1).i("top_k", 2).s("dtype", "f32")), RAD_E_INVAL);
 }
 
+TEST(op_moe_gemm_split_offset_range) {
+    /* Protected-expert split layers run two moe_gemm calls over the same sorted buffer:
+     * the first owns [0, split) and zeroes trailing rows >= off[n_expert]; the second owns
+     * [split, T) with off[0] == split and must leave rows < off[0] untouched. */
+    T act(RAD_F32, {2, 2}); act.f({1, 2, 3, 4});
+    T sorted(RAD_I32, {4}); sorted.n({0, 2, 1, 3});
+    T w_main(RAD_F32, {2, 1, 2}); w_main.f({1, 0,  0, 1});
+    T off_main(RAD_I32, {3}); off_main.n({0, 2, 3});
+    T ye(RAD_F32, {4, 1}); ye.f({9, 9, 9, 9});
+    CHECK_OK(run("moe_gemm", A().t(act).t(w_main).t(sorted).t(off_main).t(ye)
+          .i("M", 2).i("N", 1).i("K", 2).i("n_expert", 2).i("top_k", 2).s("dtype", "f32")));
+    CHECK_EQ(ye.at(0), 1.0f);   /* expert 0, token 0 */
+    CHECK_EQ(ye.at(1), 3.0f);   /* expert 0, token 1 */
+    CHECK_EQ(ye.at(2), 2.0f);   /* expert 1, token 0 */
+    CHECK_EQ(ye.at(3), 0.0f);   /* row >= off[n_expert] zeroed */
+
+    T w_prot(RAD_F32, {2, 1, 2}); w_prot.f({10, 0,  0, 10});
+    T off_prot(RAD_I32, {3}); off_prot.n({3, 3, 4});
+    CHECK_OK(run("moe_gemm", A().t(act).t(w_prot).t(sorted).t(off_prot).t(ye)
+          .i("M", 2).i("N", 1).i("K", 2).i("n_expert", 2).i("top_k", 2).s("dtype", "f32")));
+    CHECK_EQ(ye.at(0), 1.0f);   /* rows < off[0] preserved */
+    CHECK_EQ(ye.at(1), 3.0f);
+    CHECK_EQ(ye.at(2), 2.0f);
+    CHECK_EQ(ye.at(3), 40.0f);  /* protected expert 1, token 1: 4 * 10 */
+
+    /* Second split slice with zero routed hits (off = [4, 4, 4]): every row preserved. */
+    T off_empty(RAD_I32, {3}); off_empty.n({4, 4, 4});
+    CHECK_OK(run("moe_gemm", A().t(act).t(w_prot).t(sorted).t(off_empty).t(ye)
+          .i("M", 2).i("N", 1).i("K", 2).i("n_expert", 2).i("top_k", 2).s("dtype", "f32")));
+    CHECK_EQ(ye.at(0), 1.0f);
+    CHECK_EQ(ye.at(1), 3.0f);
+    CHECK_EQ(ye.at(2), 2.0f);
+    CHECK_EQ(ye.at(3), 40.0f);
+}
+
 TEST(op_moe_scatter_expert_base) {
     /* Expert parallelism, which `expert_base` is for: four experts in the model, this rank owns
      * [2, 4), and the replicated router picks from all four. Slots routed to other ranks must be
@@ -8030,6 +8699,102 @@ TEST(op_gdn_gated_rmsnorm) {
     const float sc = 1.0f / std::sqrt(12.5f);
     CHECK_NEAR(o.at(0), 3.0f * sc * 0.5f, 1e-6);
     CHECK_NEAR(o.at(1), 4.0f * sc * 0.5f, 1e-6);
+}
+
+namespace {
+double logsig64(double x) {
+    return x >= 0 ? -std::log1p(std::exp(-x)) : x - std::log1p(std::exp(x));
+}
+float logsig32(float x) {
+    return x >= 0.0f ? -ref_log1p(ref_exp(-x)) : x - ref_log1p(ref_exp(x));
+}
+}
+
+TEST(op_rda_v_scale) {
+    T v0(RAD_F32, {2, 4}); v0.f({1.5f, -2.25f, 0.75f, 0.0f});
+    T b0(RAD_F32, {2, 2}); b0.f({0.7f, -1.3f, 2.0f, 0.0f});
+    T d0(RAD_F32, {2, 2}); d0.f({0.0f, 0.0f, 0.0f, 0.0f});
+    T o0(RAD_F32, {2, 4});
+    A a0; a0.t(v0).t(b0).t(d0).t(o0).i("M", 2).i("heads", 2).i("head_v", 2).s("dtype", "f32");
+    CHECK_OK(run("rda_v_scale", a0));
+    for (int i = 0; i < 4; ++i) CHECK_EQ(o0.at(i), v0.at(i));
+
+    T v1(RAD_F32, {1, 1}); v1.f({2.0f});
+    T b1(RAD_F32, {1, 1}); b1.f({0.0f});
+    T d1(RAD_F32, {1, 1}); d1.f({1.0f});
+    T o1(RAD_F32, {1, 1});
+    A a1; a1.t(v1).t(b1).t(d1).t(o1).i("M", 1).i("heads", 1).i("head_v", 1).s("dtype", "f32");
+    CHECK_OK(run("rda_v_scale", a1));
+    CHECK_NEAR(o1.at(0), (float)(2.0 * std::exp(logsig64(1.0) - logsig64(0.0))), 1e-6);
+
+    const int64_t M = 3, H = 40, D = 128, W = H * D;
+    uint32_t rng = 0x5EED1u;
+    auto rnd = [&]() {
+        rng = rng * 1664525u + 1013904223u;
+        return (float)((int)(rng >> 9) % 2001 - 1000) / 128.0f;
+    };
+    std::vector<float> vv((size_t)M * W), bv((size_t)M * H), dv((size_t)M * H);
+    for (auto& x : vv) x = rnd() * 5.0f;
+    for (int64_t h = 0; h < H; ++h) {
+        bv[h] = rnd() * 3.0f; dv[h] = rnd() * 3.0f;
+        bv[H + h] = -30.0f + 0.25f * rnd(); dv[H + h] = (h % 2 ? 0.0f : 1.5f * rnd());
+        bv[2 * H + h] = 25.0f; dv[2 * H + h] = rnd();
+    }
+    T v(RAD_F32, {M, W}); v.f(vv);
+    T beta(RAD_F32, {M, H}); beta.f(bv);
+    T delta(RAD_F32, {M, H}); delta.f(dv);
+    T o(RAD_F32, {M, W});
+    A a; a.t(v).t(beta).t(delta).t(o).i("M", M).i("heads", H).i("head_v", D).s("dtype", "f32");
+    CHECK_OK(run("rda_v_scale", a));
+    double worst = 0.0;
+    int bad = 0;
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t h = 0; h < H; ++h) {
+            const float b = beta.at(r * H + h), d = delta.at(r * H + h);
+            const double want = std::exp(logsig64(b + d) - logsig64(b));
+            const float scale32 = ref_exp(logsig32(b + d) - logsig32(b));
+            for (int64_t i = 0; i < D; ++i) {
+                const int64_t e = r * W + h * D + i;
+                if (o.at(e) != v.at(e) * scale32) ++bad;
+                const double rel = std::fabs((double)o.at(e) - want * v.at(e)) /
+                                   std::max({1.0, std::fabs((double)o.at(e))});
+                if (rel > worst) worst = rel;
+            }
+        }
+    CHECK_EQ(bad, 0);
+    CHECK(worst < 1e-5);
+
+    std::vector<float> vbv((size_t)W), bbv((size_t)H), dbv((size_t)H);
+    for (auto& x : vbv) x = rnd() * 3.0f;
+    for (auto& x : bbv) x = rnd() * 4.0f;
+    for (auto& x : dbv) x = rnd() * 4.0f;
+    T vb(RAD_BF16, {1, W}); vb.f(vbv);
+    T bb(RAD_BF16, {1, H}); bb.f(bbv);
+    T db(RAD_BF16, {1, H}); db.f(dbv);
+    T ob(RAD_BF16, {1, W});
+    A ab; ab.t(vb).t(bb).t(db).t(ob).i("M", 1).i("heads", H).i("head_v", D).s("dtype", "bf16");
+    CHECK_OK(run("rda_v_scale", ab));
+    double worst16 = 0.0;
+    int bad16 = 0;
+    for (int64_t h = 0; h < H; ++h) {
+        const float b = bb.at(h), d = db.at(h);
+        const double want = std::exp(logsig64(b + d) - logsig64(b));
+        const float scale32 = ref_exp(logsig32(b + d) - logsig32(b));
+        for (int64_t i = 0; i < D; ++i) {
+            const int64_t e = h * D + i;
+            if (ob.at(e) != bf16_to_f32(f32_to_bf16(vb.at(e) * scale32))) ++bad16;
+            const double rel = std::fabs((double)ob.at(e) - want * vb.at(e)) /
+                               std::max({1.0, std::fabs((double)ob.at(e))});
+            if (rel > worst16) worst16 = rel;
+        }
+    }
+    CHECK_EQ(bad16, 0);
+    CHECK(worst16 < 6e-3);
+
+    T osm(RAD_F32, {M, W - 1});
+    A aosm; aosm.t(v).t(beta).t(delta).t(osm).i("M", M).i("heads", H).i("head_v", D)
+               .s("dtype", "f32");
+    CHECK_EQ(run("rda_v_scale", aosm), RAD_E_SHAPE);
 }
 
 /* ================================================================== collectives */
@@ -9193,6 +9958,48 @@ TEST(hc_write_adds_into_the_unnormed_stream) {
     for (int i = 0; i < 8; ++i) CHECK_EQ(h.at(i), want[i]);
 }
 
+/* hc_write_read is hc_write then hc_read: the same h' (written back) and the same read outputs, and
+ * it refuses the previous gains when they are this read's own. */
+TEST(hc_write_read_is_the_write_then_the_read) {
+    const HcCase c;
+    const int64_t hn = c.hc * c.n;
+    std::vector<float> y, g;
+    for (int64_t i = 0; i < c.rows * c.n; ++i) y.push_back(0.125f * (float)((i * 7) % 11) - 0.5f);
+    for (int64_t i = 0; i < c.rows * c.hc; ++i) g.push_back(0.25f + 0.5f * (float)(i % 3));
+    T w(RAD_F32, {hn}); w.f(c.w);
+    T dn(RAD_F32, {c.lr, hn}); dn.f(c.down);
+    T up(RAD_F32, {hn, c.lr}); up.f(c.up);
+    T iw(RAD_F32, {c.hc, hn}); iw.f(c.injw);
+    /* The pair. */
+    T h1(RAD_F32, {c.rows, hn}); h1.f(c.h);
+    T y1(RAD_F32, {c.rows, c.n}); y1.f(y);
+    T g1(RAD_F32, {c.rows, c.hc}); g1.f(g);
+    T inj1(RAD_F32, {c.rows, c.hc});
+    A wa; wa.t(y1).t(g1).t(h1).i("M", c.rows).i("n", c.n).i("hc", c.hc).s("dtype", "f32");
+    CHECK_OK(run("hc_write", wa));
+    A ra; ra.t(h1).t(w).t(dn).t(up).t(iw).t(y1).t(inj1).tnull().tnull().tnull().tnull()
+           .i("M", c.rows).i("n", c.n).i("hc", c.hc).i("lowrank", c.lr).d("eps", c.eps)
+           .s("dtype", "f32").d("wadd", c.wadd);
+    CHECK_OK(run("hc_read", ra));
+    /* The fused op over the same inputs. */
+    T h2(RAD_F32, {c.rows, hn}); h2.f(c.h);
+    T y2(RAD_F32, {c.rows, c.n}); y2.f(y);
+    T g2(RAD_F32, {c.rows, c.hc}); g2.f(g);
+    T inj2(RAD_F32, {c.rows, c.hc});
+    A fa; fa.t(h2).t(w).t(dn).t(up).t(iw).t(y2).t(inj2).tnull().tnull().tnull().tnull().t(g2)
+           .i("M", c.rows).i("n", c.n).i("hc", c.hc).i("lowrank", c.lr).d("eps", c.eps)
+           .s("dtype", "f32").d("wadd", c.wadd);
+    CHECK_OK(run("hc_write_read", fa));
+    for (int64_t i = 0; i < c.rows * hn; ++i) CHECK_EQ(h2.at(i), h1.at(i));
+    for (int64_t i = 0; i < c.rows * c.n; ++i) CHECK_EQ(y2.at(i), y1.at(i));
+    for (int64_t i = 0; i < c.rows * c.hc; ++i) CHECK_EQ(inj2.at(i), inj1.at(i));
+    /* inj_prev aliasing this read's own gains is refused. */
+    A bad; bad.t(h2).t(w).t(dn).t(up).t(iw).t(y2).t(inj2).tnull().tnull().tnull().tnull().t(inj2)
+              .i("M", c.rows).i("n", c.n).i("hc", c.hc).i("lowrank", c.lr).d("eps", c.eps)
+              .s("dtype", "f32").d("wadd", c.wadd);
+    CHECK(run("hc_write_read", bad) != RAD_OK);
+}
+
 /* hc_project removes each stream's component along the layer's unit direction, and leaves a row
  * whose switch is 0 untouched. The second half is the property the feature leans on: a request that
  * did not ask for the vector computes exactly what it computes with no vector loaded. */
@@ -9470,6 +10277,44 @@ TEST(flow_euler_guides_previews_and_repaints_as_stated) {
     /* Entry 1's lane is unchanged; entry 2's kept row is its source. */
     CHECK_EQ(state.at(4), 3.0f); CHECK_EQ(state.at(5), 3.0f);
     CHECK_EQ(state.at(8), 7.0f); CHECK_EQ(state.at(9), 8.0f);
+}
+
+/* flow_euler with renorm=1 rescales guided comb velocity to ||v_cond||_2 per token row, leaves
+ * unguided rows unchanged, and refuses invalid renorm values with RAD_E_INVAL. */
+TEST(flow_euler_renorm_rescales_guided_velocity_to_cond_norm) {
+    const int64_t n = 2, st = 2;
+    T v(RAD_BF16, {3, n}); v.f({1, 2, 0.5f, 0.5f, 4, -4});
+    T sg(RAD_F32, {3}); sg.f({1, 1, 1});
+    T sgn(RAD_F32, {3}); sgn.f({0.5f, 0.5f, 0});
+    T cfg(RAD_F32, {3}); cfg.f({3, 1, 1});
+    T pair(RAD_I32, {3}); pair.n({1, -2, -1});
+    T lane(RAD_I32, {3}); lane.n({0, 1, 2});
+    T fl(RAD_I32, {3}); fl.n({4, 0, 2});
+    T sd(RAD_U32, {3, 2}); sd.n({1, 2, 3, 4, 5, 6});
+    T cu(RAD_I32, {4}); cu.n({0, 1, 2, 3});
+    T inp(RAD_BF16, {3 * st, n}); inp.f({0, 0, 0, 0, 0, 0, 0, 0, 7, 8, 0, 0});
+    T mask(RAD_F32, {3 * st}); mask.f({1, 1, 1, 1, 0, 1});
+    T state(RAD_BF16, {3 * st, n}); state.f({2, 2, 0, 0, 3, 3, 0, 0, 1, 1, 0, 0});
+    T prev(RAD_BF16, {3 * st, n});
+    A a; a.t(v).t(sg).t(sgn).t(cfg).t(pair).t(lane).t(fl).t(sd).t(cu).t(inp).t(mask).t(state)
+          .t(prev).i("M", 3).i("n", n).i("stride", st).s("dtype", "bf16").i("renorm", 1);
+    CHECK_OK(run("flow_euler", a));
+    /* Entry 0: v_cond = [1, 2], ||v_cond||_2 = sqrt(5); comb = [2, 5], ||comb||_2 = sqrt(29).
+     * Scaled v' = [2, 5] * sqrt(5 / 29), preview = 2 - v', x' = 2 - 0.5 * v'. */
+    const float sc = std::sqrt(5.0f) / std::sqrt(29.0f);
+    const float v0 = rad_bf16_to_f32(rad_f32_to_bf16(2.0f * sc));
+    const float v1 = rad_bf16_to_f32(rad_f32_to_bf16(5.0f * sc));
+    CHECK_EQ(prev.at(0), rad_bf16_to_f32(rad_f32_to_bf16(2.0f - v0)));
+    CHECK_EQ(prev.at(1), rad_bf16_to_f32(rad_f32_to_bf16(2.0f - v1)));
+    CHECK_EQ(state.at(0), rad_bf16_to_f32(rad_f32_to_bf16(2.0f - 0.5f * v0)));
+    CHECK_EQ(state.at(1), rad_bf16_to_f32(rad_f32_to_bf16(2.0f - 0.5f * v1)));
+    /* Entry 1's lane is unchanged; entry 2's kept row is its source. */
+    CHECK_EQ(state.at(4), 3.0f); CHECK_EQ(state.at(5), 3.0f);
+    CHECK_EQ(state.at(8), 7.0f); CHECK_EQ(state.at(9), 8.0f);
+
+    A bad; bad.t(v).t(sg).t(sgn).t(cfg).t(pair).t(lane).t(fl).t(sd).t(cu).t(inp).t(mask).t(state)
+              .t(prev).i("M", 3).i("n", n).i("stride", st).s("dtype", "bf16").i("renorm", 2);
+    CHECK_EQ(run("flow_euler", bad), (int)RAD_E_INVAL);
 }
 
 /* kd_input: entry 0's first step fills its lane with the seed's stream times sqrt(1 + sigma^2)
@@ -10016,6 +10861,77 @@ TEST(rms_mod_column_map_redirects_sequences_to_table_columns) {
     T cms(RAD_I32, {1}); cms.n({1});
     CHECK_EQ(run("rms_mod", A().t(y).t(gA).t(sA).t(w).t(cu).t(x4).t(z4).t(cms).i("M", 3).i("n", 2).d("eps", 0)
           .i("gated", 1).s("dtype", "bf16")), RAD_E_SHAPE);
+}
+
+TEST(rms_mod_had_quant_i8g_layer_norm_and_colmap) {
+    /* LayerNorm (w == nullptr) + 128-wide FWHT + int8 group quantisation + colmap, comparing
+     * against rms_mod + had_quant_act_i8g (also with optional z omitted). */
+    constexpr int64_t M = 3, n = 128, grp = 128;
+    T y(RAD_BF16, {M, n});
+    T g(RAD_BF16, {2, n});
+    T s(RAD_BF16, {2, 2 * n});
+    T cu(RAD_I32, {3}); cu.n({0, 1, 3});
+    T cm(RAD_I32, {2}); cm.n({1, 0});
+    T x1(RAD_BF16, {M, n});
+    T x2(RAD_BF16, {M, n});
+    std::vector<float> yv_v(M * n), xv_v(M * n), gv_v(2 * n), sv_v(4 * n);
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t c = 0; c < n; ++c) {
+            yv_v[r * n + c] = (float)((c % 7) - 3) * 0.25f;
+            xv_v[r * n + c] = (float)(((r * 13 + c) % 11) - 5) * 0.5f;
+        }
+    for (int64_t seq = 0; seq < 2; ++seq)
+        for (int64_t c = 0; c < n; ++c) {
+            gv_v[seq * n + c] = seq == 0 ? 0.5f : 0.25f;
+            sv_v[seq * 2 * n + c] = seq == 0 ? 0.125f : -0.25f;
+            sv_v[seq * 2 * n + n + c] = seq == 0 ? 0.5f : 0.25f;
+        }
+    y.f(yv_v); x1.f(xv_v); x2.f(xv_v); g.f(gv_v); s.f(sv_v);
+
+    T z_ref(RAD_BF16, {M, n}), z_fused(RAD_BF16, {M, n});
+    A a_rms;
+    a_rms.t(y).t(g).t(s).tnull().t(cu).t(x1).t(z_ref).t(cm)
+         .i("M", M).i("n", n).d("eps", 1e-6).i("gated", 1).s("dtype", "bf16").s("norm", "layer");
+    CHECK_OK(run("rms_mod", a_rms));
+
+    T q_ref(RAD_I8, {M, n}), sc_ref(RAD_F32, {M, n / grp});
+    A a_hq;
+    a_hq.t(z_ref).t(q_ref).t(sc_ref).i("M", M).i("n", n).i("group", grp).s("dtype", "bf16");
+    CHECK_OK(run("had_quant_act_i8g", a_hq));
+
+    T q_fused(RAD_I8, {M, n}), sc_fused(RAD_F32, {M, n / grp});
+    A a_fused;
+    a_fused.t(y).t(g).t(s).tnull().t(cu).t(x2).t(q_fused).t(sc_fused).t(z_fused).t(cm)
+           .i("M", M).i("n", n).d("eps", 1e-6).i("group", grp).i("gated", 1)
+           .s("dtype", "bf16").s("norm", "layer");
+    CHECK_OK(run("rms_mod_had_quant_i8g", a_fused));
+
+    CHECK(x1.mem == x2.mem);
+    CHECK(z_ref.mem == z_fused.mem);
+    CHECK(q_ref.mem == q_fused.mem);
+    CHECK(sc_ref.mem == sc_fused.mem);
+
+    /* Optional z omitted, ungated, norm="layer". */
+    T q_noz(RAD_I8, {M, n}), sc_noz(RAD_F32, {M, n / grp});
+    A a_noz;
+    a_noz.tnull().tnull().t(s).tnull().t(cu).t(x2).t(q_noz).t(sc_noz).tnull().t(cm)
+         .i("M", M).i("n", n).d("eps", 1e-6).i("group", grp).i("gated", 0)
+         .s("dtype", "bf16").s("norm", "layer");
+    CHECK_OK(run("rms_mod_had_quant_i8g", a_noz));
+}
+
+TEST(rms_mod_had_quant_i8g_rejects_non_i8_output) {
+    constexpr int64_t M = 2, n = 128, grp = 128;
+    T s(RAD_BF16, {1, 2 * n});
+    T cu(RAD_I32, {2}); cu.n({0, M});
+    T x(RAD_BF16, {M, n});
+    T q_fp8(RAD_F8E4M3, {M, n});
+    T sc(RAD_F32, {M, n / grp});
+    A a;
+    a.tnull().tnull().t(s).tnull().t(cu).t(x).t(q_fp8).t(sc).tnull().tnull()
+     .i("M", M).i("n", n).d("eps", 1e-6).i("group", grp).i("gated", 0)
+     .s("dtype", "bf16").s("norm", "layer");
+    CHECK_EQ(run("rms_mod_had_quant_i8g", a), (int)RAD_E_DTYPE);
 }
 
 /* flow_x0_step in f32 steps: st = 1 - 0.3f, r = 0.4f / 0.7f, d = x + st v, x' = r x + (1 - r) d.
@@ -13040,7 +13956,15 @@ std::vector<Geo> geometries() {
         G("hc_read", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("lowrank", 2).d("eps", 1e-6)
                              .s("dtype", "f32").i("group", 4).i("rotate", 1)),
         G("hc_write", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).s("dtype", "f32")),
+        G("hc_write_read", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("lowrank", 2).d("eps", 1e-6)
+                                   .s("dtype", "f32").i("group", 4).i("rotate", 1)),
         G("hc_project", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("scale", 1.0).s("dtype", "f32")),
+        G("hc_cast_route", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("max_slots", 4).d("min_margin", 0.0).s("dtype", "f32")),
+        G("hc_cast_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("n_experts", 2).i("max_slots", 4).d("scale", 1.0).s("dtype", "f32")),
+        G("hc_token_gate_eval", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_gates", 2).s("dtype", "f32")),
+        G("hc_token_gate_pid", "M", 2, a.i("M", R).i("n_gates", 2).i("max_slots", 4).i("pid_hist", 65)),
+        G("hc_token_gate_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_gates", 2).d("scale", 1.0).s("dtype", "f32")),
+        G("hc_cast_tgate_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("n_experts", 2).i("max_slots", 4).i("n_gates", 2).d("scale", 1.0).d("tscale", 1.0).s("dtype", "f32")),
         G("mtp_enter", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("eps", 1e-6).s("dtype", "f32")),
         G("grid_embed", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),
         G("grid_embed_pad", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),
@@ -13059,6 +13983,10 @@ std::vector<Geo> geometries() {
                                .d("up_cap", 25.0)),
         G("attn_res_mix", "M", 3, a.i("M", R).i("n", 8).i("n_state", 2).i("n_query", 2)
                                    .s("dtype", "f32").d("eps", 1e-6)),
+        G("raon_mhc_route", "M", 3, a.i("M", R).i("n", 8).i("streams", 4).s("dtype", "f32")
+                                    .d("eps", 1e-5).d("post_factor", 2.0)),
+        G("raon_mhc_agg", "M", 3, a.i("M", R).i("n", 8).i("streams", 4).s("dtype", "f32")),
+        G("raon_mhc_mix", "M", 3, a.i("M", R).i("n", 8).i("streams", 4).s("dtype", "f32")),
         G("lili_walk", "M", 2, a.i("M", R).i("steps", 3).i("k", 2).i("n", 8).s("dtype", "f32")
                                 .d("eps", 1e-4).d("scale", 8.0)),
         G("layernorm", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),
@@ -13071,6 +13999,10 @@ std::vector<Geo> geometries() {
         G("seg_mean_bf16_sum", "M", 6, a.i("M", R).i("n", 8).s("dtype", "bf16").i("n_seq", 2)),
         G("vha_postmix", "M", 3, a.i("M", R).i("heads", 4).i("head_dim", 8).i("rank", 2)
                                   .s("dtype", "bf16")),
+        G("vha_postmix_partial", "M", 3,
+          a.i("M", R).i("heads", 4).i("head_dim", 8).i("rank", 2).s("dtype", "bf16")),
+        G("vha_postmix_finish", "M", 3,
+          a.i("M", R).i("heads", 4).i("head_dim", 8).i("rank", 2).s("dtype", "bf16")),
         G("hca_compress", "M", 2, a.i("M", R).i("n", 32).i("ratio", 4).i("rotary_dim", 16)
                                    .i("rotary_offset", 16).i("block_size", 4).d("eps", 1e-6)
                                    .d("theta", 160000.0).s("dtype", "bf16")
@@ -13153,6 +14085,13 @@ std::vector<Geo> geometries() {
         G("dflash_tree", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                  .i("n_vocab", 30).i("nodes", 3).s("dtype", "bf16")),
         G("gemm_nt", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
+        /* The fused projections' forms: one input and one slice, one input and three, and
+         * two inputs with a slice each (the KDA forget_b/gate_b pair). */
+        G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).s("dtype", "f32")),
+        G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).i("N1", 12)
+                                    .i("N2", 8).s("dtype", "f32").i("src2", 1)),
+        G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).i("N1", 12)
+                                    .s("dtype", "f32").i("src1", 1)),
         G("gemm_nt_ggml", "M", 3, a.i("M", R).i("N", 5).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
         G("gemm_nt_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
         G("gemm_nt_q", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128).s("dtype", "fp8a8")),
@@ -13181,6 +14120,8 @@ std::vector<Geo> geometries() {
                                          .i("ctx", 9).i("d_rel", 4).i("extent", 8)),
         G("attn_dense", "M", 6, a.i("M", R).i("head_dim", 8).i("gqa", 2).i("causal", 1)
                                 .s("dtype", "f32").i("n_head", 4)),
+        G("attn_dense_rope", "M", 6, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("rot", 4)
+                                     .s("mode", "gptj").s("dtype", "f32").i("max_seqlen", 3)),
         /* One-row segments, so M is also the segment count (n_seq, the description's hint for
          * cu_seqlens). The real grids are op_sam_attn_*'s. */
         G("sam_attn", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("grid_h", 1)
@@ -13188,6 +14129,9 @@ std::vector<Geo> geometries() {
                               .d("scale", 0.3535533905932738).s("dtype", "bf16")),
         G("kv_store", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head_kv", 2).i("block_size", 4)
                               .s("kv_dtype", "f32")),
+        G("rmsnorm_kv_store", "M", 3, a.i("M", R).i("n", 16).i("head_dim", 8)
+                                      .i("n_head_kv", 1).i("block_size", 4).d("eps", 1e-6)
+                                      .s("dtype", "bf16").s("kv_dtype", "f32")),
         G("kv_store_streamed", "M", 3,
           a.i("M", R).i("head_dim", 8).i("n_head_kv", 2).i("block_size", 8)
            .s("kv_dtype", "i8")),
@@ -13288,6 +14232,7 @@ std::vector<Geo> geometries() {
                                                         .i("head_v", 8).i("conv_width", 4)
                                                         .i("n_head_k", 1).i("n_head_v", 2)),
         G("gdn_gated_rmsnorm", "M", 3, a.i("M", R).i("channels", 8).d("eps", 1e-6).s("act", "silu")),
+        G("rda_v_scale", "M", 3, a.i("M", R).i("heads", 2).i("head_v", 8).s("dtype", "bf16")),
         G("all_reduce", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")
                                      .i("exact", 1)),
         G("all_gather", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")),
@@ -13308,6 +14253,7 @@ std::vector<Geo> geometries() {
         G("sample_typical", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_xtc", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_mask", "M", 2, a.i("M", R).i("n_vocab", 64)),
+        G("sample_logit_bias", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_pick", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_merge_topk", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_argmax", "M", 2, a.i("M", R).i("n_vocab", 64)),
@@ -13324,6 +14270,7 @@ std::vector<Geo> geometries() {
         G("lane_store", "M", 4, a.i("M", R).i("n", 8).i("stride", 8).s("dtype", "bf16")),
         G("randn_lanes", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("flow_euler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
+        G("flow_euler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16").i("renorm", 1)),
         G("kd_input", "M", 4, a.i("M", R).i("n", 4).i("stride", 4).s("dtype", "bf16")),
         G("kd_step", "M", 4, a.i("M", R).i("n", 4).i("stride", 4).s("pred", "eps")
                              .s("dtype", "bf16")),
@@ -13340,6 +14287,17 @@ std::vector<Geo> geometries() {
         G("gelu_tanh", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("gelu_quick", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("scatter_add_rows", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
+        G("add_scaled", "M", 3, a.i("M", R).i("n", 8).d("alpha", 0.2).s("dtype", "f32")),
+        G("pixel_unshuffle", "M", 16, a.i("M", R).i("C", 3).i("r", 2).s("dtype", "bf16")),
+        G("pixel_shuffle", "M", 16, a.i("M", R).i("C", 3).i("r", 2).s("dtype", "bf16")),
+        G("conv2d_dw", "M", 16, a.i("M", R).i("n", 5).i("width", 4).i("k", 3).s("act", "gelu")
+                                .s("dtype", "bf16")),
+        G("attn_swin", "M", 16, a.i("M", R).i("head_dim", 4).i("n_head", 2).i("width", 4)
+                                .i("win_h", 2).i("win_w", 2).i("shift_h", 1).i("shift_w", 1)
+                                .d("scale", 0.5).s("dtype", "bf16")),
+        G("attn_xca_map", "M", 3, a.i("M", R).i("head_dim", 4).i("n_head", 2).s("dtype", "bf16")),
+        G("attn_xca_apply", "M", 3, a.i("M", R).i("head_dim", 4).i("n_head", 2).s("dtype", "bf16")),
+        G("gate_mix", "M", 3, a.i("M", R).i("n", 8).s("dtype", "bf16")),
         G("attn_prefix_self", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2)
                                           .i("block_size", 4).i("causal", 1).s("q_dtype", "bf16")
                                           .s("kv_dtype", "bf16").i("n_head", 4).i("ctx", 5)),
@@ -13375,6 +14333,8 @@ std::vector<Geo> geometries() {
         G("dsa_query", "M", 3, a.i("M", R).i("n", 8).s("dtype", "bf16")),
         G("gemm_nt_f32", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "bf16")),
         G("swiglu_clamped", "M", 3, a.i("M", R).i("n", 8).d("limit", 0.5).s("dtype", "f32")),
+        G("swiglu_oss", "M", 3, a.i("M", R).i("n", 8).d("alpha", 1.702).d("limit", 7.0).s("dtype", "f32")),
+        G("moe_bias_add", "M", 3, a.i("M", R).i("N", 8).i("n_expert", 4).i("top_k", 2).s("dtype", "f32")),
         G("swiglu_step", "M", 3, a.i("M", R).i("n", 8).d("limit", 0.5).s("dtype", "f32")),
         G("router_sigmoid_group_topk", "M", 3, a.i("M", R).i("n_expert", 8).i("top_k", 2)
                                                .i("n_group", 4).i("topk_group", 2).i("norm", 1)
@@ -13397,6 +14357,15 @@ std::vector<Geo> geometries() {
         G("frame_mix_store", "M", 2, a.i("M", R).i("n_embd", 8).i("L", 3).i("stride", 4)
                                      .i("rep", 2).s("dtype", "bf16")),
         G("end_status", "M", 2, a.i("M", R).i("end", 5).i("rep", 2)),
+        G("stop_status", "M", 2, a.i("M", R).i("min_frame", 4).i("cap", 16)),
+        G("spec_polar", "M", 2, a.i("M", R).i("n", 9).s("dtype", "bf16").d("clip", 100.0)),
+        G("irfft", "M", 2, a.i("M", R).i("n_fft", 12)),
+        G("istft_ola", "M", 2, a.i("M", R).i("n_fft", 16).i("hop", 4).i("lead", 6)),
+        G("kaldi_fbank", "M", 2, a.i("M", R).i("frame", 24).i("shift", 8).i("bins", 9).i("n_mel", 5)
+                                  .i("cmn", 1).s("dtype", "f32")),
+        G("stats_pool", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
+        G("gauss_sample", "M", 2, a.i("M", R).i("n", 8).i("stream", 1).d("min_std", 1e-4)
+                                   .s("dtype", "bf16")),
         G("ras_pick", "M", 2, a.i("M", R).i("win", 4).i("lo", 1).i("hi", 9).i("rep", 1)),
         G("vq_encode", "M", 3, a.i("M", R).i("n", 16).i("dim", 4).i("bins", 24)
                                 .s("dtype", "f32")),
@@ -13418,6 +14387,8 @@ std::vector<Geo> geometries() {
         G("frame_store", "M", 2, a.i("M", R).i("n_codes", 4).i("stride", 6).i("rep", 2)
                                  .i("skip", 0)),
         G("rms_mod", "M", 4, a.i("M", R).i("n", 8).d("eps", 1e-6).i("gated", 1).s("dtype", "bf16")),
+        G("rms_mod_had_quant_i8g", "M", 4, a.i("M", R).i("n", 256).d("eps", 1e-6).i("group", 128)
+                                            .i("gated", 1).s("dtype", "bf16").s("norm", "layer")),
         G("flow_x0_step", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("flow_res_multistep", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("patch_unfold", "M", 32, a.i("M", R).i("C", 3).i("pt", 1).i("ph", 2).i("pw", 2)
@@ -13488,6 +14459,53 @@ std::vector<Geo> geometries() {
         G("tile_crop", "M", 7, a.i("M", R).i("C", 3).s("dtype", "f32")),
         G("tile_stitch", "M", 100, a.i("M", R).i("tile", 4).i("stride", 3).i("scale", 2).i("p", 2)
                                    .i("C", 3).s("dtype", "f32")),
+        /* Hy4Flash ops. */
+        G("attn_kv_sink", "M", 3, a.i("M", R).i("N", R + 2).i("heads", 2).i("head_dim", 6)
+                                     .i("window", 3).d("scale", 0.4).s("dtype", "f32")),
+        G("dfly_sel", "M", 6, a.i("M", R).i("blocks_in", 4).i("blocks", 6).i("ratio", 4).i("seqs", 2)),
+        G("dsa_query_i8", "M", 3, a.i("M", R).i("n", 8).s("dtype", "bf16")),
+        G("engram_gate", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).d("eps", 1e-6).s("dtype", "f32")),
+        G("engram_gate_ihc_attn", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).i("rows", 4)
+                                           .d("engram_eps", 1e-6).d("eps", 1e-6)
+                                           .d("ihc_eps", 1e-5).d("hc_eps", 1e-6)
+                                           .d("post_mag", 2.0).s("dtype", "bf16")),
+        G("engram_ids", "M", 4, a.i("M", R).i("heads", 4).i("ngram", 3).i("pad", 2).i("map_size", 50)),
+        G("engram_ids_multi", "M", 4, a.i("M", R).i("heads", 4).i("ngram", 3).i("pad", 2)
+                                       .i("map_size", 50).i("n_layers", 2)),
+        G("engram_norm", "M", 3, a.i("M", R).i("heads", 2).i("n", 4).d("eps", 1e-6).s("dtype", "f32")),
+        G("gate_mul", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
+        G("grid_embed_sf", "M", 3, a.i("M", R).i("n", 8).i("side", 4).d("offset", 0.1)
+                                    .s("dtype", "f32")),
+        G("idx_pool_gated", "M", 3, a.i("M", R).i("n", 8).i("ratio", 4).i("rotary_dim", 4).d("eps", 1e-6)
+                                       .d("theta", 1e4).s("mode", "gptj").s("dtype", "f32")),
+        G("idx_pool_gated_fp8", "M", 3, a.i("M", R).i("n", 8).i("ratio", 4).i("rotary_dim", 4).d("eps", 1e-6)
+                                           .d("theta", 1e4).s("mode", "gptj").s("dtype", "f32")),
+        G("idx_pool_gated_i8", "M", 3, a.i("M", R).i("n", 8).i("ratio", 4).i("rotary_dim", 4).d("eps", 1e-6)
+                                          .d("theta", 1e4).s("mode", "gptj").s("dtype", "f32")),
+        G("idx_score", "M", 4, a.i("M", R).i("n", 8).i("heads", 2).i("blocks", 3).i("seqs", 2)
+                                  .s("dtype", "f32")),
+        G("ihc_post", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).s("dtype", "f32")),
+        G("ihc_pre", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).i("rows", 4).d("eps", 1e-5)
+                                 .d("hc_eps", 1e-6).d("post_mag", 2.0).s("dtype", "f32")),
+        G("mla_attn_paged_sink", "M", 3, a.i("M", R).i("heads", 2).i("latent_dim", 8).i("rope_dim", 4)
+                                            .i("block_size", 4).i("window", 3).d("scale", 0.25)
+                                            .i("ctx", 6).s("dtype", "f32")),
+        G("mla_attn_sel_sink", "M", 3, a.i("M", R).i("heads", 2).i("latent_dim", 8).i("rope_dim", 4)
+                                          .i("blocks", 2).i("block_size", 4).d("scale", 0.25)
+                                          .s("dtype", "f32")),
+        G("mla_expand_gate", "M", 3, a.i("M", R).i("heads", 2).i("k_dim", 4).i("v_dim", 5)
+                                        .i("latent_dim", 6).s("dtype", "bf16")),
+        G("mla_expand_gate_had_quant_i8g", "M", 3, a.i("M", R).i("heads", 2).i("k_dim", 4).i("v_dim", 16)
+                                                    .i("latent_dim", 6).i("group", 16).s("dtype", "bf16")),
+        G("mla_kv_split", "M", 3, a.i("M", R).i("heads", 2).i("k_dim", 4).i("v_dim", 5)
+                                     .i("rope_dim", 2).s("dtype", "f32")),
+        G("mla_project_kv", "M", 3, a.i("M", R).i("heads", 2).i("k_dim", 4).i("v_dim", 5)
+                                       .i("latent_dim", 6).s("mode", "expand").s("dtype", "bf16")),
+        G("rmsnorm_ihc_junction", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).i("rows", 4)
+                                              .d("eps", 1e-6).d("ihc_eps", 1e-5).d("hc_eps", 1e-6)
+                                              .d("post_mag", 2.0).s("dtype", "f32")),
+        G("swiglu_clamped_had_quant_i8g", "M", 3, a.i("M", R).i("n", 32).d("limit", 0.5).i("group", 16)
+                                                   .s("dtype", "f32")),
     };
 }
 #undef G
@@ -13525,6 +14543,10 @@ void fill_operand(const RadOpdDesc& d, int64_t rows, int64_t prev_lead, uint32_t
         if (d.flags & RAD_OPD_F_IDX_CU) {
             const int64_t S = n > 1 ? n - 1 : 1;
             for (int64_t i = 0; i < n; ++i) st_int(t.dtype, t.data, i, (i * rows) / S);
+        } else if (d.flags & RAD_OPD_F_IDX_PREFIX) {
+            const int64_t S = n > 1 ? n - 1 : 1;
+            const int64_t T = d.idx_max > 0 ? d.idx_max - 1 : 0;
+            for (int64_t i = 0; i < n; ++i) st_int(t.dtype, t.data, i, (i * T) / S);
         } else if (d.idx_const >= 0) {
             for (int64_t i = 0; i < n; ++i) st_int(t.dtype, t.data, i, d.idx_const);
         } else {
@@ -14478,4 +15500,47 @@ TEST(wan_vae_norm_rounds_length_before_division) {
     CHECK_OK(run("l2norm_chan", A().t(x).t(gain).t(y).i("M", 1).i("n", 8).i("round_length", 1)
         .s("act", "none").s("dtype", "bf16")));
     CHECK_EQ(y.at(0), 2.78125f); CHECK_EQ(y.at(1), 0.46484375f);
+}
+
+TEST(hc_cast_add_geodesic_scale_invariant_and_safe) {
+    /* mode == 3 (geodesic_cosine_clamp): verify scale-invariant angular interpolation across
+     * 100x different stream norms, exact clamp at L_d >= 1, and sin_theta <= 1e-4 safety. */
+    const int64_t n = 4, hc = 2;
+    T h(RAD_F32, {1, hc * n});
+    /* stream 0: ||h|| = 1, stream 1: ||h|| = 100; both orthogonal to v = [0, 1, 0, 0]. */
+    h.f({1.0f, 0.0f, 0.0f, 0.0f,  100.0f, 0.0f, 0.0f, 0.0f});
+    T v(RAD_F32, {1, hc * n});
+    v.f({0.0f, 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f});
+    T on(RAD_I32, {1});        on.n({2});         /* phase 2, slot 0 */
+    T seq_route(RAD_I32, {1}); seq_route.n({0});  /* route 0 */
+    T rmap(RAD_I32, {3});      rmap.n({0, 0, 0}); /* expert 0 */
+    T ecfg(RAD_F32, {4});      ecfg.f({3.0f, 0.5f, 1.0f, 1.0f}); /* mode=3, target_cos=0.5, is_cos=1, on=1 */
+
+    CHECK_OK(run("hc_cast_add", A().t(h).t(v).t(on).t(seq_route).t(rmap).t(ecfg)
+        .i("M", 1).i("n", n).i("hc", hc).i("n_routes", 1).i("n_experts", 1)
+        .i("max_slots", 1).d("scale", 0.25).s("dtype", "f32")));
+
+    /* theta = pi/2, theta_star = acos(0.5) = pi/3, t = 0.25 -> theta_p = 11*pi/24. */
+    const double theta = std::acos(0.0);
+    const double theta_star = std::acos(0.5);
+    const double theta_p = theta - 0.25 * (theta - theta_star);
+    const double want_cos = std::cos(theta_p);
+    const double want_sin = std::sin(theta_p);
+    /* Stream 0 (||h|| = 1) and stream 1 (||h|| = 100) must rotate by the exact same angle. */
+    CHECK_NEAR(h.at(0), want_sin, 1e-5);
+    CHECK_NEAR(h.at(1), want_cos, 1e-5);
+    CHECK_NEAR(h.at(4), 100.0 * want_sin, 1e-3);
+    CHECK_NEAR(h.at(5), 100.0 * want_cos, 1e-3);
+
+    /* Full clamp when L_d >= 1.0: reaches target_cos = 0.5 with exact norm preservation. */
+    h.f({1.0f, 0.0f, 0.0f, 0.0f,  -1.0f, 0.0f, 0.0f, 0.0f});
+    /* Stream 1 is anti-aligned with v = [-1, 0, 0, 0] -> sin_theta = 0 <= 1e-4 -> no-op. */
+    v.f({0.0f, 1.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f, 0.0f});
+    CHECK_OK(run("hc_cast_add", A().t(h).t(v).t(on).t(seq_route).t(rmap).t(ecfg)
+        .i("M", 1).i("n", n).i("hc", hc).i("n_routes", 1).i("n_experts", 1)
+        .i("max_slots", 1).d("scale", 2.0).s("dtype", "f32")));
+    CHECK_NEAR(h.at(0), std::sqrt(0.75), 1e-5);
+    CHECK_NEAR(h.at(1), 0.5, 1e-5);
+    CHECK_NEAR(h.at(4), -1.0, 1e-6);
+    CHECK_NEAR(h.at(5), 0.0, 1e-6);
 }

@@ -1,5 +1,6 @@
 /* lora/adapter.cpp -- see adapter.h. Host code only. */
 #include "adapter.h"
+#include "lora_internal.h"
 
 #include "rad_internal.h"
 #include "rad_plugin.h"
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <map>
 #include <limits>
+#include <new>
 #include <string_view>
 #include <thread>
 #include <sys/stat.h>
@@ -24,27 +26,10 @@ namespace {
 
 #define TRY(x) do { const int s_ = (x); if (s_ < 0) return s_; } while (0)
 
-int fail(std::string* err, int code, const std::string& m) {
-    if (err) *err = m;
-    return code;
-}
-
-std::string shape_str(const std::vector<int64_t>& s) {
-    std::string r = "[";
-    for (size_t i = 0; i < s.size(); ++i) r += (i ? ", " : "") + std::to_string(s[i]);
-    return r + "]";
-}
-
 /* ---------------------------------------------------------------- tensors as f32 */
 bool float_dtype(uint32_t dt) { return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32; }
 
-float elem(const StTensor& t, int64_t i) {
-    switch (t.dtype) {
-        case RAD_BF16: { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return rad_bf16_to_f32(v); }
-        case RAD_F16:  { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return rad_f16_to_f32(v); }
-        default:       { float v; std::memcpy(&v, t.data + 4 * i, 4); return v; }
-    }
-}
+float elem(const StTensor& t, int64_t i) { return elem_f32(t, i); }
 
 /* A tensor as a row-major matrix [shape[0], product of the rest]. */
 int as_matrix(const StTensor* t, const char* what, int64_t* rows, int64_t* cols,
@@ -58,9 +43,18 @@ int as_matrix(const StTensor* t, const char* what, int64_t* rows, int64_t* cols,
                                           shape_str(t->shape).c_str()));
     *rows = t->shape[0];
     *cols = t->numel() / (t->shape[0] ? t->shape[0] : 1);
+    if (*rows <= 0 || *cols <= 0)
+        return fail(err, RAD_E_SHAPE, fmt("%s has empty shape %s", t->name.c_str(),
+                                          shape_str(t->shape).c_str()));
     if (out) {
-        out->resize((size_t)(*rows * *cols));
-        for (int64_t i = 0; i < *rows * *cols; ++i) (*out)[(size_t)i] = elem(*t, i);
+        const int64_t total = *rows * *cols;
+        out->resize((size_t)total);
+        for (int64_t i = 0; i < total; ++i) {
+            const float v = elem(*t, i);
+            if (!std::isfinite(v))
+                return fail(err, RAD_E_FORMAT, fmt("%s contains a non-finite weight", t->name.c_str()));
+            (*out)[(size_t)i] = v;
+        }
     }
     return RAD_OK;
 }
@@ -192,7 +186,10 @@ void sym_eig(std::vector<double> G, int64_t l, std::vector<double>* w, std::vect
     std::vector<int64_t> ord((size_t)l);
     for (int64_t i = 0; i < l; ++i) ord[(size_t)i] = i;
     std::sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) {
-        return G[(size_t)(a * l + a)] > G[(size_t)(b * l + b)];
+        const double va = G[(size_t)(a * l + a)], vb = G[(size_t)(b * l + b)];
+        const bool na = std::isnan(va), nb = std::isnan(vb);
+        if (na != nb) return !na;
+        return va > vb;
     });
     std::vector<double> V2((size_t)(l * l));
     w->resize((size_t)l);
@@ -203,21 +200,41 @@ void sym_eig(std::vector<double> G, int64_t l, std::vector<double>* w, std::vect
     *V = std::move(V2);
 }
 
-/* ||B A||_F^2 for B [n, r], A [r, k]: trace((B^T B)(A A^T)). */
+/* ||B A||_F^2 for B [n, r], A [r, k]: trace((B^T B)(A A^T)), or row-streamed when r is large
+ * so an adversarial large r cannot overflow r * r or trigger a multi-TB Gram matrix allocation. */
 double lowrank_energy(const std::vector<float>& B, const std::vector<float>& A, int64_t n, int64_t r,
                       int64_t k) {
-    std::vector<double> bb((size_t)(r * r), 0.0), aa((size_t)(r * r), 0.0);
+    if (n <= 0 || r <= 0 || k <= 0) return 0.0;
+    if (r > 4096) {
+        double e = 0.0;
+        std::vector<double> row((size_t)k);
+        for (int64_t i = 0; i < n; ++i) {
+            std::fill(row.begin(), row.end(), 0.0);
+            for (int64_t p = 0; p < r; ++p) {
+                const double x = B[(size_t)i * (size_t)r + (size_t)p];
+                if (x == 0.0) continue;
+                const float* ap = &A[(size_t)p * (size_t)k];
+                for (int64_t j = 0; j < k; ++j) row[(size_t)j] += x * ap[(size_t)j];
+            }
+            for (int64_t j = 0; j < k; ++j) e += row[(size_t)j] * row[(size_t)j];
+        }
+        return e;
+    }
+    const size_t rr = (size_t)r * (size_t)r;
+    std::vector<double> bb(rr, 0.0), aa(rr, 0.0);
     for (int64_t i = 0; i < n; ++i)
         for (int64_t p = 0; p < r; ++p) {
-            const double x = B[(size_t)(i * r + p)];
+            const double x = B[(size_t)i * (size_t)r + (size_t)p];
             if (x == 0.0) continue;
-            for (int64_t q = 0; q < r; ++q) bb[(size_t)(p * r + q)] += x * B[(size_t)(i * r + q)];
+            for (int64_t q = 0; q < r; ++q)
+                bb[(size_t)p * (size_t)r + (size_t)q] += x * B[(size_t)i * (size_t)r + (size_t)q];
         }
     for (int64_t p = 0; p < r; ++p)
         for (int64_t q = p; q < r; ++q) {
             double d = 0.0;
-            for (int64_t j = 0; j < k; ++j) d += (double)A[(size_t)(p * k + j)] * A[(size_t)(q * k + j)];
-            aa[(size_t)(p * r + q)] = aa[(size_t)(q * r + p)] = d;
+            for (int64_t j = 0; j < k; ++j)
+                d += (double)A[(size_t)p * (size_t)k + (size_t)j] * A[(size_t)q * (size_t)k + (size_t)j];
+            aa[(size_t)p * (size_t)r + (size_t)q] = aa[(size_t)q * (size_t)r + (size_t)p] = d;
         }
     double e = 0.0;
     for (size_t i = 0; i < bb.size(); ++i) e += bb[i] * aa[i];
@@ -357,6 +374,13 @@ int AdapterFile::group_tensors(const std::string& path, std::string* err) {
         if (missing)
             return fail(err, RAD_E_FORMAT, fmt("%s: module %s has no %s", path.c_str(), k.c_str(),
                                                missing));
+        for (int slot = 0; slot < 6; ++slot) {
+            if (m.t[slot] && m.t[slot]->shape.size() < 2)
+                return fail(err, RAD_E_SHAPE,
+                            fmt("%s: module %s tensor %s has shape %s; expected at least 2-D",
+                                path.c_str(), k.c_str(), m.t[slot]->name.c_str(),
+                                shape_str(m.t[slot]->shape).c_str()));
+        }
         mods_.push_back(m);
     }
     if (mods_.empty() && biases_.empty()) return fail(err, RAD_E_FORMAT, path + ": no adapter modules in the file");
@@ -392,7 +416,8 @@ int module_delta(const FileModule& m, double w, Delta* out, std::string* err) {
         for (float& x : B) x = (float)(x * s);
         out->N = N; out->K = K; out->r = r; out->rank_bound = r; out->low_rank = true;
         out->A = std::move(A); out->B = std::move(B);
-        out->energy = lowrank_energy(out->B, out->A, N, r, K);
+        /* Energy is computed lazily in truncate() / compose() only when SVD truncation is needed. */
+        out->energy = -1.0;
         return RAD_OK;
     }
 
@@ -410,11 +435,19 @@ int module_delta(const FileModule& m, double w, Delta* out, std::string* err) {
                                               shape_str(m.t[2]->shape).c_str(),
                                               shape_str(m.t[3]->shape).c_str()));
         /* (w1a w1b) o (w2a w2b) = sum over (i, j) of (w1a[:, i] o w2a[:, j]) (w1b[i] o w2b[j]):
-         * exactly rank r1 r2. */
+         * exactly rank r1 r2. Guard against r1 * r2 / N * R / R * K overflow and OOM bombs. */
         const double s = w * (has_alpha && r1 > 0 ? alpha / (double)r1 : 1.0);
-        const int64_t R = r1 * r2, N = N1, K = K1;
-        out->B.assign((size_t)(N * R), 0.0f);
-        out->A.assign((size_t)(R * K), 0.0f);
+        constexpr int64_t kMaxFactorElems = (int64_t)1 << 28;  /* 1 GiB float factor cap */
+        int64_t R = 0, b_elems = 0, a_elems = 0;
+        const int64_t N = N1, K = K1;
+        if (r1 <= 0 || r2 <= 0 || __builtin_mul_overflow(r1, r2, &R) || R > 8192 ||
+            __builtin_mul_overflow(N, R, &b_elems) || b_elems > kMaxFactorElems ||
+            __builtin_mul_overflow(R, K, &a_elems) || a_elems > kMaxFactorElems)
+            return fail(err, RAD_E_SHAPE,
+                        fmt("module %s: LoHa expanded rank %lld x %lld exceeds safe limits",
+                            m.key.c_str(), (long long)r1, (long long)r2));
+        out->B.assign((size_t)b_elems, 0.0f);
+        out->A.assign((size_t)a_elems, 0.0f);
         for (int64_t n = 0; n < N; ++n)
             for (int64_t i = 0; i < r1; ++i)
                 for (int64_t j = 0; j < r2; ++j)
@@ -433,17 +466,22 @@ int module_delta(const FileModule& m, double w, Delta* out, std::string* err) {
         /* kron(w1 [a, b], w2 [c, e]) is [a c, b e]: element (i1 c + i2, j1 e + j2) is
          * w1[i1, j1] w2[i2, j2]. A convolution's w2 [c, d, kh, kw] flattens to e = d kh kw, which
          * is the flattened kron of the 4-D tensors. */
+        constexpr int64_t kMaxLokrElems = (int64_t)1 << 28;  /* 1 GiB float cap */
         int64_t a = 0, b = 0, dim = 0;
         std::vector<float> W1;
         if (m.t[0]) {
             TRY(as_matrix(m.t[0], "lokr_w1", &a, &b, &W1, err));
         } else {
-            int64_t r = 0, r2 = 0;
+            int64_t r = 0, r2 = 0, ab = 0;
             std::vector<float> x, y;
             TRY(as_matrix(m.t[1], "lokr_w1_a", &a, &r, &x, err));
             TRY(as_matrix(m.t[2], "lokr_w1_b", &r2, &b, &y, err));
             if (r != r2) return fail(err, RAD_E_SHAPE, "module " + m.key + ": lokr_w1_a/_b ranks differ");
-            W1.resize((size_t)(a * b));
+            if (a <= 0 || b <= 0 || __builtin_mul_overflow(a, b, &ab) || ab > kMaxLokrElems)
+                return fail(err, RAD_E_SHAPE,
+                            fmt("module %s: lokr_w1 product %lld x %lld exceeds safe limits",
+                                m.key.c_str(), (long long)a, (long long)b));
+            W1.resize((size_t)ab);
             mm(x.data(), y.data(), W1.data(), a, r, b);
             dim = r;
         }
@@ -460,10 +498,15 @@ int module_delta(const FileModule& m, double w, Delta* out, std::string* err) {
             if (rr != r2) return fail(err, RAD_E_SHAPE, "module " + m.key + ": lokr_w2_a/_b ranks differ");
             dim = r2;
         }
+        int64_t N = 0, K = 0;
+        if (a <= 0 || b <= 0 || c <= 0 || e <= 0 ||
+            __builtin_mul_overflow(a, c, &N) || __builtin_mul_overflow(b, e, &K) ||
+            N > kMaxLokrElems || K > kMaxLokrElems)
+            return fail(err, RAD_E_SHAPE,
+                        fmt("module %s: LoKr output shape exceeds safe limits", m.key.c_str()));
         const double s = w * (has_alpha && dim > 0 ? alpha / (double)dim : 1.0);
         for (float& x : W1) x = (float)(x * s);
         auto w1 = std::make_shared<std::vector<float>>(std::move(W1));
-        const int64_t N = a * c, K = b * e;
         out->N = N; out->K = K;
         out->rank_bound = std::min(a, b) * (r2 ? r2 : std::min(c, e));
         const bool full2 = !W2->empty();
@@ -594,7 +637,10 @@ void truncate(const Delta& d, int64_t r, std::vector<float>* B, std::vector<floa
     double tot = 0.0, top = 0.0;
     for (int64_t i = 0; i < l; ++i) tot += std::max(0.0, w[(size_t)i]);
     for (int64_t i = 0; i < r; ++i) top += std::max(0.0, w[(size_t)i]);
-    if (d.energy > 0.0) tot = std::max(tot, d.energy);
+    double energy = d.energy;
+    if (energy < 0.0 && d.low_rank && !d.B.empty() && !d.A.empty())
+        energy = lowrank_energy(d.B, d.A, N, d.r, K);
+    if (energy > 0.0) tot = std::max(tot, energy);
     if (kept) *kept = tot > 0.0 ? std::min(1.0, top / tot) : 1.0;
     B->assign((size_t)(N * r), 0.0f);
     A->assign((size_t)(r * K), 0.0f);
@@ -807,6 +853,14 @@ std::vector<Target> KeyMap::resolve(const std::string& key, std::string* why) co
 /* ================================================================== composition */
 namespace {
 
+struct PartRef {
+    const FileModule*  fm = nullptr;
+    const std::string* ad_name = nullptr;
+    double             weight = 1.0;
+    int64_t            from_lo = 0, from_hi = 0, to_lo = 0;
+    int16_t            adapter_idx = 0;
+};
+
 struct Part {
     std::shared_ptr<Delta> d;
     int64_t from_lo = 0, n = 0, to_lo = 0;
@@ -867,12 +921,37 @@ int compose_biases(const KeyMap& km, const std::vector<Strength>& ads,
     return RAD_OK;
 }
 
+bool can_separate_scales(const KeyMap& km, const std::vector<Strength>& ads, int max_rank) {
+    if (ads.empty() || ads.size() > 16 || max_rank <= 0) return false;
+    std::unordered_map<std::string, int64_t> rank_sum;
+    bool any_placed = false;
+    for (const Strength& s : ads) {
+        if (!s.file) return false;
+        for (const FileModule& fm : s.file->modules()) {
+            std::string why;
+            const std::vector<Target> ts = km.resolve(fm.key, &why);
+            if (ts.empty()) continue;
+            if (fm.kind != FileModule::LORA || !fm.t[0] || fm.t[0]->shape.empty()) return false;
+            const int64_t r = fm.t[0]->shape[0];
+            if (r <= 0) return false;
+            any_placed = true;
+            for (const Target& t : ts) {
+                int64_t& sum = rank_sum[t.module];
+                sum += r;
+                if (sum > max_rank) return false;
+            }
+        }
+    }
+    return any_placed;
+}
+
 int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             std::map<std::string, Composite>* out, ComposeReport* rep, std::string* err) {
     out->clear();
     *rep = ComposeReport{};
-    std::map<std::string, std::vector<Part>> by;
-    for (const Strength& s : ads) {
+    std::map<std::string, std::vector<PartRef>> by;
+    for (size_t ai = 0; ai < ads.size(); ++ai) {
+        const Strength& s = ads[ai];
         if (!s.file) return fail(err, RAD_E_INVAL, "adapter '" + s.name + "' is not open");
         for (const auto& [t, why] : s.file->skipped()) rep->skipped.push_back(s.name + ": " + t + ": " + why);
         if (s.weight == 0.0) continue;
@@ -880,38 +959,185 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             std::string why;
             const std::vector<Target> ts = km.resolve(fm.key, &why);
             if (ts.empty()) { rep->unplaced.push_back(s.name + ": " + fm.key + ": " + why); continue; }
-            auto d = std::make_shared<Delta>();
-            std::string e;
-            if (module_delta(fm, s.weight, d.get(), &e) < 0)
-                return fail(err, RAD_E_FORMAT, s.name + ": " + e);
-            for (const Target& t : ts) {
-                Part p;
-                p.d = d;
-                p.from_lo = t.from_lo;
-                p.n = (t.from_hi > 0 ? t.from_hi : d->N) - t.from_lo;
-                p.to_lo = t.to_lo;
-                if (p.n <= 0 || t.from_lo + p.n > d->N)
-                    return fail(err, RAD_E_SHAPE, fmt("%s: %s has %lld output rows; the base's alias "
-                                                      "takes rows [%lld, %lld) of it for %s",
-                                                      s.name.c_str(), fm.key.c_str(), (long long)d->N,
-                                                      (long long)t.from_lo, (long long)(t.from_lo + p.n),
-                                                      t.module.c_str()));
-                by[t.module].push_back(p);
-            }
+            for (const Target& t : ts)
+                by[t.module].push_back({ &fm, &s.name, s.weight, t.from_lo, t.from_hi, t.to_lo, (int16_t)ai });
         }
     }
 
     std::vector<std::string> names;
     for (auto& [k, v] : by) { names.push_back(k); (*out)[k]; }
+    std::vector<int> err_codes(names.size(), RAD_OK);
     std::vector<std::string> errs(names.size());
     std::vector<double> kept(names.size(), 1.0);
-    std::vector<char> exact(names.size(), 1), exceeds_rank(names.size(), 0);
+    std::vector<char> exact(names.size(), 1), exceeds_rank(names.size(), 0), separable(names.size(), 0);
     std::atomic<size_t> next{ 0 };
     auto work = [&]() {
-        for (size_t i; (i = next.fetch_add(1)) < names.size();) {
+        for (size_t i; (i = next.fetch_add(1)) < names.size();) try {
             const std::string& mod = names[i];
-            const std::vector<Part>& ps = by.find(mod)->second;
+            const std::vector<PartRef>& refs = by.find(mod)->second;
             Composite& c = out->find(mod)->second;
+
+            /* Fast path: when every part landing on `mod` is pure LORA and their combined rank
+             * fits within `max_rank`, decode directly from safetensors into Composite::A/B with
+             * zero intermediate Delta allocations. */
+            bool all_lora = true;
+            for (const PartRef& pr : refs)
+                if (pr.fm->kind != FileModule::LORA) { all_lora = false; break; }
+            if (all_lora) {
+                struct LoraMeta { int64_t r = 0, K = 0, N = 0, n = 0; double scale = 1.0; };
+                std::vector<LoraMeta> lm(refs.size());
+                int64_t R_sum = 0, extent = 0;
+                bool ok_meta = true;
+                for (size_t k = 0; k < refs.size(); ++k) {
+                    const PartRef& pr = refs[k];
+                    const FileModule& fm = *pr.fm;
+                    double alpha = 0.0;
+                    const bool has_alpha = fm.alpha != nullptr;
+                    std::string e;
+                    if (has_alpha && scalar(fm.alpha, &alpha, &e) < 0) {
+                        err_codes[i] = RAD_E_FORMAT;
+                        errs[i] = *pr.ad_name + ": " + e;
+                        ok_meta = false;
+                        break;
+                    }
+                    int64_t r = 0, K_fm = 0, N_fm = 0, r2 = 0;
+                    if (as_matrix(fm.t[0], "down", &r, &K_fm, nullptr, &e) < 0 ||
+                        as_matrix(fm.t[1], "up", &N_fm, &r2, nullptr, &e) < 0) {
+                        err_codes[i] = RAD_E_FORMAT;
+                        errs[i] = *pr.ad_name + ": " + e;
+                        ok_meta = false;
+                        break;
+                    }
+                    if (!trailing_ones(fm.t[1]) || r2 != r) {
+                        err_codes[i] = RAD_E_FORMAT;
+                        errs[i] = *pr.ad_name + ": " + fmt("module %s: down %s and up %s are not one rank-%lld pair",
+                                                           fm.key.c_str(), shape_str(fm.t[0]->shape).c_str(),
+                                                           shape_str(fm.t[1]->shape).c_str(), (long long)r);
+                        ok_meta = false;
+                        break;
+                    }
+                    const int64_t pn = (pr.from_hi > 0 ? pr.from_hi : N_fm) - pr.from_lo;
+                    if (pn <= 0 || pr.from_lo + pn > N_fm) {
+                        err_codes[i] = RAD_E_SHAPE;
+                        errs[i] = fmt("%s: %s has %lld output rows; the base's alias takes rows [%lld, %lld) of it for %s",
+                                      pr.ad_name->c_str(), fm.key.c_str(), (long long)N_fm,
+                                      (long long)pr.from_lo, (long long)(pr.from_lo + pn), mod.c_str());
+                        ok_meta = false;
+                        break;
+                    }
+                    lm[k] = { r, K_fm, N_fm, pn, pr.weight * (has_alpha && r > 0 ? alpha / (double)r : 1.0) };
+                    R_sum += r;
+                    extent = std::max(extent, pr.to_lo + pn);
+                }
+                if (!ok_meta) continue;
+                if (R_sum <= max_rank) {
+                    int64_t rows = km.rows(mod), K = km.cols(mod);
+                    for (const KeyMap::Piece& pc : km.pieces(mod)) extent = std::max(extent, pc.lo + pc.n);
+                    if (rows < 0) rows = extent;
+                    if (K < 0) K = lm[0].K;
+                    bool shape_ok = true;
+                    for (size_t k = 0; k < refs.size(); ++k) {
+                        if (lm[k].K != K) {
+                            err_codes[i] = RAD_E_SHAPE;
+                            errs[i] = fmt("%s: an adapter's delta has %lld input columns, the base's module %lld",
+                                          mod.c_str(), (long long)lm[k].K, (long long)K);
+                            shape_ok = false;
+                            break;
+                        }
+                        if (refs[k].to_lo + lm[k].n > rows) {
+                            err_codes[i] = RAD_E_SHAPE;
+                            errs[i] = fmt("%s: an adapter's delta reaches row %lld of a module of %lld rows",
+                                          mod.c_str(), (long long)(refs[k].to_lo + lm[k].n), (long long)rows);
+                            shape_ok = false;
+                            break;
+                        }
+                    }
+                    if (!shape_ok) continue;
+                    exceeds_rank[i] = std::min({ rows, K, R_sum }) > max_rank;
+                    c.rows = rows; c.K = K; c.r = R_sum;
+                    c.B.assign((size_t)(rows * R_sum), 0.0f);
+                    c.A.assign((size_t)(R_sum * K), 0.0f);
+                    if (ads.size() <= 16) {
+                        c.rank_adapter.assign((size_t)R_sum, (int16_t)-1);
+                        separable[i] = 1;
+                    }
+                    int64_t o = 0;
+                    bool finite_ok = true;
+                    for (size_t k = 0; k < refs.size() && finite_ok; ++k) {
+                        const PartRef& pr = refs[k];
+                        const StTensor& down = *pr.fm->t[0];
+                        const StTensor& up = *pr.fm->t[1];
+                        const int64_t r = lm[k].r, pn = lm[k].n;
+                        const double sc = lm[k].scale;
+                        float* dstA = &c.A[(size_t)(o * K)];
+                        for (int64_t idx = 0; idx < r * K; ++idx) {
+                            const float v = elem(down, idx);
+                            if (!std::isfinite(v)) {
+                                err_codes[i] = RAD_E_FORMAT;
+                                errs[i] = *pr.ad_name + ": " +
+                                          fmt("%s contains a non-finite weight", down.name.c_str());
+                                finite_ok = false;
+                                break;
+                            }
+                            dstA[idx] = v;
+                        }
+                        if (!finite_ok) break;
+                        for (int64_t row = 0; row < pn && finite_ok; ++row) {
+                            float* dstB = &c.B[(size_t)((pr.to_lo + row) * R_sum + o)];
+                            const int64_t src_row = (pr.from_lo + row) * r;
+                            for (int64_t j = 0; j < r; ++j) {
+                                const float v = (float)(elem(up, src_row + j) * sc);
+                                if (!std::isfinite(v)) {
+                                    err_codes[i] = RAD_E_FORMAT;
+                                    errs[i] = *pr.ad_name + ": " +
+                                              fmt("%s contains a non-finite scaled weight", up.name.c_str());
+                                    finite_ok = false;
+                                    break;
+                                }
+                                dstB[j] = v;
+                            }
+                        }
+                        if (!finite_ok) break;
+                        if (separable[i])
+                            std::fill(c.rank_adapter.begin() + o, c.rank_adapter.begin() + o + r,
+                                      pr.adapter_idx);
+                        o += r;
+                    }
+                    continue;
+                }
+            }
+
+            /* General path: decode deltas in parallel (for LoHa/LoKr/FULL or SVD-truncated stacks). */
+            std::vector<Part> ps;
+            ps.reserve(refs.size());
+            bool decode_ok = true;
+            for (const PartRef& pr : refs) {
+                auto d = std::make_shared<Delta>();
+                std::string e;
+                if (module_delta(*pr.fm, pr.weight, d.get(), &e) < 0) {
+                    err_codes[i] = RAD_E_FORMAT;
+                    errs[i] = *pr.ad_name + ": " + e;
+                    decode_ok = false;
+                    break;
+                }
+                Part p;
+                p.d = std::move(d);
+                p.from_lo = pr.from_lo;
+                p.n = (pr.from_hi > 0 ? pr.from_hi : p.d->N) - pr.from_lo;
+                p.to_lo = pr.to_lo;
+                if (p.n <= 0 || pr.from_lo + p.n > p.d->N) {
+                    err_codes[i] = RAD_E_SHAPE;
+                    errs[i] = fmt("%s: %s has %lld output rows; the base's alias "
+                                  "takes rows [%lld, %lld) of it for %s",
+                                  pr.ad_name->c_str(), pr.fm->key.c_str(), (long long)p.d->N,
+                                  (long long)pr.from_lo, (long long)(pr.from_lo + p.n), mod.c_str());
+                    decode_ok = false;
+                    break;
+                }
+                ps.push_back(std::move(p));
+            }
+            if (!decode_ok) continue;
+
             int64_t rows = km.rows(mod), K = km.cols(mod);
             int64_t extent = 0;
             for (const Part& p : ps) extent = std::max(extent, p.to_lo + p.n);
@@ -922,11 +1148,13 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             int64_t R = 0, bound = 0;
             for (const Part& p : ps) {
                 if (p.d->K != K) {
+                    err_codes[i] = RAD_E_SHAPE;
                     errs[i] = fmt("%s: an adapter's delta has %lld input columns, the base's module "
                                   "%lld", mod.c_str(), (long long)p.d->K, (long long)K);
                     break;
                 }
                 if (p.to_lo + p.n > rows) {
+                    err_codes[i] = RAD_E_SHAPE;
                     errs[i] = fmt("%s: an adapter's delta reaches row %lld of a module of %lld rows",
                                   mod.c_str(), (long long)(p.to_lo + p.n), (long long)rows);
                     break;
@@ -1016,6 +1244,9 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                 const double got = lowrank_energy(c.B, c.A, rows, c.r, K);
                 kept[i] = tot > 0.0 ? std::min(1.0, got / tot) : 1.0;
             }
+        } catch (const std::bad_alloc&) {
+            err_codes[i] = RAD_E_NOMEM;
+            errs[i] = names[i] + ": out of host memory composing adapter";
         }
     };
     const unsigned hw = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
@@ -1023,14 +1254,17 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
     for (unsigned t = 1; t < hw && t < names.size(); ++t) th.emplace_back(work);
     work();
     for (std::thread& t : th) t.join();
+    bool all_sep = !names.empty() && ads.size() <= 16;
     for (size_t i = 0; i < names.size(); ++i) {
-        if (!errs[i].empty()) return fail(err, RAD_E_SHAPE, errs[i]);
+        if (!errs[i].empty()) return fail(err, err_codes[i] < 0 ? err_codes[i] : RAD_E_SHAPE, errs[i]);
         ++rep->modules;
+        if (!separable[i]) all_sep = false;
         if (exceeds_rank[i] && rep->over_rank.empty()) rep->over_rank = names[i];
         /* Held exactly: side by side, or an operator whose rank fits (LoKr, LoHa within R). */
         if (exact[i] || kept[i] >= 0.9999) ++rep->exact;
         else if (kept[i] < rep->worst_kept) { rep->worst_kept = kept[i]; rep->worst_module = names[i]; }
     }
+    rep->scale_separable = all_sep;
     return RAD_OK;
 }
 
@@ -1061,6 +1295,7 @@ std::map<std::string, AdModule> as_modules(std::map<std::string, Composite>& c, 
         a.rank = x.r;
         a.alpha = (double)x.r;
         a.scale = 1.0f;
+        a.rank_adapter = x.rank_adapter.empty() ? nullptr : &x.rank_adapter;
         if (pcs.empty() || km.whole(name)) m[name] = a;
         for (size_t i = 0; i < pcs.size(); ++i) {
             StTensor& t = x.tPieces[i];

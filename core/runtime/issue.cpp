@@ -413,21 +413,30 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     } else {
         /* Entries that may have moved: resolve each (which also orders the stream behind an
          * in-flight transfer) and patch only those whose pointer differs. Into the op's gather
-         * when there is one (wtab_flush), else a dispatch of this table's own. */
-        WtabPatch own;
-        WtabPatch& pt = wtab_gather_ ? wtab_acc_ : own;
+         * when there is one (wtab_flush), else a dispatch of this table's own. `t.cur` is updated
+         * only when the patch dispatch succeeds, so a partial failure never desynchronises `t.cur`
+         * from `t.dev`. */
+        WtabBatch own;
+        WtabBatch& b = wtab_gather_ ? wtab_acc_ : own;
+        const size_t slot = (size_t)(&t - wtabs_.data());
         auto one = [&](int64_t e) -> int {
             void* p = nullptr;
             RAD_TRY(resolve(e, &p));
             ++walked;
+            for (uint32_t i = 0; i < b.patch.n; ++i)
+                if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = p; return RAD_OK; }
             if (t.cur[(size_t)e] == p) return RAD_OK;
-            t.cur[(size_t)e] = p;
-            pt.dst[pt.n] = static_cast<void**>(t.dev) + e;
-            pt.val[pt.n] = p;
-            if (++pt.n == (uint32_t)kWtabPatch) {
-                RAD_TRY(wtab_patch(pt, cur_stream()));
-                ++n_wtab_patches_;
-                pt.n = 0;
+            const uint32_t k = b.patch.n;
+            b.patch.dst[k] = static_cast<void**>(t.dev) + e;
+            b.patch.val[k] = p;
+            b.slot[k] = slot;
+            b.ent[k] = e;
+            if (++b.patch.n == (uint32_t)kWtabPatch) {
+                const int rc = wtab_dispatch(b);
+                if (rc < 0)
+                    return abort_step_msg(h, rc,
+                                          fmt("operand %d: the weight table could not be patched",
+                                              operand));
             }
             return RAD_OK;
         };
@@ -437,15 +446,13 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
             for (int32_t e : t.pend) RAD_TRY(one(e));
         }
         if (!wtab_gather_) {
-            if (pt.n > 0) ++n_wtab_patches_;
-            const int rc = wtab_patch(pt, cur_stream());
+            const int rc = wtab_dispatch(b);
             if (rc < 0)
                 return abort_step_msg(h, rc,
                                       fmt("operand %d: the weight table could not be patched",
                                           operand));
         }
     }
-    if (t.full || !t.pend.empty()) --wtab_dirty_;
     t.full = false;
     t.pend.clear();
     if (wt_time) {
@@ -456,13 +463,21 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     return RAD_OK;
 }
 
+int Ctx::wtab_dispatch(WtabBatch& b) {
+    if (b.patch.n == 0) return RAD_OK;
+    const int rc = wtab_patch(b.patch, cur_stream());
+    if (rc == RAD_OK) {
+        ++n_wtab_patches_;
+        b.commit(wtabs_);
+    } else {
+        b.rollback(wtabs_);
+    }
+    return rc;
+}
+
 /* Dispatches what the op's tables gathered (ctx.h, wtab_acc_) on the current stream. */
 int Ctx::wtab_flush() {
-    if (wtab_acc_.n == 0) return RAD_OK;
-    ++n_wtab_patches_;
-    const int rc = wtab_patch(wtab_acc_, cur_stream());
-    wtab_acc_.n = 0;
-    return rc;
+    return wtab_dispatch(wtab_acc_);
 }
 
 /* Queues the residency table's changes against every table holding each weight. A weight also
@@ -478,15 +493,8 @@ void Ctx::sync_residency() {
             WeightTable& t = wtabs_[(size_t)wmemb_[(size_t)m].slot];
             /* Unissued or already-full tables resolve every entry at their next issue. */
             if (!t.checked || t.full) continue;
-            const bool was_dirty = !t.pend.empty();
-            if ((int64_t)t.pend.size() >= t.n) {
-                t.full = true;
-                t.pend.clear();
-                if (!was_dirty) ++wtab_dirty_;
-                continue;
-            }
+            if ((int64_t)t.pend.size() >= t.n) { t.full = true; t.pend.clear(); continue; }
             t.pend.push_back(wmemb_[(size_t)m].entry);
-            if (!was_dirty) ++wtab_dirty_;
         }
     }
     residency_->clear_changes();
@@ -520,7 +528,6 @@ void Ctx::free_weight_tables() {
     }
     wtabs_.clear();
     wtab_of_.clear();
-    wtab_dirty_ = 0;
     if (wtab_host_) rad_dev_free(wtab_host_, RAD_MEM_HOST_PINNED);
     if (wtab_dev_)  rad_dev_free(wtab_dev_,  RAD_MEM_DEVICE);
     wtab_host_ = wtab_dev_ = nullptr;
@@ -693,8 +700,11 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         slot.rows = nc;
         RadOperand tv = RAD_B_N(t, 0, nc);
         if (rv < s.R) tv.cols = rv;
-        const RadOperand sh[5] = { x, a_s, slot, RAD_B(pool.a), tv };
-        int rc = issue_body((rad_op)sh_op, sh, 5, nc);
+        const RadOperand sh[6] = { x, a_s, slot, RAD_B(pool.a), tv,
+                                   pool.r_scale ? RAD_B(pool.r_scale) : RAD_NONE };
+        const int n_sh = (sh_op < program_->ops.size() && program_->ops[sh_op].schema &&
+                          program_->ops[sh_op].schema->n_operands >= 6) ? 6 : 5;
+        int rc = issue_body((rad_op)sh_op, sh, n_sh, nc);
         if (rc < 0) return rc;
         const RadOperand ex[5] = { tv, slot, RAD_B(pool.b), RAD_B(pool.scale), y };
         rc = issue_body((rad_op)ex_op, ex, 5, nc);
@@ -757,7 +767,10 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                 return abort_step_msg(h, js, "joining the second lane outside its window failed");
         }
     }
-    if (lane_ == 1 && names_buf) lane1_pending_ = true;
+    if (lane_ == 1) {
+        lane1_used_ = true;
+        if (names_buf) lane1_pending_ = true;
+    }
 
     /* The row's DIV on the ranged parameter held at the band's upper bound, maybe not here. */
     if (ip.ranged_div > 1 && n % ip.ranged_div != 0)
@@ -1192,7 +1205,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (hold) {
         const int hs = rad_link_hold(cur_stream(), 1);
         if (hs < 0) return abort_step(h, b, dom, ip, n, hs);
-        if (ip.gate_p) {
+        if (hs == RAD_OK && ip.gate_p) {
             gate_args = ip.args;
             gate_args.p = ip.gate_p;
             gate_args.n_p = ip.gate_n_p;
@@ -1299,7 +1312,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
 
     if (dom == RAD_DOMAIN_HOST) {
         rad_dev_host_wrote();
-    } else if (touches_host && host_op_count_.load(std::memory_order_relaxed) > 0) {
+    } else if (touches_host) {
         const int l = lane_;
         if (!host_touch_ev_[l]) {
             const int ec = rad_event_create(&host_touch_ev_[l]);
@@ -1621,10 +1634,11 @@ int             rad_world_size(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)
 int             rad_ctx_wgp_count(RadCtx* c) {
     return c ? static_cast<rad::Ctx*>(c)->wgp_count() : 32;
 }
-int             rad_ctx_op_domain(RadCtx* c, rad_op op) {
+RadStream       rad_stream(RadCtx* c)     { return c ? static_cast<rad::Ctx*>(c)->stream() : nullptr; }
+
+int rad_op_domain(RadCtx* c, rad_op op) {
     return c ? static_cast<rad::Ctx*>(c)->op_domain(op) : RAD_E_INVAL;
 }
-RadStream       rad_stream(RadCtx* c)     { return c ? static_cast<rad::Ctx*>(c)->stream() : nullptr; }
 
 /* The second lane. `rad_lane` selects the lane subsequent issues launch on; `rad_lane_join`
  * orders one behind the other with an event, blocking neither the host nor a stream. The runtime
@@ -1657,6 +1671,15 @@ int rad_expert_prefetch_mark(RadCtx* c) {
 }
 int rad_expert_prefetch_step(RadCtx* c, int layer) {
     return c ? static_cast<rad::Ctx*>(c)->xp_step(layer) : RAD_E_INVAL;
+}
+int rad_cpu_tail_on(RadCtx* c) {
+    return c && static_cast<rad::Ctx*>(c)->ct_on() ? 1 : 0;
+}
+int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) {
+    return c ? static_cast<rad::Ctx*>(c)->ct_post(d) : 0;
+}
+int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd) {
+    return c ? static_cast<rad::Ctx*>(c)->ct_merge(edn, n_embd) : RAD_E_INVAL;
 }
 
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {

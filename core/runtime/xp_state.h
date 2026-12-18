@@ -40,9 +40,6 @@ struct XpReq {
 
 struct XpState {
     int          device = 0;
-    int          slots  = kXpSlots;
-    bool         single_stream = false;
-    bool         union_score   = false;
     RadStream    stream = nullptr;     /* logits and plan, behind rides on the compute stream */
     RadEvent     tail   = nullptr;     /* the pass start waits for the stream's work of the last */
     RadEvent     sync   = nullptr;     /* the router input's readiness, where a ride is refused */
@@ -69,6 +66,7 @@ struct XpState {
     uint32_t     snap_copied = 0, snap_routed = 0;
     bool         have_snap = false, judge = false;
     int          restore_g  = -1;      /* the group the next step puts back */
+    int          next_g     = 0;       /* monotonic round-robin slot cursor (never collides with restore_g) */
     XpReq        pend;                 /* made at a router, waiting for its mark */
 
     /* The host thread: each mailbox, once the plan has written it, to the DMA queue. */

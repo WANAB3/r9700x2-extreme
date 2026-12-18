@@ -880,59 +880,106 @@ static std::string common_chat_template_direct_apply_impl(
     const autoparser::generation_params & inputs,
     const std::optional<json> & messages_override = std::nullopt,
     const std::optional<json> & tools_override = std::nullopt,
-    const std::optional<json> & additional_context = std::nullopt) {
+    const std::optional<json> & additional_context = std::nullopt,
+    std::vector<std::pair<size_t, size_t>> * input_spans = nullptr) {
     jinja::context ctx(tmpl.source());
 
     // Set the globals straight from the JSON values already held, in the same order (and so
     // with the same overwrites) as the intermediate object this used to build first: copying
     // the messages and tools DOMs into that object just to convert them back out was a deep
     // copy of the whole conversation per render.
-    auto set_json = [&](const std::string & k, const json & v) {
-        jinja::global_set_from_json(ctx, k, v, inputs.mark_input);
+    auto set_json = [&](const std::string & k, const json & v, bool mark) {
+        jinja::global_set_from_json(ctx, k, v, mark);
     };
-    set_json("messages", messages_override.has_value() ? *messages_override : inputs.messages);
-    set_json("bos_token", json(tmpl.bos_token()));
-    set_json("eos_token", json(tmpl.eos_token()));
-    set_json("enable_thinking", json(inputs.enable_thinking));
-    if (tools_override.has_value() || !inputs.tools.empty()) {
-        set_json("tools", tools_override.has_value() ? *tools_override : inputs.tools);
-    }
     if (inputs.extra_context.is_object()) {
-        // TODO: do we need to merge, or replacing is fine?
         for (const auto & [k, v] : inputs.extra_context.items()) {
-            set_json(k, v);
+            set_json(k, v, inputs.mark_input);
         }
+    }
+    set_json("messages", messages_override.has_value() ? *messages_override : inputs.messages, inputs.mark_input);
+    set_json("bos_token", json(tmpl.bos_token()), false);
+    set_json("eos_token", json(tmpl.eos_token()), false);
+    if (!inputs.extra_context.is_object() || !inputs.extra_context.contains("enable_thinking")) {
+        set_json("enable_thinking", json(inputs.enable_thinking), false);
+    }
+    if (tools_override.has_value() || !inputs.tools.empty()) {
+        set_json("tools", tools_override.has_value() ? *tools_override : inputs.tools, inputs.mark_input);
     }
     if (additional_context.has_value()) {
         // TODO: merge properly instead of overwriting (matching old behavior)
         for (const auto & [k, v] : additional_context->items()) {
-            set_json(k, v);
+            set_json(k, v, false);
         }
     }
     if (inputs.add_generation_prompt) {
-        set_json("add_generation_prompt", json(true));
+        set_json("add_generation_prompt", json(true), false);
     }
 
     // render
     jinja::runtime runtime(ctx);
     const jinja::value results = runtime.execute(tmpl.prog);
 
-    std::string result = jinja::runtime::gather_string(results);
+    std::string result;
+    if (input_spans) {
+        input_spans->clear();
+        const jinja::value_string parts = jinja::runtime::gather_string_parts(results);
+        size_t total = 0;
+        for (const auto & p : parts->val_str.parts) {
+            total += p.val.size();
+        }
+        result.reserve(total);
+        for (const auto & p : parts->val_str.parts) {
+            const size_t lo = result.size();
+            result += p.val;
+            if (p.is_input && !p.val.empty()) {
+                if (!input_spans->empty() && input_spans->back().second == lo) {
+                    input_spans->back().second = result.size();
+                } else {
+                    input_spans->emplace_back(lo, result.size());
+                }
+            }
+        }
+    } else {
+        result = jinja::runtime::gather_string(results);
+    }
 
     // TODO: improve this later
     if (inputs.add_bos && string_starts_with(result, tmpl.bos_token())) {
-        result = result.substr(tmpl.bos_token().size());
+        const size_t drop = tmpl.bos_token().size();
+        result = result.substr(drop);
+        if (input_spans) {
+            size_t w = 0;
+            for (const auto & s : *input_spans) {
+                if (s.second <= drop) {
+                    continue;
+                }
+                (*input_spans)[w++] = { s.first > drop ? s.first - drop : 0, s.second - drop };
+            }
+            input_spans->resize(w);
+        }
     }
     if (inputs.add_eos && string_ends_with(result, tmpl.eos_token())) {
         result = result.substr(0, result.size() - tmpl.eos_token().size());
+        if (input_spans) {
+            const size_t lim = result.size();
+            size_t w = 0;
+            for (const auto & s : *input_spans) {
+                if (s.first >= lim) {
+                    continue;
+                }
+                (*input_spans)[w++] = { s.first, std::min(s.second, lim) };
+            }
+            input_spans->resize(w);
+        }
     }
     return result;
 }
 
 std::string common_chat_template_direct_apply(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs) {
-    return common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
+    const autoparser::generation_params & inputs,
+    std::vector<std::pair<size_t, size_t>> * input_spans) {
+    return common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, input_spans);
 }
 
 static std::string gen_prompt_diff(const std::string & no_gen_prompt, const std::string & gen_prompt) {
@@ -1045,7 +1092,7 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
     data.supports_thinking  = true;
     data.thinking_start_tag = "[THINK]";
     data.thinking_end_tag   = "[/THINK]";
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override = */ adjusted_messages, std::nullopt, std::nullopt, &data.input_spans);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override = */ adjusted_messages, std::nullopt, std::nullopt, &data.prompt);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = {
@@ -1147,7 +1194,7 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
         adjusted_messages.push_back(std::move(msg));
     }
 
-    auto prompt = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override= */ adjusted_messages);
+    auto prompt = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override= */ adjusted_messages, std::nullopt, std::nullopt, &data.input_spans);
 
     // Check if we need to replace the return token with end token during
     // inference and without generation prompt. For more details see:
@@ -1157,6 +1204,11 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
         static constexpr std::string_view end_token    = "<|end|>";
         if (size_t pos = prompt.rfind(return_token); pos != std::string::npos) {
             prompt.replace(pos, return_token.length(), end_token);
+            const std::ptrdiff_t delta = (std::ptrdiff_t)end_token.length() - (std::ptrdiff_t)return_token.length();
+            for (auto & s : data.input_spans) {
+                if (s.first > pos) s.first = (size_t)((std::ptrdiff_t)s.first + delta);
+                if (s.second > pos) s.second = (size_t)((std::ptrdiff_t)s.second + delta);
+            }
         }
     }
 
@@ -1291,7 +1343,7 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
                                                          const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.prompt            = common_chat_template_direct_apply(tmpl, inputs, &data.input_spans);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, &data.prompt);
 
     if (inputs.add_generation_prompt && string_ends_with(data.prompt, "<turn|>\n")) {
@@ -1450,7 +1502,7 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
                                                                    const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.prompt            = common_chat_template_direct_apply(tmpl, inputs, &data.input_spans);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, &data.prompt);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = {
@@ -1551,7 +1603,7 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
                                                           const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.prompt            = common_chat_template_direct_apply(tmpl, inputs, &data.input_spans);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, &data.prompt);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
@@ -1687,7 +1739,7 @@ static common_chat_params common_chat_params_init_lfm2(const common_chat_templat
                                                        const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.prompt            = common_chat_template_direct_apply(tmpl, inputs, &data.input_spans);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, &data.prompt);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
@@ -1779,7 +1831,7 @@ static common_chat_params common_chat_params_init_lfm2_5(const common_chat_templ
                                                          const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.prompt            = common_chat_template_direct_apply(tmpl, inputs, &data.input_spans);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, &data.prompt);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
@@ -1863,7 +1915,7 @@ static common_chat_params common_chat_params_init_gigachat_v3(
 
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.prompt            = common_chat_template_direct_apply(tmpl, inputs, &data.input_spans);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, &data.prompt);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = false;
@@ -1941,7 +1993,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
                                                                  const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.prompt             = common_chat_template_direct_apply(tmpl, inputs, &data.input_spans);
     data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, &data.prompt);
     data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking  = true;
@@ -2029,19 +2081,38 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
                 if (!is_required && schema_info.unsatisfiable(param_schema)) {
                     continue;
                 }
-                bool is_string   = schema_info.resolves_to_string(param_schema);
+                // RADIANCE: distinguish pure string, pure non-string/unconstrained, and mixed union schemas.
+                const uint8_t types = schema_info.allowed_types(param_schema);
+                const bool can_string = (types & COMMON_SCHEMA_TYPE_STRING) != 0;
+                const bool can_non_string = (types & ~COMMON_SCHEMA_TYPE_STRING) != 0;
 
-                auto arg = p.tool_arg(
-                    p.tool_arg_open(
-                        p.literal(PARAM_START + " name=\"") +
-                        p.tool_arg_name(p.literal(param_name)) +
-                        p.literal("\" string=\"" + std::string(is_string ? "true" : "false") + "\">")) +
-                    (is_string
-                         ? p.tool_arg_string_value(p.until(PARAM_END))
-                         : p.tool_arg_json_value(p.schema(p.json(),
-                                                          "tool-" + name + "-arg-" + param_name + "-schema",
-                                                          param_schema, false))) +
-                    p.tool_arg_close(p.literal(PARAM_END)));
+                auto make_arg = [&](const char * str_flag, common_peg_parser val) {
+                    return p.tool_arg(
+                        p.tool_arg_open(
+                            p.literal(PARAM_START + " name=\"") +
+                            p.tool_arg_name(p.literal(param_name)) +
+                            p.literal(std::string("\" string=\"") + str_flag + "\">")) +
+                        val +
+                        p.tool_arg_close(p.literal(PARAM_END)));
+                };
+                auto str_val = [&]() {
+                    return p.tool_arg_string_value(p.until(PARAM_END));
+                };
+                auto json_val = [&]() {
+                    return p.tool_arg_json_value(p.schema(
+                        p.json(), "tool-" + name + "-arg-" + param_name + "-schema",
+                        param_schema, false));
+                };
+
+                common_peg_parser arg = p.choice();
+                if (can_string && !can_non_string) {
+                    arg = make_arg("true", str_val());
+                } else if (!can_string || types == COMMON_SCHEMA_TYPE_ALL) {
+                    arg = make_arg("false", json_val());
+                } else {
+                    arg |= make_arg("true", str_val());
+                    arg |= make_arg("false", json_val());
+                }
 
                 auto named_arg = p.rule("tool-" + name + "-arg-" + param_name, arg);
                 if (is_required) {
@@ -2215,10 +2286,13 @@ struct gemma4_model_turn_builder {
         if (curr.contains("content")) {
             const auto & content = curr.at("content");
             if (content.is_string()) {
-                // Try to parse the content as JSON; fall back to raw string
-                try {
-                    response = json::parse(content.get<std::string>());
-                } catch (...) {
+                // Try to parse the content as JSON (depth & value bounded); fall back to raw string
+                bool over = false, deep = false;
+                json parsed = json::parse_bounded(content.get_ref<const std::string &>(),
+                                                  1 << 20, 1024, &over, &deep);
+                if (!parsed.is_discarded() && !over && !deep) {
+                    response = std::move(parsed);
+                } else {
                     response = content;
                 }
             } else {
@@ -2368,7 +2442,17 @@ static void func_args_not_string(json & messages) {
                             continue;
                         }
                         try {
-                            json parsed = json::parse(text);
+                            bool over = false, deep = false;
+                            json parsed = json::parse_bounded(text, 1 << 20, 1024, &over, &deep);
+                            if (over) {
+                                throw std::runtime_error("tool call arguments exceed JSON value budget");
+                            }
+                            if (deep) {
+                                throw std::runtime_error("tool call arguments nest too deeply");
+                            }
+                            if (parsed.is_discarded()) {
+                                throw std::runtime_error("invalid JSON");
+                            }
                             {
                                 std::lock_guard<std::mutex> lock(cache.mu);
                                 if (cache.bytes + text.size() > 8 * 1024 * 1024 ||
@@ -2600,7 +2684,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         common_chat_params data;
         auto params_copy               = params;
         params_copy.reasoning_format   = COMMON_REASONING_FORMAT_NONE;
-        data.prompt                    = common_chat_template_direct_apply_impl(tmpl, params_copy);
+        data.prompt                    = common_chat_template_direct_apply(tmpl, params_copy, &data.input_spans);
         data.generation_prompt         = common_chat_template_generation_prompt_impl(tmpl, params);
         data.format                    = COMMON_CHAT_FORMAT_PEG_NATIVE;
         auto parser                    = build_chat_peg_parser([&data](common_chat_peg_builder &p) {

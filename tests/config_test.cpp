@@ -117,6 +117,26 @@ TEST(an_api_key_env_that_is_unset_is_refused_and_one_that_is_set_is_the_key) {
     unsetenv("RAD_TEST_KEY_ENV");
 }
 
+/* The keyless remote switch is off unless named, and it is refused beside an API key -- by flag
+ * or by environment variable, in either order -- with both names in the message. */
+TEST(keyless_remote_access_is_off_by_default_and_refused_with_an_api_key) {
+    const char* const flag = "--DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey";
+    Config c;
+    CHECK_EQ(parse({ "--model", "m.rad" }, &c), 0);
+    CHECK(!c.keyless_remote_access);
+    Config on;
+    CHECK_EQ(parse({ flag }, &on), 0);
+    CHECK(on.keyless_remote_access);
+    CHECK_EQ(parse_fresh({ flag, "--api-key", "k" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--api-key", "k", flag }), RAD_E_INVAL);
+    setenv("RAD_TEST_KEY_ENV", "s3cret", 1);
+    CHECK_EQ(parse_fresh({ flag, "--api-key-env", "RAD_TEST_KEY_ENV" }), RAD_E_INVAL);
+    unsetenv("RAD_TEST_KEY_ENV");
+    const std::string err = stderr_of([&] { parse_fresh({ flag, "--api-key", "k" }); });
+    CHECK(has(err, flag + 2));
+    CHECK(has(err, "--api-key"));
+}
+
 /* --allow-host repeats: the loopback-only routes take the set of names, and an empty one is
  * a hole cut by a typo, so it is refused like the empty key. */
 TEST(allow_host_repeats_and_refuses_the_empty_name) {
@@ -366,6 +386,7 @@ TEST(the_paths_and_names_reach_their_fields) {
     Config c;
     CHECK_EQ(parse({ "--radiance-home", "/rh",
                      "--weights-disk-tier",
+                     "--handoff-mixed-quant",
                      "--placement", "expert_tiered",
                      "--host", "0.0.0.0",
                      "--generation-config", "/g.json",
@@ -374,6 +395,7 @@ TEST(the_paths_and_names_reach_their_fields) {
                      "--override-chat-template", "/t.jinja" }, &c), RAD_OK);
     CHECK_EQ(c.radiance_home, std::string("/rh"));
     CHECK(c.weights_disk_tier);
+    CHECK(c.handoff_mixed_quant);
     CHECK_EQ(c.placement, std::string("expert_tiered"));
     CHECK_EQ(c.host, std::string("0.0.0.0"));
     CHECK_EQ(c.generation_config, std::string("/g.json"));
@@ -647,6 +669,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--model-revision", { "v1.2" } },
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
+        { "--shard-trunk", { "on" } }, { "--shard-attn", { "on" } },
         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
@@ -654,6 +677,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--long-prefill-token-threshold", { "1024" } },
         { "--prefill-room-gate", { "off" } },
         { "--preempt-wait-ms", { "5000" } },
+        { "--sched-policy", { "throughput" } },
+        { "--sched-max-wait-ms", { "120000" } },
         { "--max-num-seqs", { "4" } },
         { "--max-model-len", { "4096" } }, { "--rope-scaling", { "yarn:4" } },
         { "--gpu-memory-mib", { "16384" } }, { "--gpu-headroom-mib", { "128" } },
@@ -666,13 +691,22 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
+        { "--prefix-cache-save", { "/c.pcs" } },
+        { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
+        { "--handoff-min-tokens", { "2048" } },
+        { "--handoff-mixed-quant", {} },
+        { "--prefill-model", { "pre" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },
         { "--prefill-span-pass", { "step", "--prefill-span", "2" } },
         { "--prefill-tail-snapshot", { "off" } },
         { "--prefill-span-first", { "on" } },
         { "--prefill-span-min", { "4096", "--prefill-span", "2" } },
-        { "--checkpoint-slots", { "4" } }, { "--checkpoint-policy", { "tip-only" } },
+        { "--checkpoint-slots", { "4" } }, { "--checkpoint-dir", { "/tmp/ckpts" } },
+        { "--checkpoint-io", { "buffered" } },
+        { "--checkpoint-staging-slots", { "8" } },
+        { "--checkpoint-policy", { "tip-only" } },
+        { "--checkpoint-dtype", { "bf16" } },
         { "--prefix-resume", { "nearest" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
@@ -684,10 +718,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--draft-coupling", { "on" } }, { "--draft-verify", { "block" } },
         { "--draft-suffix", { "on" } }, { "--draft-suffix-min-match", { "5" } },
         { "--draft-suffix-max", { "6" } }, { "--draft-suffix-min-score", { "0.4" } },
-        { "--draft-head-vocab", { "81920,65536" } },
         { "--draft-depth", { "adaptive" } }, { "--draft-depth-max", { "5" } },
-        { "--draft-depth-max-greedy", { "9" } }, { "--draft-depth-min", { "2" } }, { "--draft-depth-stop", { "0.7" } }, { "--draft-depth-stop-greedy", { "0.8" } },
+        { "--draft-depth-min", { "2" } }, { "--draft-depth-stop", { "0.7" } },
         { "--draft-depth-lag", { "0" } }, { "--draft-depth-stat", { "path" } },
+        { "--draft-depth-lawless", { "4" } },
         { "--draft-depth-load", { "on", "--draft-depth", "adaptive" } },
         { "--draft-depth-load-from", { "4" } }, { "--draft-depth-load-min", { "1" } },
         { "--draft-depth-load-late", { "off" } }, { "--draft-depth-load-calib", { "static" } },
@@ -700,12 +734,16 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--control-vector", { "off" } },
+        { "--control-vector-file", { "/v/mine.gguf" } },
         { "--control-vector-slots", { "4" } },
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
+        { "--voice-dir", { "/v" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
-        { "--reasoning-effort-map", { "high=xhigh" } }, { "--thinking-token-budget", { "128" } },
+        { "--reasoning-effort-map", { "high=xhigh" } },
+        { "--reasoning-effort-budgets", { R"({"low":{"min-tokens":32,"max-tokens":256}})" } },
+        { "--thinking-token-budget", { "128" } },
         { "--typical-p", { "0.9" } }, { "--presence-penalty", { "0.5" } },
         { "--frequency-penalty", { "0.5" } }, { "--repetition-penalty", { "1.1" } },
         { "--repeat-last-n", { "64" } }, { "--dry-multiplier", { "0.8" } },
@@ -725,6 +763,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--video-min-frames", { "2" } }, { "--video-max-frames", { "8" } },
         { "--video-max-frame-tokens", { "70" } }, { "--image-tokens", { "280" } },
         { "--max-source-pixels", { "1000000" } },
+        { "--document-layers", { "text" } }, { "--document-text-order", { "stream" } },
+        { "--document-max-pages", { "10" } },
+        { "--document-max-mib", { "8" } }, { "--document-page-tokens", { "512" } },
+        { "--document-timeout", { "5" } }, { "--document-cache-mib", { "0" } },
         { "--expert-stats", { "/s/experts.json" } },
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
@@ -802,7 +844,7 @@ TEST(every_listed_option_parses_and_is_reported_as_given) {
 TEST(every_numeric_option_refuses_what_is_not_its_kind) {
     const std::vector<std::string> seconds = { "--prefix-cache-ttl", "--read-timeout",
                                                "--write-timeout", "--keep-alive-timeout",
-                                               "--retry-after" };
+                                               "--retry-after", "--document-timeout" };
     int n_int = 0, n_num = 0;
     for (const auto& [name, arg] : usage_options()) {
         const bool whole = arg == "N" ||
@@ -988,6 +1030,39 @@ TEST(control_vector_slots_imply_off_and_refuse_disabled) {
     }
 }
 
+/* The file names the vector instead of discovery: empty -- the default -- keeps the discovered
+ * one, a path turns the feature on with the default off, and an explicit `disabled` contradicts
+ * it the way it does for slots. */
+TEST(control_vector_file_names_the_vector_and_implies_off) {
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK(c.control_vector_file.empty());
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector-file", "/v/mine.gguf" }, &c), RAD_OK);
+        CHECK_EQ(c.control_vector_file, std::string("/v/mine.gguf"));
+        CHECK_EQ(c.control_vector, std::string("off"));
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector", "on", "--control-vector-file", "/v/mine.gguf" }, &c),
+                 RAD_OK);
+        CHECK_EQ(c.control_vector_file, std::string("/v/mine.gguf"));
+        CHECK_EQ(c.control_vector, std::string("on"));
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] {
+            st = parse({ "--control-vector", "disabled", "--control-vector-file", "/v/mine.gguf" }, &c);
+        });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--control-vector-file"));
+    }
+}
+
 TEST(the_wire_mode_is_one_of_two_names) {
     Config c;
     CHECK_EQ(parse({ "--tp-wire", "exact" }, &c), RAD_OK);
@@ -999,6 +1074,31 @@ TEST(the_wire_mode_is_one_of_two_names) {
     CHECK_EQ(parse({ "--tp-wire", "wht8" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--tp-wire", "" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--tp-wire", "EXACT" }, &c), RAD_E_INVAL);
+}
+
+/* Which way a replicated trunk goes is decided per machine at load, so the flag can only overrule
+ * that: auto lets the engine answer, on and off force it, and anything else stops the server
+ * rather than silently choosing. */
+TEST(the_trunk_shard_mode_is_one_of_three_names) {
+    Config c;
+    CHECK_EQ(c.shard_trunk, 0);
+    CHECK_EQ(parse({ "--shard-trunk", "on" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_trunk, 1);
+    CHECK_EQ(parse({ "--shard-trunk", "off" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_trunk, -1);
+    CHECK_EQ(parse({ "--shard-trunk", "auto" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_trunk, 0);
+    CHECK_EQ(parse({ "--shard-trunk", "1" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--shard-trunk", "" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--shard-trunk", "ON" }, &c), RAD_E_INVAL);
+    CHECK_EQ(c.shard_attn, 0);
+    CHECK_EQ(parse({ "--shard-attn", "on" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_attn, 1);
+    CHECK_EQ(parse({ "--shard-attn", "off" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_attn, -1);
+    CHECK_EQ(parse({ "--shard-attn", "auto" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_attn, 0);
+    CHECK_EQ(parse({ "--shard-attn", "1" }, &c), RAD_E_INVAL);
 }
 
 /* The row split of a prefill's attention is not bit-identical to the head split, so heads is
@@ -1058,6 +1158,28 @@ TEST(the_state_cache_dtype_is_f32_or_f16) {
     CHECK_EQ(parse({ "--state-cache-dtype" }, &c), RAD_E_INVAL);
 }
 
+/* --checkpoint-dtype: f32 by default (snapshots stored as the state is, bit for bit), or one of
+ * the two 16-bit forms; anything else is refused by name rather than read as the default. */
+TEST(the_checkpoint_dtype_is_f32_bf16_or_f16) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.checkpoint_dtype, std::string("f32"));
+    for (const char* v : { "f32", "bf16", "f16" }) {
+        Config c;
+        CHECK_EQ(parse({ "--checkpoint-dtype", v }, &c), RAD_OK);
+        CHECK_EQ(c.checkpoint_dtype, std::string(v));
+    }
+    for (const char* bad : { "fp16", "BF16", "f8", "i8", "" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--checkpoint-dtype", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(log.find("--checkpoint-dtype takes f32, bf16 or f16") != std::string::npos);
+    }
+    Config c;
+    CHECK_EQ(parse({ "--checkpoint-dtype" }, &c), RAD_E_INVAL);
+}
+
 TEST(the_kv_cache_dtype_is_one_of_five_names) {
     Config c;
     CHECK_EQ(parse({ "--kv-cache-dtype", "bf16" }, &c), RAD_OK);
@@ -1078,18 +1200,30 @@ TEST(the_kv_cache_dtype_is_one_of_five_names) {
     }
     CHECK_EQ(parse({ "--kv-cache-dtype", "i8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
+    /* The rotated caches parse and reach RadBuildCtx::kv_dtype; a plugin that does not ask for
+     * them refuses them at declare (arch/common/rad_arch.h, tests/arch_test.cpp). */
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i6r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i4r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
     /* Five values only: an "auto" resolving to bf16 would be a second name for the default, and
      * each value should be unambiguous in a log. The packed caches are refused by name, with the
      * cache that serves in their place. */
     CHECK_EQ(parse({ "--kv-cache-dtype", "auto" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kv-cache-dtype", "fp16" }, &c), RAD_E_INVAL);
+    for (const char* bad : { "i4", "i6", "i5r" }) {
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", bad }, &c); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(err.find("bf16, i8, i6r, i4r or fp8") != std::string::npos);
+    }
     for (const char* gone : { "fp8_v4", "k6_v4" }) {
         int rc = RAD_OK;
         const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", gone }, &c); });
         CHECK_EQ(rc, RAD_E_INVAL);
         CHECK(err.find("i8 is the 8-bit cache") != std::string::npos);
     }
-    CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
+    CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
 
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
@@ -1231,12 +1365,12 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(c.draft_depth_lag, 1);
     CHECK_EQ(c.draft_depth_stat, 0);
     CHECK(c.draft_depth_stop == 0.85);
-    CHECK(c.draft_depth_stop_greedy == 0.75);
-    CHECK_EQ(c.draft_depth_max_greedy, 0);
+    CHECK_EQ(c.draft_depth_lawless, 0);
     CHECK(!c.draft_coupling);
     Config a;
     CHECK_EQ(parse({ "--draft-depth", "adaptive", "--draft-depth-max", "6", "--draft-depth-stop", "0.6",
-                     "--draft-depth-lag", "0", "--draft-depth-stat", "path", "--draft-depth-min", "2" }, &a),
+                     "--draft-depth-lag", "0", "--draft-depth-stat", "path", "--draft-depth-min", "2",
+                     "--draft-depth-lawless", "4" }, &a),
              RAD_OK);
     CHECK(a.draft_depth_adaptive);
     CHECK(a.draft_coupling);
@@ -1245,21 +1379,16 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(a.draft_depth_lag, 0);
     CHECK_EQ(a.draft_depth_stat, 1);
     CHECK(a.draft_depth_stop == 0.6);
+    CHECK_EQ(a.draft_depth_lawless, 4);
     CHECK_EQ(parse({ "--draft-depth", "fixed" }, &a), RAD_OK);
     CHECK(!a.draft_depth_adaptive);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "traversal" }), RAD_OK);
     for (const char* bad : { "on", "auto", "" }) CHECK_EQ(parse_fresh({ "--draft-depth", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth" }), RAD_E_INVAL);
     for (const char* bad : { "-0.1", "1.5", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-stop", bad }), RAD_E_INVAL);
-    for (const char* bad : { "-0.1", "1.5", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-stop-greedy", bad }), RAD_E_INVAL);
-    Config g{};
-    CHECK_EQ(parse({ "--draft-depth-stop-greedy", "0.8" }, &g), RAD_OK);
-    CHECK(g.draft_depth_stop_greedy == 0.8);
-    CHECK_EQ(parse({ "--draft-depth-max-greedy", "9" }, &g), RAD_OK);
-    CHECK_EQ(g.draft_depth_max_greedy, 9);
-    CHECK_EQ(parse_fresh({ "--draft-depth-max-greedy", "17" }), RAD_E_INVAL);
     for (const char* bad : { "2", "-1" }) CHECK_EQ(parse_fresh({ "--draft-depth-lag", bad }), RAD_E_INVAL);
     for (const char* bad : { "17", "-1" }) CHECK_EQ(parse_fresh({ "--draft-depth-max", bad }), RAD_E_INVAL);
+    for (const char* bad : { "-1", "16", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-lawless", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-min", "0" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-stat", "mean" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-coupling", "off" }), RAD_E_INVAL);
@@ -1300,9 +1429,10 @@ TEST(draft_depth_load_parses_and_needs_the_adaptive_chain) {
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-depth-load", "on", "--draft-depth-stat", "path" }),
              RAD_E_INVAL);
     /* the knobs alone change nothing and are taken */
+    CHECK_EQ(parse_fresh({ "--draft-depth-load-from", "1" }), RAD_OK);
     CHECK_EQ(parse_fresh({ "--draft-depth-load-from", "8" }), RAD_OK);
     for (const char* bad : { "auto", "1", "" }) CHECK_EQ(parse_fresh({ "--draft-depth-load", bad }), RAD_E_INVAL);
-    for (const char* bad : { "1", "65", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-from", bad }), RAD_E_INVAL);
+    for (const char* bad : { "0", "65", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-from", bad }), RAD_E_INVAL);
     for (const char* bad : { "0", "17" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-min", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-load-calib", "auto" }), RAD_E_INVAL);
     for (const char* bad : { "a", "1,", "1;2", "-1", "0", "1,2,3,4,5,6,7,8,9" })
@@ -1467,6 +1597,77 @@ TEST(the_checkpoint_slots_are_auto_or_a_count) {
         if (st != RAD_E_INVAL) std::fprintf(stderr, "    '%s' was not refused\n", bad);
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--checkpoint-slots"));
+    }
+}
+
+TEST(the_checkpoint_dir_flag_is_empty_by_default_and_parses_a_path) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.checkpoint_dir.empty());
+    auto row = [](const Config& c) {
+        for (const diag::ConfigRow& r : diag::config_rows(c))
+            if (r.flag == "--checkpoint-dir") return r;
+        return diag::ConfigRow{};
+    };
+    CHECK_EQ(row(d).source, std::string("default"));
+    CHECK(has(row(d).value, "pinned host RAM"));
+
+    Config c;
+    CHECK_EQ(parse({ "--checkpoint-dir", "/mnt/nvme/ckpts" }, &c), RAD_OK);
+    CHECK_EQ(c.checkpoint_dir, std::string("/mnt/nvme/ckpts"));
+    CHECK_EQ(row(c).value, std::string("/mnt/nvme/ckpts"));
+    CHECK_EQ(row(c).source, std::string("command line"));
+
+    Config bad;
+    int st = RAD_OK;
+    const std::string log = stderr_of([&] { st = parse({ "--checkpoint-dir" }, &bad); });
+    CHECK_EQ(st, (int)RAD_E_INVAL);
+    CHECK(has(log, "--checkpoint-dir"));
+}
+
+TEST(the_checkpoint_io_flag_accepts_direct_or_buffered_and_refuses_others) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.checkpoint_io, std::string("direct"));
+    auto row = [](const Config& c) {
+        for (const diag::ConfigRow& r : diag::config_rows(c))
+            if (r.flag == "--checkpoint-io") return r;
+        return diag::ConfigRow{};
+    };
+    CHECK_EQ(row(d).value, std::string("direct"));
+    CHECK_EQ(row(d).source, std::string("default"));
+
+    for (const char* ok : { "direct", "buffered" }) {
+        Config c;
+        CHECK_EQ(parse({ "--checkpoint-io", ok }, &c), RAD_OK);
+        CHECK_EQ(c.checkpoint_io, std::string(ok));
+        CHECK_EQ(row(c).value, std::string(ok));
+        CHECK_EQ(row(c).source, std::string("command line"));
+    }
+    for (const char* bad : { "mmap", "DIRECT", "Buffered", "" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--checkpoint-io", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--checkpoint-io"));
+    }
+}
+
+TEST(the_checkpoint_staging_slots_flag_bounds_the_ring_depth) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.checkpoint_staging_slots, 2);
+
+    Config ok;
+    CHECK_EQ(parse({ "--checkpoint-staging-slots", "8" }, &ok), RAD_OK);
+    CHECK_EQ(ok.checkpoint_staging_slots, 8);
+
+    for (const char* bad : { "0", "1", "33" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--checkpoint-staging-slots", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--checkpoint-staging-slots"));
     }
 }
 
@@ -1701,6 +1902,24 @@ TEST(a_template_variable_the_server_owns_or_cannot_read_is_refused) {
                            "--chat-template-kwargs", R"({"custom": 1})" }), RAD_OK);
 }
 
+TEST(reasoning_effort_budgets_parse_ranges_and_refuse_invalid_objects) {
+    Config c;
+    CHECK_EQ(parse({ "--reasoning-effort-budgets",
+                     R"({"low":{"min-tokens":32,"max-tokens":256},"high":{"min-tokens":128}})" },
+                   &c), RAD_OK);
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").min_tokens, 32);
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").max_tokens, 256);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").min_tokens, 128);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").max_tokens, -1);
+
+    for (const char* bad : {
+             R"([])", R"({"low":1})", R"({"low":{"minimum":1}})",
+             R"({"low":{"min-tokens":-1}})", R"({"low":{"max-tokens":-2}})",
+             R"({"low":{"max-tokens":18446744073709551615}})",
+             R"({"low":{"min-tokens":9,"max-tokens":8}})" })
+        CHECK_EQ(parse_fresh({ "--reasoning-effort-budgets", bad }), RAD_E_INVAL);
+}
+
 TEST(the_transport_flags_reach_their_fields_and_hold_their_floors) {
     Config c;
     CHECK_EQ(parse({ "--http-threads", "16", "--read-timeout", "10", "--write-timeout", "120",
@@ -1755,10 +1974,9 @@ TEST(the_media_flags_reach_their_fields_and_refuse_an_empty_band) {
 
 /* --draft-model (familiar from vLLM) is refused by name; accepting it and serving the container's
  * own drafter, or none, would silently differ from what was asked. */
-TEST(draft_model_sets_sidecar_path_and_requires_arg) {
+TEST(draft_model_is_refused_by_name_rather_than_ignored) {
     Config c;
-    CHECK_EQ(parse({ "--draft-model", "/d.rad" }, &c), RAD_OK);
-    CHECK_EQ(c.draft_model, std::string("/d.rad"));
+    CHECK_EQ(parse({ "--draft-model", "/d.rad" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--draft-model" }, &c), RAD_E_INVAL);
 }
 
@@ -1974,7 +2192,8 @@ TEST(usage_names_every_flag_it_documents) {
                            "--chat-template-kwargs", "--reasoning-format", "--max-n",
                            "--max-queued-requests", "--max-stop-strings", "--http-threads",
                            "--max-body-mib", "--no-cors", "--image-max-pixels", "--video-fps",
-                           "--max-source-pixels", "--download-dir" })
+                           "--max-source-pixels", "--download-dir",
+                           "--DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey" })
         CHECK(has(text, f));
     CHECK(has(text, std::string("Default ") + draft_window_name(kDraftWindowDefault)));
     /* top_k 0 is the sampler's candidate width, not the whole vocabulary or "off". */
@@ -2032,6 +2251,15 @@ TEST(cross_flag_contradictions_for_cvec_lora_calib_and_empty_api_key_env) {
     Config c;
     CHECK_EQ(parse({ "--api-key-env", "RAD_TEST_EMPTY_API_KEY" }, &c), RAD_E_INVAL);
     unsetenv("RAD_TEST_EMPTY_API_KEY");
+}
+
+TEST(autodiagnose_flag_and_mutual_exclusion) {
+    Config c;
+    CHECK_EQ(parse({ "--autodiagnose" }, &c), RAD_OK);
+    CHECK(c.autodiagnose_mode());
+    CHECK_EQ(parse_fresh({ "--autodiagnose", "--diagnose", "/tmp/d" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--autodiagnose", "--debug-graph" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

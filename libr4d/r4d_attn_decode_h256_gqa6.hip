@@ -284,21 +284,13 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                                                    : ctx - 1);
     // A tree verify's row (TREE): a bit per row of the block for itself and each ancestor, and
     // its depth, from which its window is measured. Parents precede children, so the walk ends.
-    int tbase = ctx - qlen;
+    const int tbase = ctx - qlen;
     uint64_t tmask = 0;
     int tdep = 0;
     bool trow = false;
     if (TREE && a.spec_parent && qrow < 64) {
         int pj = s_tpar[qrow];
-        if (pj < -2) {
-            /* Incremental MTP tree round: bit 31 set, bits 21..16 = prev draft slots before
-             * ctx - qlen, bits 15..0 = ancestor bitmask within [ctx - qlen - prev .. ctx - 1]. */
-            const int prev = (int)(((uint32_t)pj >> 16) & 0x3Fu);
-            tbase = ctx - qlen - prev;
-            trow  = true;
-            tmask = (uint64_t)((uint32_t)pj & 0xFFFFu) | (1ull << (prev + qrow));
-            tdep  = __popcll(tmask) - 1;
-        } else if (pj != -2) {
+        if (pj != -2) {
             trow  = true;
             tmask = 1ull << qrow;
             for (int at = qrow; pj >= 0 && pj < at; ) {
@@ -320,7 +312,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     for (int t = 0; t < NKS; ++t) acc[t] = (v8f){0,0,0,0,0,0,0,0};
 
     const int vg = lane >> 3, vj = lane & 7;
-    uint4 vreg[GPREV ? VREGS : 1];
+    uint4 vreg[VREGS];
 
     // ---- fp8_v4 / k6_v4: V's int4 codes into sV16 ([dim][key]) as the prefill kernel stages them
     // (r4d_attn_prefill_h256_gqa6.hip: a key pair's 8 dims a thread, two code words and the pair's
@@ -438,7 +430,6 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     };
 
     auto fetchV = [&](int k0, const int* blks) {
-        if constexpr (!GPREV) return;
         #pragma unroll
         for (int r = 0; r < VREGS; ++r) {
             const int idx = warp + r * NWARPS;
@@ -460,7 +451,6 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     };
 
     auto storeV = [&]() {
-        if constexpr (!GPREV) return;
         #pragma unroll
         for (int r = 0; r < VREGS; ++r) {
             const int idx = warp + r * NWARPS;
@@ -495,68 +485,6 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
         }
     };
 
-    // When GPREV == 0 (e.g. NWARPS 1-4 on bf16 h256 where VREGS=4..16), holding all VREGS uint4s
-    // live beside acc[16] and qf[16] spills up to 48 VGPRs per thread to private scratch. Stream
-    // V loads and LDS stores in 2-uint4 batches (8 VGPRs) to eliminate scratch traffic cleanly.
-    auto streamV = [&](int k0, const int* blks) {
-        constexpr int DG = HEAD_DIM / (KVP ? 32 : 64);
-        constexpr int BS_V = (VREGS >= 2) ? 2 : 1;
-        #pragma unroll 1
-        for (int r0 = 0; r0 < VREGS; r0 += BS_V) {
-            uint4 vv[BS_V];
-            #pragma unroll
-            for (int j = 0; j < BS_V; ++j) {
-                const int r = r0 + j;
-                const int idx = warp + r * NWARPS;
-                if (r < VREGS && (NTR % NWARPS == 0 || idx < NTR)) {
-                    const int kg = idx / DG, dg = idx - kg * DG;
-                    int kk = min(k0 + kg * 8 + vj, ctx - 1);
-                    if (WIN && kk < wlo0) kk = wlo0;
-                    const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
-                    const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
-                    const size_t o = (size_t)blk * a.kv_block_stride
-                                   + (size_t)kvc * a.kv_head_stride
-                                   + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
-                    const void* ptr = KVP ? (const void*)((const uint16_t*)a.kv + o)
-                                          : (const void*)((const uint8_t*)a.kv + o);
-                    vv[j] = __builtin_bit_cast(uint4, load_tr_b128(ptr));
-                }
-            }
-            #pragma unroll
-            for (int j = 0; j < BS_V; ++j) {
-                const int r = r0 + j;
-                const int idx = warp + r * NWARPS;
-                if (r < VREGS && (NTR % NWARPS == 0 || idx < NTR)) {
-                    const int kg = idx / DG, dg = idx - kg * DG;
-                    const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
-                    const uint4 v = vv[j];
-                    if (KVP) {
-                        uint16_t* dst = &sV16[(d0 + vj) * VSTR + kg * 8];
-                        *(uint2*)(dst)     = make_uint2(D::from_bf16w(v.x), D::from_bf16w(v.y));
-                        *(uint2*)(dst + 4) = make_uint2(D::from_bf16w(v.z), D::from_bf16w(v.w));
-                    } else if (V8) {
-                        const uint32_t lo0 = byte_gather(v.x, v.y, 0), lo1 = byte_gather(v.z, v.w, 0);
-                        const uint32_t hi0 = byte_gather(v.x, v.y, 1), hi1 = byte_gather(v.z, v.w, 1);
-                        *(uint2*)&sV8[(d0 + 2 * vj)     * VSTR8 + kg * 8] = make_uint2(lo0, lo1);
-                        *(uint2*)&sV8[(d0 + 2 * vj + 1) * VSTR8 + kg * 8] = make_uint2(hi0, hi1);
-                    } else {
-                        const uint32_t lo0 = byte_gather(v.x, v.y, 0), lo1 = byte_gather(v.z, v.w, 0);
-                        const uint32_t hi0 = byte_gather(v.x, v.y, 1), hi1 = byte_gather(v.z, v.w, 1);
-                        uint32_t wl[4], wh[4];
-                        fp8x8_to_16x4w<D>(make_uint2(lo0, lo1), wl);
-                        fp8x8_to_16x4w<D>(make_uint2(hi0, hi1), wh);
-                        uint16_t* a0 = &sV16[(d0 + 2 * vj)     * VSTR + kg * 8];
-                        uint16_t* a1 = &sV16[(d0 + 2 * vj + 1) * VSTR + kg * 8];
-                        *(uint2*)(a0)     = make_uint2(wl[0], wl[1]);
-                        *(uint2*)(a0 + 4) = make_uint2(wl[2], wl[3]);
-                        *(uint2*)(a1)     = make_uint2(wh[0], wh[1]);
-                        *(uint2*)(a1 + 4) = make_uint2(wh[2], wh[3]);
-                    }
-                }
-            }
-        }
-    };
-
     // A tile's NB entries are read whole, and a multi-block tile can run past the sequence's last
     // block (on the last row, past the end of the table). Keys are clamped to ctx - 1, so entries
     // past lastb are never used; only tiles reaching past lastb take the clamped load, and the
@@ -573,7 +501,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     };
     int blk[NB];
     if (BTS) load_bt(t_lo * NB, blk);
-    if constexpr (GPREV) fetchV(t_lo * TILE, blk);
+    if (GPREV) fetchV(t_lo * TILE, blk);
 
     for (int ti = t_lo; ti < t_hi; ++ti) {
         const int k0 = ti * TILE;
@@ -606,10 +534,9 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             }
         }
         if constexpr (V4) { fetchV4(k0, blk); storeV4(); }
-        else if constexpr (GPREV) { storeV(); }
-        else { streamV(k0, blk); }
+        else { if (!GPREV) fetchV(k0, blk); storeV(); }
         if (LDSB) lds_barrier(); else __syncthreads();
-        if constexpr (GPREV) { if (ti + 1 < t_hi) fetchV(k0 + TILE, blkn); }
+        if (GPREV && ti + 1 < t_hi) fetchV(k0 + TILE, blkn);
 
         #pragma unroll 1
         for (int mt = 0; mt < MT; ++mt) {
@@ -900,7 +827,8 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
     const int job  = blockIdx.x * JPB + (int)(threadIdx.x >> 5);
     if (job >= r4d_q_total(a) * a.q_heads) return;
     const int tok = job / a.q_heads;
-    if (SPAN && a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
+    (void)SPAN;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r4d_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
     uint16_t* outp = (uint16_t*)a.out + (size_t)job * HEAD_DIM + lane * DPL;
@@ -1104,7 +1032,8 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
     __shared__ float red[HEAD_DIM];
     const int job = blockIdx.x, d = threadIdx.x;
     const int tok = job / a.q_heads;
-    if (SPAN && a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
+    (void)SPAN;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r4d_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
 
@@ -1128,15 +1057,15 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
                 #pragma unroll
                 for (int hs = 32; hs < kGqGroup; hs <<= 1) {
                     red[d] = v;
-                    lds_barrier();
+                    __syncthreads();
                     const float o = red[d ^ hs];
                     v = __int_as_float(__float_as_int(v) ^ ((d & hs) ? 0x80000000u : 0u)) + o;
-                    lds_barrier();
+                    __syncthreads();
                 }
             }
             const float m = r4d_wave_max(fabsf(v));
             if ((d & 31) == 0) red[d / 32] = m;
-            lds_barrier();
+            __syncthreads();
             const int g0 = (d / kGqGroup) * WPG;
             float gm = red[g0];
             #pragma unroll
@@ -1174,12 +1103,12 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
 
     float gmax = -INFINITY;
     for (int s = d; s < u; s += HEAD_DIM) gmax = fmaxf(gmax, sm[base + s]);
-    red[d] = gmax; lds_barrier();
+    red[d] = gmax; __syncthreads();
     for (int off = HEAD_DIM / 2; off; off >>= 1) {
         if (d < off) red[d] = fmaxf(red[d], red[d + off]);
-        lds_barrier();
+        __syncthreads();
     }
-    gmax = red[0]; lds_barrier();
+    gmax = red[0]; __syncthreads();
 
     float tot = 0.0f;
     for (int s = d; s < u; s += HEAD_DIM) {
@@ -1188,12 +1117,12 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
         if (PF16) { w *= sl[base + s]; sw[s] = w; tot += w; }
         else      { sw[s] = w;         tot += w * sl[base + s]; }
     }
-    red[d] = tot; lds_barrier();
+    red[d] = tot; __syncthreads();
     for (int off = HEAD_DIM / 2; off; off >>= 1) {
         if (d < off) red[d] += red[d + off];
-        lds_barrier();
+        __syncthreads();
     }
-    tot = red[0]; lds_barrier();
+    tot = red[0]; __syncthreads();
 
     float ch[CHAINS];
     #pragma unroll
@@ -1234,7 +1163,7 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
          * to it behind every read. */
         constexpr int VPL = HEAD_DIM / 32;
         red[d] = x;
-        lds_barrier();
+        __syncthreads();
         if (d < 32) {
             float v[VPL];
             #pragma unroll
@@ -1243,9 +1172,9 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
             #pragma unroll
             for (int j = 0; j < VPL; ++j) red[d * VPL + j] = v[j];
         }
-        lds_barrier();
+        __syncthreads();
         x = red[d];
-        lds_barrier();
+        __syncthreads();
     }
     finish(f32_to_bf16(x));
 }

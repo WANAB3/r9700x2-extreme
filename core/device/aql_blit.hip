@@ -15,6 +15,7 @@
 
 #include "aql.h"
 #include "chain_kernel.h"
+#include "cvt.h"
 #include "device.h"
 
 namespace {
@@ -42,7 +43,7 @@ __global__ __launch_bounds__(kThreads) void aql_copy16(const u32x4* __restrict__
  * barrier on either side. */
 __global__ __launch_bounds__(kThreads) void r4dchain_copy16(const u32x4* __restrict__ src,
                                                             u32x4* __restrict__ dst, uint64_t n) {
-    rad_chain_wait();
+    rad_chain_wait_vec();
     const uint64_t stride = (uint64_t)gridDim.x * kThreads;
     uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x;
     for (; i + 3 * stride < n; i += 4 * stride) {
@@ -96,138 +97,6 @@ __global__ __launch_bounds__(kLinkThreads) void aql_copy_link(const u32x4* __res
         const uint64_t j = i + (uint64_t)k * kLinkThreads;
         if (j < n) dst[j] = v[k];
     }
-}
-
-__global__ __launch_bounds__(kLinkThreads) void r4dchain_copy_link(const u32x4* __restrict__ src,
-                                                                   u32x4* __restrict__ dst, uint64_t n) {
-    rad_chain_wait();
-    for (uint64_t i = threadIdx.x; i < n; i += kLinkThreads) dst[i] = src[i];
-    rad_chain_done();
-}
-
-/* Chained small H2D / D2H link copies using gfx12 SCOPE_SYS relaxed loads/stores: bypasses GPU
- * L0/L1/L2 directly to coherent pinned host RAM over PCIe without AQL system-scope acquire/release
- * barriers (which would invalidate or write back the 64 MiB MALL). */
-__global__ __launch_bounds__(kLinkThreads) void r4dchain_copy_link_h2d8(const uint64_t* __restrict__ src,
-                                                                        uint64_t* __restrict__ dst,
-                                                                        uint64_t n8) {
-    rad_chain_wait();
-    uint64_t i = threadIdx.x;
-    for (; i + 3ull * kLinkThreads < n8; i += 4ull * kLinkThreads) {
-        const uint64_t a = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        const uint64_t b = __hip_atomic_load(src + i + kLinkThreads, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        const uint64_t c = __hip_atomic_load(src + i + 2ull * kLinkThreads, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        const uint64_t d = __hip_atomic_load(src + i + 3ull * kLinkThreads, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        dst[i] = a; dst[i + kLinkThreads] = b;
-        dst[i + 2ull * kLinkThreads] = c; dst[i + 3ull * kLinkThreads] = d;
-    }
-    for (; i < n8; i += kLinkThreads)
-        dst[i] = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    rad_chain_done();
-}
-
-__global__ __launch_bounds__(kLinkThreads) void r4dchain_copy_link_h2d4(const uint32_t* __restrict__ src,
-                                                                        uint32_t* __restrict__ dst,
-                                                                        uint64_t n4) {
-    rad_chain_wait();
-    for (uint64_t i = threadIdx.x; i < n4; i += kLinkThreads)
-        dst[i] = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    rad_chain_done();
-}
-
-__global__ __launch_bounds__(kLinkThreads) void r4dchain_copy_link_d2h8(const uint64_t* __restrict__ src,
-                                                                        uint64_t* __restrict__ dst,
-                                                                        uint64_t n8) {
-    rad_chain_wait();
-    uint64_t i = threadIdx.x;
-    for (; i + 3ull * kLinkThreads < n8; i += 4ull * kLinkThreads) {
-        const uint64_t a = src[i], b = src[i + kLinkThreads],
-                       c = src[i + 2ull * kLinkThreads], d = src[i + 3ull * kLinkThreads];
-        __hip_atomic_store(dst + i, a, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(dst + i + kLinkThreads, b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(dst + i + 2ull * kLinkThreads, c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(dst + i + 3ull * kLinkThreads, d, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-    for (; i < n8; i += kLinkThreads) {
-        const uint64_t v = src[i];
-        __hip_atomic_store(dst + i, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-    asm volatile("s_wait_storecnt 0" ::: "memory");
-#else
-    __threadfence_system();
-#endif
-    rad_chain_done();
-}
-
-__global__ __launch_bounds__(kLinkThreads) void r4dchain_copy_link_d2h4(const uint32_t* __restrict__ src,
-                                                                        uint32_t* __restrict__ dst,
-                                                                        uint64_t n4) {
-    rad_chain_wait();
-    uint64_t i = threadIdx.x;
-    for (; i + 3ull * kLinkThreads < n4; i += 4ull * kLinkThreads) {
-        const uint32_t a = src[i], b = src[i + kLinkThreads],
-                       c = src[i + 2ull * kLinkThreads], d = src[i + 3ull * kLinkThreads];
-        __hip_atomic_store(dst + i, a, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(dst + i + kLinkThreads, b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(dst + i + 2ull * kLinkThreads, c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(dst + i + 3ull * kLinkThreads, d, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-    for (; i < n4; i += kLinkThreads) {
-        const uint32_t v = src[i];
-        __hip_atomic_store(dst + i, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-    asm volatile("s_wait_storecnt 0" ::: "memory");
-#else
-    __threadfence_system();
-#endif
-    rad_chain_done();
-}
-
-__global__ __launch_bounds__(kLinkThreads) void r4dchain_copy2d_d2h8(const uint64_t* __restrict__ src,
-                                                                     uint64_t* __restrict__ dst,
-                                                                     uint64_t spitch8, uint64_t dpitch8,
-                                                                     uint64_t w8, uint64_t height) {
-    rad_chain_wait();
-    const uint32_t w32 = (uint32_t)w8;
-    const uint32_t tot = w32 * (uint32_t)height;
-    uint32_t idx = threadIdx.x;
-    for (; idx + 3u * kLinkThreads < tot; idx += 4u * kLinkThreads) {
-        const uint32_t i0 = idx, i1 = idx + kLinkThreads,
-                       i2 = idx + 2u * kLinkThreads, i3 = idx + 3u * kLinkThreads;
-        const uint32_t r0 = i0 / w32, c0 = i0 - r0 * w32;
-        const uint32_t r1 = i1 / w32, c1 = i1 - r1 * w32;
-        const uint32_t r2 = i2 / w32, c2 = i2 - r2 * w32;
-        const uint32_t r3 = i3 / w32, c3 = i3 - r3 * w32;
-        const uint64_t v0 = src[(uint64_t)r0 * spitch8 + c0];
-        const uint64_t v1 = src[(uint64_t)r1 * spitch8 + c1];
-        const uint64_t v2 = src[(uint64_t)r2 * spitch8 + c2];
-        const uint64_t v3 = src[(uint64_t)r3 * spitch8 + c3];
-        __hip_atomic_store(dst + (uint64_t)r0 * dpitch8 + c0, v0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(dst + (uint64_t)r1 * dpitch8 + c1, v1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(dst + (uint64_t)r2 * dpitch8 + c2, v2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(dst + (uint64_t)r3 * dpitch8 + c3, v3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-    for (; idx < tot; idx += kLinkThreads) {
-        const uint32_t r = idx / w32, c = idx - r * w32;
-        const uint64_t v = src[(uint64_t)r * spitch8 + c];
-        __hip_atomic_store(dst + (uint64_t)r * dpitch8 + c, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-    asm volatile("s_wait_storecnt 0" ::: "memory");
-#else
-    __threadfence_system();
-#endif
-    rad_chain_done();
-}
-
-__global__ __launch_bounds__(kThreads) void r4dchain_copy1(const unsigned char* __restrict__ src,
-                                                           unsigned char* __restrict__ dst, uint64_t n) {
-    rad_chain_wait();
-    const uint64_t stride = (uint64_t)gridDim.x * kThreads;
-    for (uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += stride) dst[i] = src[i];
-    rad_chain_done();
 }
 
 __global__ __launch_bounds__(kThreads) void aql_copy1(const unsigned char* __restrict__ src,
@@ -304,113 +173,6 @@ __global__ __launch_bounds__(kThreads) void aql_copy_ranges(const u32x4* __restr
     }
 }
 
-__global__ __launch_bounds__(kThreads) void r4dchain_copy_ranges(const u32x4* __restrict__ src16,
-                                                                 u32x4* __restrict__ dst16, uint64_t n16,
-                                                                 unsigned prefix_blocks,
-                                                                 const RadCopyRange* __restrict__ r) {
-    rad_chain_wait();
-    if (blockIdx.x < prefix_blocks) {
-        const uint64_t stride = (uint64_t)prefix_blocks * kThreads;
-        uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x;
-        for (; i + 3 * stride < n16; i += 4 * stride) {
-            const u32x4 a = src16[i], b = src16[i + stride], c = src16[i + 2 * stride],
-                        d = src16[i + 3 * stride];
-            dst16[i] = a; dst16[i + stride] = b; dst16[i + 2 * stride] = c; dst16[i + 3 * stride] = d;
-        }
-        for (; i < n16; i += stride) dst16[i] = src16[i];
-        rad_chain_done();
-        return;
-    }
-    const RadCopyRange g = r[blockIdx.x - prefix_blocks];
-    const unsigned* s4 = (const unsigned*)((const char*)src16 + g.src);
-    unsigned* d4 = (unsigned*)((char*)dst16 + g.dst);
-    const int64_t n = g.bytes / 4;
-    for (int64_t base = 0; base < n; base += (int64_t)kThreads * kRangeWords) {
-        unsigned v[kRangeWords];
-#pragma unroll
-        for (int k = 0; k < kRangeWords; ++k) {
-            const int64_t w = base + (int64_t)k * kThreads + threadIdx.x;
-            v[k] = s4[w < n ? w : n - 1];
-        }
-#pragma unroll
-        for (int k = 0; k < kRangeWords; ++k) {
-            const int64_t w = base + (int64_t)k * kThreads + threadIdx.x;
-            if (w < n) d4[w] = v[k];
-        }
-    }
-    rad_chain_done();
-}
-
-/* Single-workgroup chained small H2D ranged copy (decode & MTP step batch uploads):
- * copies prefix (<= 32 KiB) + up to 64 ranges directly from coherent pinned host RAM using
- * SCOPE_SYS loads without invalidating GPU L2/MALL. */
-__global__ __launch_bounds__(kLinkThreads) void r4dchain_copy_ranges_h2d_small(
-    const u32x4* __restrict__ src16, u32x4* __restrict__ dst16, uint64_t n16,
-    const RadCopyRange* __restrict__ r, int n_rng) {
-    rad_chain_wait();
-    __shared__ uint64_t sr[64 * 3];
-    if (n_rng > 0) {
-        const int nq = n_rng * 3;
-        for (int q = (int)threadIdx.x; q < nq; q += kLinkThreads)
-            sr[q] = __hip_atomic_load(((const uint64_t*)r) + q,
-                                      __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-    const uint64_t n8 = n16 * 2;
-    const uint64_t* s8 = (const uint64_t*)src16;
-    uint64_t* d8 = (uint64_t*)dst16;
-    uint64_t i = threadIdx.x;
-    for (; i + 3ull * kLinkThreads < n8; i += 4ull * kLinkThreads) {
-        const uint64_t a = __hip_atomic_load(s8 + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        const uint64_t b = __hip_atomic_load(s8 + i + kLinkThreads, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        const uint64_t c = __hip_atomic_load(s8 + i + 2ull * kLinkThreads, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        const uint64_t d = __hip_atomic_load(s8 + i + 3ull * kLinkThreads, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        d8[i] = a; d8[i + kLinkThreads] = b;
-        d8[i + 2ull * kLinkThreads] = c; d8[i + 3ull * kLinkThreads] = d;
-    }
-    for (; i < n8; i += kLinkThreads)
-        d8[i] = __hip_atomic_load(s8 + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    if (n_rng > 0) {
-        __syncthreads();
-        const int lane4 = (int)(threadIdx.x & 3);
-        for (int ri_fast = (int)(threadIdx.x >> 2); ri_fast < n_rng; ri_fast += (kLinkThreads >> 2)) {
-            const uint64_t nw = sr[ri_fast * 3 + 2] >> 2;
-            if (nw <= 4 && (uint64_t)lane4 < nw) {
-                const unsigned* s4 = (const unsigned*)((const char*)src16 + sr[ri_fast * 3 + 0]);
-                unsigned* d4 = (unsigned*)((char*)dst16 + sr[ri_fast * 3 + 1]);
-                d4[lane4] = __hip_atomic_load(s4 + lane4, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-            }
-        }
-        /* Copy medium ranges (5..32 words, e.g. B=2..8 live token arrays) 4-way parallel across waves. */
-        const int lane32 = (int)(threadIdx.x & 31);
-        for (int ri_med = (int)(threadIdx.x >> 5); ri_med < n_rng; ri_med += (kLinkThreads >> 5)) {
-            const uint64_t nw = sr[ri_med * 3 + 2] >> 2;
-            if (nw > 4 && nw <= 32 && (uint64_t)lane32 < nw) {
-                const unsigned* s4 = (const unsigned*)((const char*)src16 + sr[ri_med * 3 + 0]);
-                unsigned* d4 = (unsigned*)((char*)dst16 + sr[ri_med * 3 + 1]);
-                d4[lane32] = __hip_atomic_load(s4 + lane32, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-            }
-        }
-        for (int ri = 0; ri < n_rng; ++ri) {
-            const uint64_t nw = sr[ri * 3 + 2] >> 2;
-            if (nw <= 32) continue;
-            const unsigned* s4 = (const unsigned*)((const char*)src16 + sr[ri * 3 + 0]);
-            unsigned* d4 = (unsigned*)((char*)dst16 + sr[ri * 3 + 1]);
-            uint64_t w = threadIdx.x;
-            for (; w + 3ull * kLinkThreads < nw; w += 4ull * kLinkThreads) {
-                const unsigned a = __hip_atomic_load(s4 + w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                const unsigned b = __hip_atomic_load(s4 + w + kLinkThreads, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                const unsigned c = __hip_atomic_load(s4 + w + 2ull * kLinkThreads, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                const unsigned d = __hip_atomic_load(s4 + w + 3ull * kLinkThreads, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                d4[w] = a; d4[w + kLinkThreads] = b;
-                d4[w + 2ull * kLinkThreads] = c; d4[w + 3ull * kLinkThreads] = d;
-            }
-            for (; w < nw; w += kLinkThreads)
-                d4[w] = __hip_atomic_load(s4 + w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        }
-    }
-    rad_chain_done();
-}
-
 __global__ __launch_bounds__(kThreads) void aql_fill16(u32x4* __restrict__ dst, unsigned v,
                                                        uint64_t n) {
     const uint64_t stride = (uint64_t)gridDim.x * kThreads;
@@ -418,10 +180,96 @@ __global__ __launch_bounds__(kThreads) void aql_fill16(u32x4* __restrict__ dst, 
     for (uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += stride) dst[i] = w;
 }
 
+__global__ __launch_bounds__(kThreads) void r4dchain_fill16(u32x4* __restrict__ dst, unsigned v,
+                                                            uint64_t n) {
+    rad_chain_wait_vec();
+    const uint64_t stride = (uint64_t)gridDim.x * kThreads;
+    const u32x4 w = { v, v, v, v };
+    for (uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += stride) dst[i] = w;
+    rad_chain_done();
+}
+
 __global__ __launch_bounds__(kThreads) void aql_fill1(unsigned char* __restrict__ dst,
                                                       unsigned char v, uint64_t n) {
     const uint64_t stride = (uint64_t)gridDim.x * kThreads;
     for (uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += stride) dst[i] = v;
+}
+
+/* Converting pitched copy (rad_memcpy_2d_cvt_async): f32 to bf16 or f16 and back, through cvt.h so
+ * the host backend rounds the same. `F16` picks f16 for the narrow side, bf16 otherwise.
+ *
+ * The vector form converts 8 elements a thread a round: 32 bytes on the f32 side, 16 on the narrow
+ * side, so every access is a 16-byte one. It needs both bases and both pitches 16-byte aligned and
+ * a row a multiple of 8 elements; anything else takes the element form. Pitches are in 16-byte
+ * units for the vector form and in bytes for the element form. */
+template <bool F16>
+__device__ inline unsigned cvt_narrow(unsigned f32_bits) {
+    const float f = rad_cvt::real(f32_bits);
+    return F16 ? rad_cvt::f32_to_f16_sat(f) : rad_cvt::f32_to_bf16(f);
+}
+template <bool F16>
+__device__ inline unsigned cvt_widen(unsigned h) {
+    const uint16_t x = (uint16_t)h;
+    return rad_cvt::bits(F16 ? rad_cvt::f16_to_f32(x) : rad_cvt::bf16_to_f32(x));
+}
+
+template <bool F16>
+__global__ __launch_bounds__(kThreads) void aql_narrow2d8(const u32x4* __restrict__ src,
+                                                          u32x4* __restrict__ dst,
+                                                          uint64_t spitch16, uint64_t dpitch16,
+                                                          uint64_t n8, uint64_t height) {
+    const uint64_t cstride = (uint64_t)gridDim.x * kThreads;
+    for (uint64_t r = blockIdx.y; r < height; r += gridDim.y) {
+        const u32x4* s = src + r * spitch16;
+        u32x4* d = dst + r * dpitch16;
+        for (uint64_t c = (uint64_t)blockIdx.x * kThreads + threadIdx.x; c < n8; c += cstride) {
+            const u32x4 a = s[2 * c], b = s[2 * c + 1];
+            u32x4 o;
+            o.x = cvt_narrow<F16>(a.x) | cvt_narrow<F16>(a.y) << 16;
+            o.y = cvt_narrow<F16>(a.z) | cvt_narrow<F16>(a.w) << 16;
+            o.z = cvt_narrow<F16>(b.x) | cvt_narrow<F16>(b.y) << 16;
+            o.w = cvt_narrow<F16>(b.z) | cvt_narrow<F16>(b.w) << 16;
+            d[c] = o;
+        }
+    }
+}
+
+template <bool F16>
+__global__ __launch_bounds__(kThreads) void aql_widen2d8(const u32x4* __restrict__ src,
+                                                         u32x4* __restrict__ dst, uint64_t spitch16,
+                                                         uint64_t dpitch16, uint64_t n8,
+                                                         uint64_t height) {
+    const uint64_t cstride = (uint64_t)gridDim.x * kThreads;
+    for (uint64_t r = blockIdx.y; r < height; r += gridDim.y) {
+        const u32x4* s = src + r * spitch16;
+        u32x4* d = dst + r * dpitch16;
+        for (uint64_t c = (uint64_t)blockIdx.x * kThreads + threadIdx.x; c < n8; c += cstride) {
+            const u32x4 v = s[c];
+            u32x4 a, b;
+            a.x = cvt_widen<F16>(v.x & 0xffffu); a.y = cvt_widen<F16>(v.x >> 16);
+            a.z = cvt_widen<F16>(v.y & 0xffffu); a.w = cvt_widen<F16>(v.y >> 16);
+            b.x = cvt_widen<F16>(v.z & 0xffffu); b.y = cvt_widen<F16>(v.z >> 16);
+            b.z = cvt_widen<F16>(v.w & 0xffffu); b.w = cvt_widen<F16>(v.w >> 16);
+            d[2 * c] = a;
+            d[2 * c + 1] = b;
+        }
+    }
+}
+
+template <bool NARROW, bool F16>
+__global__ __launch_bounds__(kThreads) void aql_cvt2d1(const unsigned char* __restrict__ src,
+                                                       unsigned char* __restrict__ dst,
+                                                       uint64_t spitch, uint64_t dpitch, uint64_t n,
+                                                       uint64_t height) {
+    const uint64_t cstride = (uint64_t)gridDim.x * kThreads;
+    for (uint64_t r = blockIdx.y; r < height; r += gridDim.y) {
+        const unsigned char* s = src + r * spitch;
+        unsigned char* d = dst + r * dpitch;
+        for (uint64_t c = (uint64_t)blockIdx.x * kThreads + threadIdx.x; c < n; c += cstride) {
+            if (NARROW) ((uint16_t*)d)[c] = (uint16_t)cvt_narrow<F16>(((const unsigned*)s)[c]);
+            else        ((unsigned*)d)[c] = cvt_widen<F16>(((const uint16_t*)s)[c]);
+        }
+    }
 }
 
 inline unsigned blocks_for(uint64_t n, uint64_t per_block, uint64_t cap = kMaxBlocks) {
@@ -438,39 +286,15 @@ inline int launched() { return hipGetLastError() == hipSuccess ? 0 : -1; }
 }  // namespace
 
 extern "C" int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream,
-                                 bool link, bool chain_link, int sys_dir) {
+                                 bool link) {
     if (bytes == 0) return 0;
     const hipStream_t s = (hipStream_t)stream;
-    const bool ch = rad_dev_chain_enabled();
-    const uint64_t mask = (uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | bytes;
-    if (ch && sys_dir == 1 && (mask & 3u) == 0) {
-        if ((mask & 7u) == 0)
-            hipLaunchKernelGGL(r4dchain_copy_link_h2d8, dim3(1), dim3(kLinkThreads), 0, s,
-                               (const uint64_t*)src, (uint64_t*)dst, bytes / 8);
-        else
-            hipLaunchKernelGGL(r4dchain_copy_link_h2d4, dim3(1), dim3(kLinkThreads), 0, s,
-                               (const uint32_t*)src, (uint32_t*)dst, bytes / 4);
-        return launched();
-    }
-    if (ch && sys_dir == 2 && (mask & 3u) == 0) {
-        if ((mask & 7u) == 0)
-            hipLaunchKernelGGL(r4dchain_copy_link_d2h8, dim3(1), dim3(kLinkThreads), 0, s,
-                               (const uint64_t*)src, (uint64_t*)dst, bytes / 8);
-        else
-            hipLaunchKernelGGL(r4dchain_copy_link_d2h4, dim3(1), dim3(kLinkThreads), 0, s,
-                               (const uint32_t*)src, (uint32_t*)dst, bytes / 4);
-        return launched();
-    }
-    if (aligned16(mask)) {
+    if (aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | bytes)) {
         const uint64_t n = bytes / 16;
-        if (link) {
-            if (chain_link && ch)
-                hipLaunchKernelGGL(r4dchain_copy_link, dim3(1), dim3(kLinkThreads), 0, s,
-                                   (const u32x4*)src, (u32x4*)dst, n);
-            else
-                hipLaunchKernelGGL(aql_copy_link, dim3(1), dim3(kLinkThreads), 0, s,
-                                   (const u32x4*)src, (u32x4*)dst, n);
-        } else if (ch)
+        if (link)
+            hipLaunchKernelGGL(aql_copy_link, dim3(1), dim3(kLinkThreads), 0, s,
+                               (const u32x4*)src, (u32x4*)dst, n);
+        else if (rad_dev_chain_enabled())
             hipLaunchKernelGGL(r4dchain_copy16, dim3(blocks_for(n, 4 * kThreads)), dim3(kThreads),
                                0, s, (const u32x4*)src, (u32x4*)dst, n);
         else
@@ -480,29 +304,18 @@ extern "C" int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, voi
         /* Unaligned: byte copies have one byte per thread in flight, so across the link they
          * use 16 workgroups instead of the aligned path's one. */
         const uint64_t cap = link ? kLinkByteBlocks : kMaxBlocks;
-        if (ch && (!link || chain_link))
-            hipLaunchKernelGGL(r4dchain_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)), dim3(kThreads),
-                               0, s, (const unsigned char*)src, (unsigned char*)dst, bytes);
-        else
-            hipLaunchKernelGGL(aql_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)), dim3(kThreads),
-                               0, s, (const unsigned char*)src, (unsigned char*)dst, bytes);
+        hipLaunchKernelGGL(aql_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)), dim3(kThreads),
+                           0, s, (const unsigned char*)src, (unsigned char*)dst, bytes);
     }
     return launched();
 }
 
 extern "C" int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
-                                   uint64_t width, uint64_t height, void* stream, bool sys_d2h) {
+                                   uint64_t width, uint64_t height, void* stream) {
     if (width == 0 || height == 0) return 0;
     const hipStream_t s = (hipStream_t)stream;
-    const uint64_t mask = (uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | dpitch | spitch | width;
-    if (sys_d2h && rad_dev_chain_enabled() && (mask & 7u) == 0) {
-        hipLaunchKernelGGL(r4dchain_copy2d_d2h8, dim3(1), dim3(kLinkThreads), 0, s,
-                           (const uint64_t*)src, (uint64_t*)dst, spitch / 8, dpitch / 8,
-                           width / 8, height);
-        return launched();
-    }
     const unsigned by = (unsigned)(height < 65535 ? height : 65535);
-    if (aligned16(mask)) {
+    if (aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | dpitch | spitch | width)) {
         const uint64_t w16 = width / 16;
         hipLaunchKernelGGL(aql_copy2d16, dim3(blocks_for(w16, kThreads), by), dim3(kThreads), 0, s,
                            (const u32x4*)src, (u32x4*)dst, spitch / 16, dpitch / 16, w16, height);
@@ -514,23 +327,52 @@ extern "C" int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, 
     return launched();
 }
 
-extern "C" int rad_aql_blit_ranges(void* dst, const void* src, uint64_t prefix,
-                                   const RadCopyRange* ranges, int n, void* stream, bool sys_h2d) {
-    const uint64_t n16 = prefix / 16;
-    const bool ch = rad_dev_chain_enabled();
-    if (n16 == 0 && n == 0) return 0;
-    if (ch && sys_h2d && prefix <= 32768 && n <= 64) {
-        hipLaunchKernelGGL(r4dchain_copy_ranges_h2d_small, dim3(1), dim3(kLinkThreads), 0,
-                           (hipStream_t)stream, (const u32x4*)src, (u32x4*)dst, n16, ranges, n);
-        return launched();
+namespace {
+template <bool NARROW, bool F16>
+void launch_cvt2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch, uint64_t n,
+                  uint64_t height, hipStream_t s) {
+    const unsigned by = (unsigned)(height < 65535 ? height : 65535);
+    if (n % 8 == 0 &&
+        aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | dpitch | spitch)) {
+        const uint64_t n8 = n / 8;
+        const dim3 grid(blocks_for(n8, kThreads), by);
+        if (NARROW)
+            hipLaunchKernelGGL(aql_narrow2d8<F16>, grid, dim3(kThreads), 0, s, (const u32x4*)src,
+                               (u32x4*)dst, spitch / 16, dpitch / 16, n8, height);
+        else
+            hipLaunchKernelGGL(aql_widen2d8<F16>, grid, dim3(kThreads), 0, s, (const u32x4*)src,
+                               (u32x4*)dst, spitch / 16, dpitch / 16, n8, height);
+    } else {
+        hipLaunchKernelGGL((aql_cvt2d1<NARROW, F16>), dim3(blocks_for(n, kThreads), by),
+                           dim3(kThreads), 0, s, (const unsigned char*)src, (unsigned char*)dst,
+                           spitch, dpitch, n, height);
     }
+}
+}  // namespace
+
+/* The pair was checked by the caller (rad_cvt::pair_ok), and the element form needs each side's
+ * base and pitch aligned to its own element. */
+extern "C" int rad_aql_blit_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, const void* src,
+                                  uint64_t spitch, int src_dtype, uint64_t n, uint64_t height,
+                                  void* stream) {
+    if (n == 0 || height == 0) return 0;
+    const hipStream_t s = (hipStream_t)stream;
+    const bool narrow = src_dtype == RAD_F32;
+    const bool f16 = (narrow ? dst_dtype : src_dtype) == RAD_F16;
+    if (narrow && f16)       launch_cvt2d<true, true>(dst, dpitch, src, spitch, n, height, s);
+    else if (narrow)         launch_cvt2d<true, false>(dst, dpitch, src, spitch, n, height, s);
+    else if (f16)            launch_cvt2d<false, true>(dst, dpitch, src, spitch, n, height, s);
+    else                     launch_cvt2d<false, false>(dst, dpitch, src, spitch, n, height, s);
+    return launched();
+}
+
+extern "C" int rad_aql_blit_ranges(void* dst, const void* src, uint64_t prefix,
+                                   const RadCopyRange* ranges, int n, void* stream) {
+    const uint64_t n16 = prefix / 16;
     const unsigned pb = n16 ? blocks_for(n16, 4 * kThreads) : 0;
-    if (ch)
-        hipLaunchKernelGGL(r4dchain_copy_ranges, dim3(pb + (unsigned)n), dim3(kThreads), 0,
-                           (hipStream_t)stream, (const u32x4*)src, (u32x4*)dst, n16, pb, ranges);
-    else
-        hipLaunchKernelGGL(aql_copy_ranges, dim3(pb + (unsigned)n), dim3(kThreads), 0,
-                           (hipStream_t)stream, (const u32x4*)src, (u32x4*)dst, n16, pb, ranges);
+    if (pb == 0 && n == 0) return 0;
+    hipLaunchKernelGGL(aql_copy_ranges, dim3(pb + (unsigned)n), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const u32x4*)src, (u32x4*)dst, n16, pb, ranges);
     return launched();
 }
 
@@ -610,8 +452,12 @@ extern "C" int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* str
     if (aligned16((uint64_t)(uintptr_t)dst | bytes)) {
         const unsigned v = 0x01010101u * b;
         const uint64_t n = bytes / 16;
-        hipLaunchKernelGGL(aql_fill16, dim3(blocks_for(n, 4 * kThreads)), dim3(kThreads), 0, s,
-                           (u32x4*)dst, v, n);
+        if (rad_dev_chain_enabled())
+            hipLaunchKernelGGL(r4dchain_fill16, dim3(blocks_for(n, 4 * kThreads)), dim3(kThreads), 0, s,
+                               (u32x4*)dst, v, n);
+        else
+            hipLaunchKernelGGL(aql_fill16, dim3(blocks_for(n, 4 * kThreads)), dim3(kThreads), 0, s,
+                               (u32x4*)dst, v, n);
     } else {
         hipLaunchKernelGGL(aql_fill1, dim3(blocks_for(bytes, 4 * kThreads)), dim3(kThreads), 0, s,
                            (unsigned char*)dst, b, bytes);

@@ -118,6 +118,7 @@ struct Ctx::OracleState {
     /* Entry count for a weight table, 0 for a plane. A table is materialised stacked because the
      * operand is an array of pointers; see oracle_size. */
     int64_t                           tab [MAX_OPERANDS] = {0};
+    int64_t                           snap_bytes[MAX_OPERANDS] = {0};  /* max bytes over alias group */
     int                               alias[MAX_OPERANDS] = {0};   /* which operand owns the copy */
     RadTensor                         ht[MAX_OPERANDS]{};
 };
@@ -213,10 +214,44 @@ void Ctx::oracle_close() {
                  (long long)oracle_->checked, (long long)oracle_->differed,
                  (long long)oracle_->unchecked);
     else
-        RAD_WARN("op oracle: %lld op(s) checked, %lld skipped for want of a reference kernel",
-                 (long long)oracle_->checked, (long long)oracle_->skipped_nohost);
+        RAD_WARN("op oracle: %lld op(s) checked, %lld mismatched, %lld skipped for want of a "
+                 "reference kernel",
+                 (long long)oracle_->checked, (long long)oracle_->differed,
+                 (long long)oracle_->skipped_nohost);
     delete oracle_;
     oracle_ = nullptr;
+}
+
+void Ctx::oracle_configure(const char* spec, bool repeat, int64_t budget, double tol) {
+    if (oracle_) (void)oracle_stop();
+    if (!spec || !*spec || budget <= 0) return;
+    oracle_tape_saved_ = tape_on_;
+    tape_on_ = false;
+    oracle_ = new OracleState();
+    oracle_->repeat = repeat;
+    for (const char* s = spec; *s; ) {
+        const char* e = s;
+        while (*e && *e != ',') ++e;
+        if (e > s) oracle_->want.emplace_back(s, (size_t)(e - s));
+        s = *e ? e + 1 : e;
+    }
+    oracle_->budget = budget;
+    oracle_->tol    = tol;
+    oracle_->from   = n_issues_;
+    oracle_->to     = INT64_MAX;
+}
+
+Ctx::OracleStats Ctx::oracle_stop() {
+    OracleStats st{};
+    if (!oracle_) return st;
+    st.checked        = oracle_->checked;
+    st.differed       = oracle_->differed;
+    st.skipped_nohost = oracle_->skipped_nohost;
+    st.unchecked      = oracle_->unchecked;
+    oracle_close();
+    tape_on_ = oracle_tape_saved_;
+    oracle_tape_saved_ = false;
+    return st;
 }
 
 /* ------------------------------------------------------------------ the check */
@@ -278,10 +313,17 @@ void Ctx::oracle_size(rad_op h, int n_opd) {
 
         /* Aliased operands share one host buffer, as on the device. A residual add {x, h} -> {x}
          * with separate copies would report a false mismatch the size of the addend. The first
-         * operand with a given pointer owns the copy. */
+         * operand with a given pointer owns the copy, sized to the largest byte span in the group. */
         o.alias[i] = i;
+        o.snap_bytes[i] = 0;
         for (int j = 0; j < i; ++j)
-            if (t.data && tbuf_[j].data == t.data) { o.alias[i] = o.alias[j]; break; }
+            if (t.data && tbuf_[j].data == t.data && o.tab[j] == o.tab[i] &&
+                (!o.tab[i] || o.ent[j] == o.ent[i])) {
+                o.alias[i] = o.alias[j];
+                break;
+            }
+        const int owner = o.alias[i];
+        o.snap_bytes[owner] = std::max(o.snap_bytes[owner], oracle_opd_bytes(i));
     }
 }
 
@@ -304,7 +346,7 @@ void Ctx::oracle_snap(int n_opd, bool post) {
     for (int i = 0; i < n_opd; ++i) {
         const RadTensor& t = tbuf_[i];
         if (o.alias[i] != i) continue;
-        const int64_t bytes = oracle_opd_bytes(i);
+        const int64_t bytes = o.snap_bytes[i];
         /* The maxbytes cap applies to repeat mode only: the oracle's host kernel needs every
          * operand, while repeat re-launches on the device operands in place and just skips
          * restoring and comparing the capped ones. */
@@ -564,7 +606,7 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
         const int64_t  n  = o.span[i];
 
         double worst = 0, scale = 0, hv = 0, dv = 0, sum = 0, hsum = 0;
-        int64_t at = -1, nbad = 0;
+        int64_t at = -1, nbad = 0, hnan = 0, dnan = 0;
         int64_t badix[4] = { -1, -1, -1, -1 };
         double x = 0, y = 0;
         if (!elem(hp, dt, 0, &x)) {
@@ -586,6 +628,10 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
             scale = std::max(scale, std::fabs(y));
             if (std::isfinite(y)) sum += y;
             if (std::isfinite(x)) hsum += x;
+            /* A NaN pair compares equal and an amax/sum skips it, so an operand riddled with NaN
+             * is otherwise invisible here. Count both sides. */
+            if (std::isnan(x)) ++hnan;
+            if (std::isnan(y)) ++dnan;
             if (fp8 && hp[k] != dp[k]) {
                 const int da = (int)(hp[k] & 0x7Fu) - (int)(dp[k] & 0x7Fu);
                 if (((hp[k] ^ dp[k]) & 0x80u) == 0 && (da == 1 || da == -1)) { ++ulp1; continue; }
@@ -644,13 +690,17 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
         /* The one-code-step count is always printed, so absorbed differences stay visible. */
         const std::string u1 = ulp1 ? fmt("  %lld at one fp8 code step", (long long)ulp1)
                                     : std::string();
+        const std::string ns = (hnan || dnan) ? fmt("  nan h=%lld d=%lld", (long long)hnan,
+                                                    (long long)dnan)
+                                              : std::string();
         line += fmt("  opd%d %-6s %-22s n=%-9lld amax %.4g sum %.6g [%.5g %.5g %.5g %.5g]%s"
-                    "  rel %.4g%s%s%s\n",
+                    "  rel %.4g%s%s%s%s\n",
                     i, rad_dtype_name(dt), tensor_shape_str(o.ht[i]).c_str(), (long long)n, scale,
-                    sum, f[0], f[1], f[2], f[3], rows.c_str(), rel, u1.c_str(),
+                    sum, f[0], f[1], f[2], f[3], rows.c_str(), rel, u1.c_str(), ns.c_str(),
                     rel > o.tol ? "  <-- MISMATCH" : "", at_s.c_str());
     }
 
+    if (bad) ++o.differed;
     const char* dk = ip_kernel_name(h);
     RAD_WARN("oracle #%lld op '%s' %s [device %s vs host %s] {%s}\n%s",
              (long long)seq, oi.op.c_str(), bad ? "MISMATCH" : "agrees",
@@ -866,7 +916,7 @@ const IssuePlan* Ctx::oracle_before(rad_op h, int band, int n_opd) {
      * get the process OOM-killed with nothing logged. */
     for (int i = 0; i < n_opd; ++i) {
         if (!tbuf_[i].data || oracle_->alias[i] != i) continue;
-        const int64_t b = oracle_opd_bytes(i);
+        const int64_t b = oracle_->snap_bytes[i];
         if (b <= oracle_->maxopd) continue;
         const OpInfo& oi = *plans_[h].info;
         const char* wn = nullptr;

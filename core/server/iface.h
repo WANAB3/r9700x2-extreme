@@ -5,15 +5,13 @@
  * fake scheduler in-process (cancellation and the streaming wire format, with no port or model).
  *
  * The cost is one virtual call per operation, on the admission path and the HTTP thread, never
- * inside rad_arch_step or per token on the step path. adapters.h binds the concrete types
+ * inside rad_arch_step or per token on the step path. bridges.h binds the concrete types
  * (rad::Scheduler, rad::Tokenizer, ...) to these.
  */
 #pragma once
 #include "rad_core.h"
 #include "sched/metrics_common.h"
 #include "util/json.h"
-#include "util/text_control.h"
-#include <span>
 
 #include <map>
 #include <memory>
@@ -25,8 +23,9 @@ struct RadModelMeta;
 
 namespace rad {
 namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
-                struct ShapeRequest; struct ShapeGenInfo; }
-namespace mm { struct Frame; struct Item; }
+                struct ShapeRequest; struct ShapeGenInfo;
+                struct FilterRequest; struct FilterInfo; struct ClipRestorationRequest; }
+namespace mm { struct Frame; struct Item; struct AacTrack; }
 namespace server {
 
 /* The ordered DOM (util/json.h), not a sorted one: a tool's parameter schema is rendered into
@@ -259,8 +258,6 @@ public:
     /* Match the stop strings only after `marker` has been generated (core/text Detokenizer::
      * defer_stops_until): the reply starts inside its reasoning block. */
     virtual void defer_stops_until(const std::string& /*marker*/) {}
-    virtual bool tracks_controls() const { return false; }
-    virtual std::span<const TextControl> controls() const { return {}; }
 };
 
 class ITokenizer {
@@ -273,6 +270,14 @@ public:
      * Text that must reach the model as characters is encoded with false. */
     virtual std::vector<int32_t> encode(const std::string& text, bool add_special,
                                         bool parse_special) const = 0;
+    /* Same as encode(..., parse_special = true), except control tokens overlapping any sorted,
+     * disjoint [begin, end) byte span in `no_special_spans` are encoded as ordinary text. */
+    virtual std::vector<int32_t> encode_no_special_spans(
+        const std::string& text, bool add_special,
+        const std::vector<std::pair<size_t, size_t>>& no_special_spans) const {
+        (void)no_special_spans;
+        return encode(text, add_special, /*parse_special=*/true);
+    }
     virtual std::string          decode(const std::vector<int32_t>& toks) const = 0;
     virtual int32_t              eos() const = 0;
     virtual int32_t              bos() const = 0;
@@ -335,6 +340,8 @@ struct ChatRenderOptions {
     std::map<std::string, std::string> template_kwargs;
     /* Startup probes, where a refusal is an answer, not an error: do not log it. */
     bool        quiet = false;
+    /* Split Inkling 2 <__media__> blocks only when the request carries media. */
+    bool        split_media = true;
 };
 
 /* A render's result. A tool-calling template produces more than a prompt: the grammar that keeps
@@ -342,14 +349,9 @@ struct ChatRenderOptions {
  * strings. Dropping them yields tool calls no client can read. */
 struct ChatRender {
     std::string prompt;
-    /* Native protocol segments: text and whether it may contain control tokens.
-     * Kept separate even for adjacent data parts: BPE boundaries are significant. */
-    struct Segment {
-        std::string text;
-        bool control = false;
-        int64_t media_index = -1;
-    };
-    std::vector<Segment> segments;
+    /* Sorted, disjoint [begin, end) byte ranges in `prompt` from caller-supplied message/tool
+     * content; control tokens overlapping these ranges are tokenised as ordinary text. */
+    std::vector<std::pair<size_t, size_t>> input_spans;
 
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;
@@ -377,20 +379,11 @@ struct ChatRender {
      * <|message_model|>); empty for none. */
     std::string think_frame;
     bool        think_starts_open = false;
+    /* The parser holds a call opener written in an open reasoning block until the block closes
+     * or the reply ends (ReplyParser::holds_calls_in_reasoning), so a lazy call grammar must not
+     * see the reasoning either (SamplingParams::grammar_after_reasoning). */
+    bool        grammar_after_reasoning = false;
 };
-
-inline std::vector<int32_t> encode_chat_prompt(const ITokenizer& tok, const ChatRender& render,
-                                              bool add_special = false) {
-    if (render.segments.empty()) return tok.encode(render.prompt, add_special, true);
-    std::vector<int32_t> out;
-    for (const auto& segment : render.segments) {
-        if (segment.media_index >= 0) return {};  /* requires the media processor */
-        const auto ids = tok.encode(segment.text, false, segment.control);
-        if (!segment.text.empty() && ids.empty()) return {};
-        out.insert(out.end(), ids.begin(), ids.end());
-    }
-    return out;
-}
 
 class IChatTemplate {
 public:
@@ -403,8 +396,6 @@ public:
 
     virtual bool supports_tools() const = 0;
     virtual bool supports_reasoning() const = 0;
-    /* Native renderers keep data/control/media provenance instead of a flat Jinja string. */
-    virtual bool segmented_input() const { return false; }
     /* What the template's tool capability probe threw (ChatCaps::probe_error), or "". */
     virtual std::string tools_probe_error() const { return std::string(); }
 
@@ -458,10 +449,6 @@ class IReplyReader {
 public:
     virtual ~IReplyReader() = default;
     virtual void feed(std::string_view text, std::vector<ReplyDelta>* out) = 0;
-    /* Absolute decoded byte offsets, including controls delayed by a stop prefix.
-     * Ordinary text parsers ignore provenance; native token protocols require it. */
-    virtual void feed_controls(std::string_view text, std::span<const TextControl> controls,
-                               std::vector<ReplyDelta>* out) { feed(text, out); }
     virtual void finish(std::vector<ReplyDelta>* out) = 0;
     /* The whole reply, once finish() has run. */
     virtual ParsedMessage message() const = 0;
@@ -479,6 +466,15 @@ public:
     virtual std::unique_ptr<IReplyReader> open() const = 0;
 };
 
+/* Compiled-grammar program cache telemetry. */
+struct GrammarCacheStats {
+    uint64_t hits      = 0;
+    uint64_t misses    = 0;
+    uint64_t evictions = 0;
+    size_t   entries   = 0;
+    size_t   bytes     = 0;
+};
+
 /* JSON-schema -> GBNF (spec §13). Errors are values: RAD_OK, or negative with `err` naming the
  * part of the schema that could not be compiled. */
 class IGrammarCompiler {
@@ -494,6 +490,9 @@ public:
      * 400 naming why. */
     virtual int compile(const std::string& gbnf, std::shared_ptr<const GbnfProgram>* out,
                         std::string& err) const = 0;
+
+    /* Snapshot of compiled-grammar LRU cache stats for this compiler's vocabulary. */
+    virtual GrammarCacheStats cache_stats() const { return {}; }
 };
 
 /* ================================================================== optional backends */
@@ -649,9 +648,12 @@ struct SpeechFormat {
  * reads the pictures back off its ticket. */
 struct ImageGenInfo {
     std::string name, tmpl_text, tmpl_edit, tmpl_image, tmpl_image_sep, drop_prefix,
-                tmpl_transparent;
+                drop_prefix_edit, tmpl_transparent;
     int64_t latent_scale = 16, size_multiple = 32, pixel_channels = 4, max_tokens = 0;
-    int64_t max_refs = 0, ref_area = 0, default_width = 0, default_height = 0;
+    int64_t max_refs = 0, ref_area = 0, vit_ref_area = 0, default_width = 0, default_height = 0;
+    /* A reference picture's sides are cut to multiples of this (RadGeneratorDecl::ref_latent_scale
+     * when the model reads references as coarser tokens; size_multiple otherwise). */
+    int64_t ref_multiple = 0;
     int64_t default_steps = 0, max_lanes = 1, max_cond_tokens = 0;
     /* The model samples on a schedule of its own and takes no step count (a distilled model). */
     bool    fixed_schedule = false;
@@ -688,6 +690,13 @@ struct ImageGenInfo {
     int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;
     /* The conditioning options a request may ask for (RadGeneratorDecl::cond_opts, RAD_GEN_COND_*). */
     uint32_t cond_opts = 0;
+
+    /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
+    int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
+    /* The guidance scale that turns guidance off, in the card's terms. */
+    double cfg_off() const { return cfg_original ? 0.0 : 1.0; }
+    /* The most steps a request may name. */
+    static constexpr int64_t max_steps = 200;
 };
 
 class IImageGen {
@@ -732,6 +741,9 @@ struct AudioGenInfo {
     std::string tmpl_ref_instruct, neg_tmpl_ref;
     int64_t ref_rate = 0, ref_hop = 0, ref_max_samples = 0;
     int32_t ref_max = 0;
+    bool    ref_pad_left = false;   /* a clip's zeros go before it (RadAudioGenDecl) */
+    /* RadAudioGenDecl::split_words: the most words a piece of a long input, 0 for none. */
+    int64_t split_words = 0;
 };
 
 class IAudioGen {
@@ -814,6 +826,30 @@ public:
     virtual int submit(std::unique_ptr<gen::ShapeRequest> r, std::string* why) = 0;
     virtual int64_t queued() const = 0;
     virtual int64_t running() const = 0;
+};
+
+/* The image filter (core/gen/filter_driver.h), for a model that turns a picture into a larger
+ * one: its scale and tiling (gen::FilterInfo) and its request queue. The server decodes the
+ * picture, queues it, and encodes the picture the ticket hands back. */
+class IImageFilter {
+public:
+    virtual ~IImageFilter() = default;
+    virtual const gen::FilterInfo& info() const = 0;
+    /* Queue a request; refused at once, with `why`, when it can never run. */
+    virtual int submit(std::unique_ptr<gen::FilterRequest> r, std::string* why) = 0;
+    virtual int64_t queued() const = 0;
+    virtual int64_t running() const = 0;
+};
+
+/* A restoration model's clips (core/gen/restoration_driver.h), beside the image filter its
+ * pictures go through: its declared tile and clip geometry, and its queue of one clip. The server
+ * decodes the clip, queues it, and encodes the frames the ticket hands back. */
+class IRestorationGen {
+public:
+    virtual ~IRestorationGen() = default;
+    virtual const RadRestorationDecl& info() const = 0;
+    /* Queue a clip; refused at once, with `why`, when it cannot run. */
+    virtual int submit(gen::ClipRestorationRequest r, std::string* why) = 0;
 };
 
 }  /* namespace server */

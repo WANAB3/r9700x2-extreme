@@ -205,30 +205,10 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE * GEN_TOPK_WPB) void r4dchain_rowtopk
 // list, at least R (see the header): 32 serves every R, and a launch for R <= 8 or R <= 16 takes
 // the shorter list, whose insert and whose round's shift are that much shorter. The output is the
 // same for any PT >= R.
-/* Layout-identical mirror of R4dDraftShortlist (libr4d/r4d_draft_shortlist.h), resolved via
- * gen_set_draft_shortlist_getter from core/engine_bringup.cpp across the plugin boundary. */
-struct GenDraftShortlist {
-    int         full_N;
-    int         n_hot;
-    int         K;
-    int         vocab_off;
-    bool        global_ids;
-    const void* orig_wq;
-    const void* orig_ws;
-    unsigned*   hot_wq;
-    unsigned*   hot_ws;
-    int*        hot_lut;
-};
-using GenShortlistGetter = const void* (*)(int);
-static GenShortlistGetter g_gen_shortlist_getter = nullptr;
-extern "C" void gen_set_draft_shortlist_getter(GenShortlistGetter fn) {
-    g_gen_shortlist_getter = fn;
-}
-
 template <int PT>
 __device__ __forceinline__ void gen_rowtopk_stage2_body(
     const unsigned long long* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
-    float* __restrict__ OP, int off, int R, int n, const int* __restrict__ lut) {
+    float* __restrict__ OP, int off, int R, int n) {
   const int m = blockIdx.x;
   const int lane = threadIdx.x;
 
@@ -257,13 +237,12 @@ __device__ __forceinline__ void gen_rowtopk_stage2_body(
     if (lane == 0) {
       // A zero key is an empty slot, not a real column.
       const float v = w ? tk_val(w) : -INFINITY;
-      const int raw_col = w ? (int)tk_idx(w) : -1;
-      const int mapped  = raw_col >= 0 ? (lut ? lut[raw_col] : raw_col) + off : -1;
       OV[(size_t)m * R + r] = v;
-      OI[(size_t)m * R + r] = mapped >= 0 ? mapped : 0;
+      OI[(size_t)m * R + r] = w ? (int)tk_idx(w) + off : 0;
       if (OP) {
         float* const q = OP + ((size_t)m * R + r) * 2;
-        __builtin_memcpy(q, &mapped, sizeof(int));
+        const int id = w ? (int)tk_idx(w) + off : -1;
+        __builtin_memcpy(q, &id, sizeof(int));
         q[1] = v;
       }
     }
@@ -272,15 +251,15 @@ __device__ __forceinline__ void gen_rowtopk_stage2_body(
 template <int PT>
 __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_stage2_kernel(
     const unsigned long long* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
-    float* __restrict__ OP, int off, int R, int n, const int* __restrict__ lut) {
-    gen_rowtopk_stage2_body<PT>(P, OV, OI, OP, off, R, n, lut);
+    float* __restrict__ OP, int off, int R, int n) {
+    gen_rowtopk_stage2_body<PT>(P, OV, OI, OP, off, R, n);
 }
 template <int PT>
 __global__ __launch_bounds__(GEN_TOPK_WAVE) void r4dchain_rowtopk_stage2(
     const unsigned long long* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
-    float* __restrict__ OP, int off, int R, int n, const int* __restrict__ lut) {
+    float* __restrict__ OP, int off, int R, int n) {
     gen_chain_wait_vec();
-    gen_rowtopk_stage2_body<PT>(P, OV, OI, OP, off, R, n, lut);
+    gen_rowtopk_stage2_body<PT>(P, OV, OI, OP, off, R, n);
     gen_chain_done();
 }
 
@@ -302,12 +281,11 @@ int gen_rowtopk_bf16_chunks(int N, int NCH) {
 // so ranks can agree on a global top-R without gathering the plane.
 static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi, long outp,
                                      int M, int N, int R, int RC, int NCH, int PT1, int off,
-                                     RadStream stream, bool chain = false,
-                                     const int* lut = nullptr) {
+                                     RadStream stream, bool chain = false) {
   int emit_rc = RAD_OK;
   // R <= PT2 is what makes stage 2 exact for any candidates; a real limit, so checked, not
   // clamped.
-  if (M < 1 || N < 1 || N % 8 || R < 1 || R > GEN_TOPK_PT2 || RC < 1 ||
+  if (M < 1 || M > 65535 || N < 1 || N % 8 || R < 1 || R > GEN_TOPK_PT2 || RC < 1 ||
       RC > PT1 * GEN_TOPK_WAVE || NCH < 1)
     return GEN_NO(RAD_E_SHAPE);
   const int CH  = rowtopk_chunk_width(N, NCH);
@@ -330,7 +308,7 @@ static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi,
                                                : gen_rowtopk_stage2_kernel<PT>), dim3(M),         \
                                dim3(GEN_TOPK_WAVE), 0,                                             \
                                (const unsigned long long*)partial, (float*)outv, (int*)outi,      \
-                               (float*)outp, off, R, nch * RC, lut)
+                               (float*)outp, off, R, nch * RC)
   const int rc2 = R <= 8 ? GEN_TK_S2(8) : R <= 16 ? GEN_TK_S2(16) : GEN_TK_S2(GEN_TOPK_PT2);
 #undef GEN_TK_S2
   return rc2;
@@ -464,31 +442,11 @@ extern "C" int gen_rad_rowtopk(const RadArgs* a, RadStream stream) {
         if (gen_numel(pairs) < M * R * 2) return GEN_NO(RAD_E_SHAPE);
     }
 
-    int N_eff = (int)N;
-    int NCH_eff = NCH;
-    int off_eff = (int)off;
-    const int* lut = nullptr;
-    if (g_gen_shortlist_getter) {
-        int dev = 0;
-        if (hipGetDevice(&dev) == hipSuccess) {
-            const auto* sl = reinterpret_cast<const GenDraftShortlist*>(g_gen_shortlist_getter(dev));
-            if (sl && sl->n_hot > 0 && (int)N == sl->full_N && (int)off == sl->vocab_off) {
-                N_eff = sl->n_hot;
-                lut   = sl->hot_lut;
-                if (sl->global_ids) off_eff = 0;
-                int scaled = (int)(((long long)NCH * (long long)N_eff + (long long)N - 1) / (long long)N);
-                int target = std::max(scaled, std::min(nch, (N_eff + 511) / 512));
-                if (target < 1) target = 1;
-                if (gen_rowtopk_bf16_chunks(N_eff, target) <= nch) NCH_eff = target;
-            }
-        }
-    }
     /* The chained forms at decode heights, where the row resolved with `chain`. */
     const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     return rowtopk_bf16_sharded_emit(gen_addr(x), (long)(uintptr_t)a->scratch, gen_addr(val),
                                      gen_addr(idx), pairs ? gen_addr(pairs) : 0,
-                                     (int)M, N_eff, (int)R, RC, NCH_eff, PT1, off_eff, stream, ch,
-                                     lut);
+                                     (int)M, (int)N, (int)R, RC, NCH, PT1, (int)off, stream, ch);
 }
 
 /* ------------------------------------------------------------------ row_topk_merge
@@ -825,7 +783,7 @@ __device__ __forceinline__ void gen_logit_rerank_body(GEN_LOGIT_RERANK_PARAMS) {
     }
     if (lane == 0) { s_sc[r] = own ? acc : -INFINITY; s_id[r] = own ? gid : -1; }
   }
-  gen_lds_barrier();
+  __syncthreads();
   if (wv != 0) return;
 
   unsigned long long t[GEN_TOPK_PT2];

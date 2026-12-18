@@ -714,7 +714,8 @@ TEST(an_op_with_no_host_kernel_is_a_miss_per_band_not_a_failure) {
 
 /* A device hole is decided per instance. Of two declarations of one op, the weighted one's device
  * miss is covered by its host kernel (the planner moves it to the host by placing its weight
- * there), so on a card only the weightless instance's miss is a hole. */
+ * there), so on a card only the weightless instance's miss is a hole. A weighted instance whose
+ * buffers live in the card's arena cannot move, so on a card its miss is a hole too. */
 TEST(a_device_hole_is_decided_per_instance) {
     Program p;
     p.ops.resize(3);
@@ -743,6 +744,16 @@ TEST(a_device_hole_is_decided_per_instance) {
     p.misses.push_back(miss(2, RAD_DOMAIN_HOST));     /* no host kernel for the weighted one */
     CHECK_EQ((int)p.device_holes(true).size(), 1);
     CHECK_EQ(p.device_holes(true)[0]->index, 2);
+
+    Program q;
+    q.ops.resize(2);
+    q.ops[1].op = "rmsnorm";
+    q.ops[1].index = 1;
+    q.ops[1].weights = { 1 };
+    q.ops[1].device_bufs = true;                      /* reads and writes the card's arena */
+    q.misses.push_back(miss(1, RAD_DOMAIN_DEVICE));
+    CHECK_EQ((int)q.device_holes(false).size(), 1);
+    CHECK_EQ((int)q.device_holes(true).size(), 0);    /* the host backend's arena is host memory */
 }
 
 /* ================================================================== init, after the whole graph */
@@ -2614,7 +2625,87 @@ TEST(encoder_auxiliary_features_validate_count_storage_and_output_size) {
     }
 }
 
-RAD_TEST_MAIN()
+TEST(rad_map_pad_validates_and_rejects_duplicates) {
+    NEED_PLUGIN(reg)
+    RadBuildCtx ctx = make_ctx();
+    Builder b(reg, make_meta(), ctx);
+
+    auto pad_map = [](const char* declared, const char* src, int dim, int64_t target, int n_src = 1) {
+        RadNameMap m{};
+        m.declared = declared;
+        m.mode = RAD_MAP_PAD;
+        m.n_src = n_src;
+        m.src[0] = src;
+        m.src[1] = src;
+        m.concat_dim = dim;
+        m.src_index[0] = -1;
+        m.src_index[1] = -1;
+        m.src_rows[0] = target;
+        return m;
+    };
+
+    /* Valid 1D / 2D dim-0 and dim-1 pad maps. */
+    {
+        RadNameMap m = pad_map("gate.bias", "visual.blocks.0.mlp.gate_proj.bias", 0, 3424);
+        CHECK_OK(b.decl_name_map(&m));
+    }
+    {
+        RadNameMap m = pad_map("gate.weight", "visual.blocks.0.mlp.gate_proj.weight", 0, 3424);
+        CHECK_OK(b.decl_name_map(&m));
+    }
+    {
+        RadNameMap m = pad_map("down.weight", "visual.blocks.0.mlp.down_proj.weight", 1, 3424);
+        CHECK_OK(b.decl_name_map(&m));
+    }
+    /* Duplicate declared name is rejected. */
+    {
+        RadNameMap m = pad_map("gate.weight", "other.weight", 0, 3424);
+        CHECK_EQ(b.decl_name_map(&m), RAD_E_INVAL);
+    }
+    /* n_src == 2 (fallback source) is accepted; n_src > 2 is rejected. */
+    {
+        RadNameMap m = pad_map("ok.alt", "src.weight", 0, 3424, 2);
+        CHECK_OK(b.decl_name_map(&m));
+        RadNameMap m3 = pad_map("bad.nsrc", "src.weight", 0, 3424, 3);
+        CHECK_EQ(b.decl_name_map(&m3), RAD_E_INVAL);
+    }
+    /* Out-of-range concat_dim is rejected. */
+    {
+        RadNameMap m = pad_map("bad.dim_neg", "src.weight", -1, 3424);
+        CHECK_EQ(b.decl_name_map(&m), RAD_E_INVAL);
+        RadNameMap m2 = pad_map("bad.dim_hi", "src.weight", RAD_MAX_RANK, 3424);
+        CHECK_EQ(b.decl_name_map(&m2), RAD_E_INVAL);
+    }
+    /* Non-positive target extent is rejected. */
+    {
+        RadNameMap m = pad_map("bad.zero", "src.weight", 0, 0);
+        CHECK_EQ(b.decl_name_map(&m), RAD_E_INVAL);
+        RadNameMap m2 = pad_map("bad.neg", "src.weight", 0, -4);
+        CHECK_EQ(b.decl_name_map(&m2), RAD_E_INVAL);
+    }
+
+    /* Shape mismatch against resolved source is caught by decl_weight. */
+    WeightSourceFn src_fn = [](const std::string& name, const Program& prog, WeightSource* out) {
+        for (const auto& nm : prog.name_map) {
+            if (nm.declared && name == nm.declared && nm.mode == RAD_MAP_PAD) {
+                out->enc = rad_enc_plain(RAD_BF16);
+                out->rank = 2;
+                out->shape[0] = (nm.concat_dim == 0) ? nm.src_rows[0] : 16;
+                out->shape[1] = (nm.concat_dim == 1) ? nm.src_rows[0] : 16;
+                return (int)RAD_OK;
+            }
+        }
+        return (int)RAD_E_NOTFOUND;
+    };
+    Builder b2(reg, make_meta(), ctx);
+    b2.set_sources(src_fn);
+    RadNameMap m_ok = pad_map("pad.w", "raw.w", 0, 32);
+    CHECK_OK(b2.decl_name_map(&m_ok));
+    CHECK_EQ(decl_w(b2, "pad.w", 30, 16), RAD_NULL_HANDLE);   /* mismatch: 30 != 32 */
+    RadNameMap m_ok2 = pad_map("pad.w2", "raw.w", 0, 32);
+    CHECK_OK(b2.decl_name_map(&m_ok2));
+    CHECK(decl_w(b2, "pad.w2", 32, 16) != RAD_NULL_HANDLE);
+}
 
 
 TEST(a_causal_video_declaration_bounds_the_trim_and_largest_chunk) {
@@ -2630,3 +2721,168 @@ TEST(a_causal_video_declaration_bounds_the_trim_and_largest_chunk) {
     d.frames_tail = -d.frames_per_chunk;
     CHECK_EQ(try_declare_video(d, true, d.frames_per_chunk), RAD_E_INVAL);
 }
+
+TEST(weight_alias_shares_whole_bf16_and_validates_constraints) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+    RadWeightDecl wd{};
+    wd.dtype = RAD_BF16;
+    wd.rank = 2;
+    wd.shape[0] = 4096;
+    wd.shape[1] = 4096;
+    wd.access = RAD_ACCESS_PER_TOKEN;
+    wd.shard = RAD_SHARD_NONE;
+    wd.group = rad_group_layer(0);
+    const rad_weight whole = b.decl_weight("q_up", &wd);
+    REQUIRE(whole != 0);
+
+    RadWeightDecl ad = wd;
+    ad.shard = RAD_SHARD_ROW;
+    ad.shape[0] = 1536;
+    const rad_weight shard = b.weight_alias(whole, "q_up.shard", &ad, 1024);
+    REQUIRE(shard != 0);
+    CHECK(decl_gemm(b, whole) != 0);
+    {
+        const RadParam p[] = { RAD_RANGE("M", 1, 1), RAD_INT("N", 1536), RAD_INT("K", 4096),
+                               RAD_STR("dtype", "bf16") };
+        CHECK(b.decl_op("t_gemm", p, 4, &shard, 1) != 0);
+    }
+    CHECK_OK(b.finish());
+    const WeightInfo* sw = b.program().weight(shard);
+    REQUIRE(sw != nullptr);
+    CHECK_EQ(sw->alias_of, whole);
+    CHECK_EQ((long long)sw->alias_row_off, 1024LL);
+    CHECK_EQ((long long)sw->alias_byte_off, 1024LL * 4096LL * 2LL);
+
+    /* Column shard, stacked parts, chained alias, and out-of-range row span are refused. */
+    Builder bad(reg, make_meta(), make_ctx());
+    const rad_weight bw = bad.decl_weight("bw", &wd);
+    RadWeightDecl col = wd;
+    col.shard = RAD_SHARD_COL;
+    col.shape[1] = 2048;
+    CHECK_EQ(bad.weight_alias(bw, "bad_col", &col, 0), 0u);
+    CHECK_EQ(bad.weight_alias(bw, "bad_oob", &ad, 3000), 0u);
+    /* A row offset whose sum with the row count wraps int64 is still outside the base. */
+    CHECK_EQ(bad.weight_alias(bw, "bad_wrap", &ad, INT64_MAX - 512), 0u);
+    RadWeightDecl parts = wd;
+    parts.shard = RAD_SHARD_ROW;
+    parts.n_row_parts = 2;
+    parts.row_parts[0] = 512;
+    parts.row_parts[1] = 512;
+    parts.shape[0] = 1024;
+    CHECK_EQ(bad.weight_alias(bw, "bad_parts", &parts, 0), 0u);
+    const rad_weight ok_al = bad.weight_alias(bw, "ok_al", &ad, 0);
+    REQUIRE(ok_al != 0);
+    ad.shape[0] = 512;
+    CHECK_EQ(bad.weight_alias(ok_al, "bad_chain", &ad, 0), 0u);
+
+    /* Fresh builder: signed overflow in row_off + shape[0] must be refused cleanly on its own. */
+    {
+        Builder ov(reg, make_meta(), make_ctx());
+        const rad_weight ow = ov.decl_weight("ow", &wd);
+        REQUIRE(ow != 0);
+        CHECK_EQ(ov.weight_alias(ow, "bad_overflow", &ad, INT64_MAX), 0u);
+        CHECK_EQ(ov.status(), (int)RAD_E_SHAPE);
+        CHECK(!ov.errors().empty());
+        CHECK(has(ov.errors().back(), "outside base"));
+    }
+
+    /* Fresh builder: aliasing a row-reordered identity base must be refused in finish_layouts(). */
+    {
+        Builder ro(reg, make_meta(), make_ctx());
+        RadWeightDecl small = wd;
+        small.shape[0] = 4;
+        small.shape[1] = 16;
+        const rad_weight rw = ro.decl_weight("rw", &small);
+        REQUIRE(rw != 0);
+        const int32_t perm[4] = { 3, 2, 1, 0 };
+        REQUIRE_OK(ro.weight_row_order(rw, perm, 4));
+        RadWeightDecl asmall = small;
+        asmall.shard = RAD_SHARD_ROW;
+        asmall.shape[0] = 2;
+        REQUIRE(ro.weight_alias(rw, "rw.alias", &asmall, 0) != 0);
+        CHECK_EQ(ro.finish(), (int)RAD_E_SHAPE);
+        CHECK(!ro.errors().empty());
+        CHECK(has(ro.errors().back(), "non-contiguous base"));
+    }
+}
+
+TEST(rad_kv_group_row_elems_handles_null) {
+    CHECK_EQ(rad_kv_group_row_elems(nullptr), 0LL);
+}
+
+TEST(audit27_decl_weight_rejects_overflowing_shape_and_oob_row_parts) {
+    Registry reg;
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadWeightDecl wd{};
+        wd.dtype = RAD_BF16;
+        wd.rank = 2;
+        wd.shape[0] = (int64_t)1 << 40;
+        wd.shape[1] = (int64_t)1 << 40;
+        CHECK_EQ(b.decl_weight("overflow_w", &wd), RAD_NULL_HANDLE);
+        CHECK_EQ(b.status(), (int)RAD_E_SHAPE);
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadWeightDecl wd{};
+        wd.dtype = RAD_BF16;
+        wd.rank = 2;
+        wd.shape[0] = 64;
+        wd.shape[1] = 64;
+        wd.shard = RAD_SHARD_ROW;
+        wd.n_row_parts = RAD_MAX_ROW_PARTS + 1;
+        CHECK_EQ(b.decl_weight("oob_parts_w", &wd), RAD_NULL_HANDLE);
+        CHECK_EQ(b.status(), (int)RAD_E_INVAL);
+    }
+}
+
+/* On a device backend, an optional op probe (RAD_OP_OPT / decl_op(..., optional=true)) that has
+ * only a non-reference host kernel must still be declined even when it carries weight operands;
+ * otherwise the host-only op strips device availability from shared weights and forces them onto
+ * the mapped tier. On the host backend (no_device_code), the same host kernel resolves cleanly. */
+TEST(optional_op_declines_host_only_match_on_device_backend) {
+    Registry reg;
+    if (load(reg, { "radtest_base" }) == RAD_E_IO) { SKIP("radtest_base not built"); }
+
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        const rad_weight w = decl_w(b, "blk.0.ffn_hc_norm.weight", 1, 2048);
+        REQUIRE(w != RAD_NULL_HANDLE);
+
+        /* radtest_base's t_norm_specialised requires n == 4096; t_norm_host accepts any n. */
+        const RadParam p_miss[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 2048),
+                                    RAD_STR("dtype", "bf16") };
+        CHECK_EQ(b.decl_op("t_norm", p_miss, 3, &w, 1, /*optional=*/true), RAD_NULL_HANDLE);
+        CHECK(b.program().misses.empty());
+        REQUIRE(b.program().ops.size() == 2);
+        CHECK(b.program().ops[1].optional_declined);
+        CHECK(b.program().ops[1].weights.empty());
+
+        /* With n == 4096, t_norm_specialised matches on the device domain and resolves. */
+        const RadParam p_hit[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 4096),
+                                   RAD_STR("dtype", "bf16") };
+        const rad_op h = b.decl_op("t_norm", p_hit, 3, &w, 1, /*optional=*/true);
+        CHECK(h != RAD_NULL_HANDLE);
+        CHECK(!b.program().ops[h].optional_declined);
+        CHECK_OK(b.finish());
+    }
+
+    /* Host backend: no GPU code runs, so the optional op resolves against t_norm_host. */
+    Registry hreg;
+    hreg.set_no_device_code(true);
+    if (load(hreg, { "radtest_base" }) == RAD_E_IO) { SKIP("radtest_base not built"); }
+    {
+        Builder b(hreg, make_meta(), make_ctx());
+        const rad_weight w = decl_w(b, "blk.0.ffn_hc_norm.weight", 1, 2048);
+        REQUIRE(w != RAD_NULL_HANDLE);
+        const RadParam p[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 2048),
+                               RAD_STR("dtype", "bf16") };
+        const rad_op h = b.decl_op("t_norm", p, 3, &w, 1, /*optional=*/true);
+        CHECK(h != RAD_NULL_HANDLE);
+        CHECK(!b.program().ops[h].optional_declined);
+        CHECK_OK(b.finish());
+    }
+}
+
+RAD_TEST_MAIN()

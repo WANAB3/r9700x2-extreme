@@ -1,5 +1,4 @@
 #include "text/tokenizer.h"
-#include "text/qwen4.h"
 #include "text/tokenizer_bpe.h"
 #include "text/tokenizer_util.h"
 #include "util/simd.h"
@@ -136,6 +135,15 @@ struct SpecialFrag { int32_t id; uint32_t off, len; };
  * left. This equals splitting once per token, longest first, so "<|im_start|>" is never cut by a
  * shorter token that is its prefix. Occurrences are found in one pass with a trie of all special
  * tokens, started only at bytes some token begins with. */
+static bool overlaps_any(size_t b, size_t e,
+                         const std::vector<std::pair<size_t, size_t>>& spans) {
+    auto it = std::lower_bound(spans.begin(), spans.end(), b,
+                               [](const std::pair<size_t, size_t>& s, size_t pos) {
+                                   return s.second <= pos;
+                               });
+    return it != spans.end() && it->first < e;
+}
+
 class SpecialMatcher {
 public:
     void build(const std::vector<int32_t>& special, const std::vector<std::string>& tokens,
@@ -165,7 +173,8 @@ public:
         if (n_first != 1) only_first_ = -1;
     }
 
-    void split(std::string_view text, bool parse_special, std::vector<SpecialFrag>& out) const {
+    void split(std::string_view text, bool parse_special, std::vector<SpecialFrag>& out,
+               const std::vector<std::pair<size_t, size_t>>* no_special = nullptr) const {
         out.clear();
         const uint8_t* s = (const uint8_t*)text.data();
         const size_t n = text.size();
@@ -178,8 +187,12 @@ public:
                 for (const auto& k : nodes_[node].kids) if (k.first == s[j]) { next = k.second; break; }
                 if (next == UINT32_MAX) return;
                 node = next;
-                for (uint32_t prio : nodes_[node].ends)
-                    if (parse_special || !toks_[prio].control) occ.push_back({ prio, (uint32_t)i });
+                for (uint32_t prio : nodes_[node].ends) {
+                    if (!parse_special && toks_[prio].control) continue;
+                    if (no_special && toks_[prio].control &&
+                        overlaps_any(i, i + toks_[prio].len, *no_special)) continue;
+                    occ.push_back({ prio, (uint32_t)i });
+                }
             }
         };
         if (only_first_ >= 0) {
@@ -443,6 +456,8 @@ int TokEncoder::build(const VocabBuild& b, const std::vector<int32_t>& special) 
                     return RAD_E_UNSUPPORTED;
                 }
             }
+            if (s.kind == RAD_PRE_DIGIT_GROUPS3)
+                RAD_TRY(compile(s.arg0, "DigitGroups3 split", &st.re));
             if (s.kind == RAD_PRE_BYTELEVEL) {
                 bytelevel = true;
                 if (s.flags & 2) RAD_TRY(compile(k_gpt2_pattern, "ByteLevel", &st.re));
@@ -547,7 +562,7 @@ int Vocab::load(VocabBuild b) {
     for (const VocabStep& s : b_.steps) {
         const uint32_t k = s.kind;
         if ((k >= RAD_NORM_NFC && k <= RAD_NORM_PRECOMPILED) ||
-            (k >= RAD_PRE_BYTELEVEL && k <= RAD_PRE_ADDED_NORMALIZED) ||
+            (k >= RAD_PRE_BYTELEVEL && k <= RAD_PRE_DIGIT_GROUPS3) ||
             (k >= RAD_DEC_BYTELEVEL && k <= RAD_DEC_BYTE_FALLBACK))
             continue;
         RAD_ERR("vocab: %s is not implemented", step_describe(s).c_str());
@@ -713,6 +728,7 @@ int Vocab::load(VocabBuild b) {
             if (has_turn_end && b_.tokens[id] == "</s>") known = false;
             if (!known) continue;
             eog_.push_back(id);
+            eog_named_.push_back(id);
             added += (added.empty() ? "" : " ") + b_.tokens[id] + "=" + std::to_string(id);
         }
         if (!added.empty())
@@ -844,6 +860,9 @@ std::string step_describe(const VocabStep& s) {
                                 : fmt("Digits(individual=%d)", (s.flags & 1) ? 1 : 0);
         case RAD_PRE_BYTE_FALLBACK: return "ByteFallback";
         case RAD_PRE_END_OF_WORD:   return fmt("EndOfWordSuffix('%s')", s.arg0.c_str());
+        case RAD_PRE_DIGIT_GROUPS3:
+            return fmt("DigitGroups3(split '%s' + the digit runs its gaps leave, grouped from the right)",
+                       s.arg0.c_str());
         case RAD_PRE_ADDED_NORMALIZED:
             return fmt("AddedNormalized('%s' = %lld)", s.arg0.c_str(), (long long)s.iarg);
         case RAD_DEC_BYTELEVEL:     return "decode ByteLevel";
@@ -1099,6 +1118,58 @@ void apply_digits_group(Pieces& p, uint32_t flags, int64_t group, EncodeScratch&
     p.canonical = true;
 }
 
+/* The digit-run pass of RAD_PRE_DIGIT_GROUPS3. The step's split -- the Split without its digit
+ * alternative, run Isolated so the matches and the gaps between them are both pieces -- has
+ * just run, and the gaps that are runs of \p{N} are cut into a first group of N mod 3 (3 when
+ * N is a multiple of 3), then groups of three: the digit runs grouped from the right, what the
+ * digit alternative \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) says under leftmost-first. The cut
+ * is exact because no other top-level alternative of the original Split matches a digit (the
+ * property of every pattern that ships the rule), so the digit runs are exactly the gaps and
+ * no match can contain one. The \p{N} test reads the same Unicode tables the pattern compiler
+ * ran the split with. A span that is not pure \p{N} is left whole rather than mis-grouped. */
+void apply_digit_groups3(Pieces& p) {
+    std::vector<TokSpan> next;
+    next.reserve(p.spans.size());
+    for (const TokSpan& s : p.spans) {
+        if (s.end == s.begin) continue;
+        const std::string_view v = p.at(s);
+        std::vector<size_t> cp;              /* the start byte of every codepoint in the span */
+        bool digits = true;
+        for (size_t i = 0; i < v.size(); ) {
+            const unsigned char b = (unsigned char)v[i];
+            const size_t len = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+            if (i + len > v.size()) { digits = false; break; }
+            const uint32_t c = len == 1 ? b
+                : len == 2 ? ((b & 0x1F) << 6) | ((unsigned char)v[i + 1] & 0x3F)
+                : len == 3 ? ((b & 0x0F) << 12) | ((unsigned char)v[i + 1] & 0x3F) << 6 |
+                             ((unsigned char)v[i + 2] & 0x3F)
+                :             ((b & 0x07) << 18) | ((unsigned char)v[i + 1] & 0x3F) << 12 |
+                             ((unsigned char)v[i + 2] & 0x3F) << 6 |
+                             ((unsigned char)v[i + 3] & 0x3F);
+            cp.push_back(i);
+            size_t lo = 0, hi = ucd::k_gc_runs_n;
+            while (hi - lo > 1) {
+                const size_t mid = (lo + hi) / 2;
+                if (ucd::k_gc_runs[mid].first <= c) lo = mid; else hi = mid;
+            }
+            const uint8_t g = ucd::k_gc_runs[lo].gc;
+            if (g != ucd::Nd && g != ucd::Nl && g != ucd::No) digits = false;
+            i += len;
+        }
+        const size_t n = cp.size();
+        if (!digits || n < 2) { next.push_back(s); continue; }
+        const size_t k = n % 3 ? (size_t)(n % 3) : 3;
+        for (size_t a = 0, step = k; a < n; a += step, step = 3) {
+            const size_t b = std::min(a + step, n);
+            /* The last group ends at the span's end, not at cp[b]: b is n there, past the
+             * vector, and the bytes it would read are uninitialised heap. */
+            const uint32_t end = b == n ? (uint32_t)v.size() : (uint32_t)cp[b];
+            next.push_back({ s.begin + (uint32_t)cp[a], s.begin + end });
+        }
+    }
+    p.spans.swap(next);
+}
+
 void rebuild(Pieces& p, const std::vector<std::string>& words) {
     std::string buf;
     std::vector<TokSpan> spans;
@@ -1224,11 +1295,13 @@ void bpe_word(const TokEncoder& e, std::string_view w, std::vector<int32_t>& out
      * without it, the text table with it. */
     const int32_t whole = eow && !raw ? table.find(std::string(w) + e.eow) : table.find(w);
     if (whole >= 0 && (e.types[whole] == RAD_TT_USER_DEFINED ||
-                       (e.ignore_merges && e.types[whole] != RAD_TT_CONTROL))) {
+                       (e.ignore_merges && e.types[whole] == RAD_TT_NORMAL))) {
         out.push_back(whole);
         return;
     }
-    const uint8_t known = whole >= 0 ? e.self_merges[whole].load(std::memory_order_relaxed) : 0;
+    const bool whole_ok = whole >= 0 && (e.types[whole] == RAD_TT_NORMAL ||
+                                         e.types[whole] == RAD_TT_USER_DEFINED);
+    const uint8_t known = whole_ok ? e.self_merges[whole].load(std::memory_order_relaxed) : 0;
     if (known == 1) {
         out.push_back(whole);
         return;
@@ -1244,14 +1317,17 @@ void bpe_word(const TokEncoder& e, std::string_view w, std::vector<int32_t>& out
     } else {
         for (size_t i = 0; i < n; ) {
             const size_t len = std::min(unicode_len_utf8(w[i]), n - i);
-            syms.push_back({ (uint32_t)i, (uint32_t)len,
-                             eow && i + len == n ? table.find(std::string(w.substr(i, len)) + e.eow)
-                                                 : table.find(w.substr(i, len)) });
+            int32_t id = eow && i + len == n ? table.find(std::string(w.substr(i, len)) + e.eow)
+                                             : table.find(w.substr(i, len));
+            if (id >= 0 && e.types[id] != RAD_TT_NORMAL && e.types[id] != RAD_TT_USER_DEFINED &&
+                !(e.bytelevel && e.types[id] == RAD_TT_BYTE))
+                id = -1;
+            syms.push_back({ (uint32_t)i, (uint32_t)len, id });
             i += len;
         }
     }
     bpe_merge(syms, e.merges, sc.merge);
-    if (whole >= 0 && known == 0) {
+    if (whole_ok && known == 0) {
         const bool itself = syms.size() == 1 && syms[0].id == whole;
         e.self_merges[whole].store(itself ? 1 : 2, std::memory_order_relaxed);
     }
@@ -1276,9 +1352,12 @@ void bpe_word(const TokEncoder& e, std::string_view w, std::vector<int32_t>& out
         } else if (e.bytelevel) {
             for (size_t k = 0; k < str.size(); ) {
                 const size_t m = std::min(unicode_len_utf8(str[k]), str.size() - k);
-                const int32_t b = eow && last && k + m == str.size()
-                                      ? e.text.find(std::string(str.substr(k, m)) + e.eow)
-                                      : e.text.find(str.substr(k, m));
+                int32_t b = eow && last && k + m == str.size()
+                                ? e.text.find(std::string(str.substr(k, m)) + e.eow)
+                                : e.text.find(str.substr(k, m));
+                if (b >= 0 && e.types[b] != RAD_TT_NORMAL && e.types[b] != RAD_TT_USER_DEFINED &&
+                    e.types[b] != RAD_TT_BYTE)
+                    b = -1;
                 if (b >= 0) out.push_back(b);
                 else RAD_WARN("tokenizer: no token for byte-level piece '%s'",
                               std::string(str.substr(k, m)).c_str());
@@ -1345,8 +1424,10 @@ void unigram(const Vocab& v, const TokEncoder& e, const std::string& text,
         for (size_t l = 1; l <= max_len; ++l) {
             const int32_t id = e.text.find(std::string_view(text.data() + i, l));
             if (id < 0) continue;
+            const uint8_t ty = v.type(id);
+            if (ty != RAD_TT_NORMAL && ty != RAD_TT_USER_DEFINED) continue;
             if (l == cp_len) matched_whole_cp = true;
-            const double sc = v.type(id) == RAD_TT_USER_DEFINED ? 0.0 : (double)v.score(id);
+            const double sc = ty == RAD_TT_USER_DEFINED ? 0.0 : (double)v.score(id);
             const double cand = best[i].score + sc;
             if (cand > best[i + l].score) best[i + l] = { id, i, cand };
         }
@@ -1417,8 +1498,13 @@ void wordpiece(const Vocab& v, const TokEncoder& e, const Pieces& p, std::vector
             const size_t pre = i > 0 ? 2 : 0;
             size_t len = rest.size();
             int32_t id = -1;
-            for (; len > pre; --len)
-                if ((id = e.text.find(rest.substr(0, len))) >= 0) break;
+            for (; len > pre; --len) {
+                const int32_t cand = e.text.find(rest.substr(0, len));
+                if (cand >= 0 && (v.type(cand) == RAD_TT_NORMAL || v.type(cand) == RAD_TT_USER_DEFINED)) {
+                    id = cand;
+                    break;
+                }
+            }
             if (id < 0) { ok = false; break; }
             piece.push_back(id);
             i += len - pre;
@@ -1444,6 +1530,13 @@ int encode_normalized(const Vocab& v, const TokEncoder& e, std::vector<int32_t>&
         switch (st.step.kind) {
             case RAD_PRE_SPLIT:
                 apply_split(p, *st.re, (int)st.step.iarg, (st.step.flags & 1) != 0, sc);
+                break;
+            case RAD_PRE_DIGIT_GROUPS3:
+                /* Isolated, no invert, always: the emitter produces the step only for an
+                 * Isolated, non-inverted Split, and the digit runs live in the gaps only
+                 * there. */
+                apply_split(p, *st.re, TOK_SPLIT_ISOLATED, false, sc);
+                apply_digit_groups3(p);
                 break;
             case RAD_PRE_BYTELEVEL:
                 apply_bytelevel(p, st, (int)k == e.defer_bytelevel, sc);
@@ -1553,27 +1646,25 @@ int Tokenizer::init(std::shared_ptr<const Vocab> v) {
     return RAD_OK;
 }
 
-int Tokenizer::encode(std::string_view text, std::vector<int32_t>& out,
-                      bool add_special, bool parse_special) const {
-    if (!v_ || !v_->ready()) return RAD_E_STATE;
-    const TokEncoder& e = *v_->enc_;
-
+static int encode_impl(const Vocab& v, const TokEncoder& e, bool use_cache, std::string_view text,
+                       std::vector<int32_t>& out, bool add_special, bool parse_special,
+                       const std::vector<std::pair<size_t, size_t>>* no_special) {
     /* Cut the text into (raw, token, raw, ...) around special tokens before any other step, so
-     * the pre-tokeniser never splits one. With parse_special off, control tokens are ordinary
-     * text (see encode() in tokenizer.h). */
+     * the pre-tokeniser never splits one. With parse_special off, or inside a no_special span,
+     * control tokens are ordinary text (see encode() in tokenizer.h). */
     std::vector<SpecialFrag> frags;
-    e.specials.split(text, parse_special, frags);
+    e.specials.split(text, parse_special, frags, no_special);
 
     /* No second BOS when the text already opens with one (a client-rendered chat template); a
      * doubled BOS is a sequence the model never saw in training. */
-    if (add_special && v_->add_bos() && v_->bos() >= 0) {
+    if (add_special && v.add_bos() && v.bos() >= 0) {
         int32_t first = -1;
         for (const SpecialFrag& f : frags) {
             if (f.id < 0 && f.len == 0) continue;
             first = f.id;
             break;
         }
-        if (first != v_->bos()) out.push_back(v_->bos());
+        if (first != v.bos()) out.push_back(v.bos());
     }
 
     EncodeScratch sc;
@@ -1585,22 +1676,38 @@ int Tokenizer::encode(std::string_view text, std::vector<int32_t>& out,
         /* The cache is keyed on the segment's bytes, so a segment whose ids also depend on
          * starting the text bypasses it. */
         const bool at_start = f.off == 0;
+        const bool seg_ps = parse_special &&
+                            !(no_special && overlaps_any(f.off, (size_t)f.off + f.len, *no_special));
         /* A segment's ids also depend on parse_special when added tokens are matched in its
          * normalised text; the cache holds only the parse_special form. */
-        if (!use_cache_ || seg.size() < kSegmentCacheMin || (at_start && e.prepend_first) ||
-            (e.has_nspecials && !parse_special)) {
-            RAD_TRY(encode_segment(*v_, e, seg, out, sc, words, at_start, parse_special));
+        if (!use_cache || seg.size() < Tokenizer::kSegmentCacheMin || (at_start && e.prepend_first) ||
+            (e.has_nspecials && !seg_ps)) {
+            RAD_TRY(encode_segment(v, e, seg, out, sc, words, at_start, seg_ps));
             continue;
         }
         const uint64_t h = tok_hash(seg);
         if (e.cache.lookup(seg, h, out)) continue;
         const size_t start = out.size();
-        RAD_TRY(encode_segment(*v_, e, seg, out, sc, words, at_start, parse_special));
+        RAD_TRY(encode_segment(v, e, seg, out, sc, words, at_start, seg_ps));
         e.cache.insert(seg, h, out.data() + start, out.size() - start);
     }
 
-    if (add_special && v_->add_eos() && v_->eos() >= 0) out.push_back(v_->eos());
+    if (add_special && v.add_eos() && v.eos() >= 0) out.push_back(v.eos());
     return RAD_OK;
+}
+
+int Tokenizer::encode(std::string_view text, std::vector<int32_t>& out,
+                      bool add_special, bool parse_special) const {
+    if (!v_ || !v_->ready()) return RAD_E_STATE;
+    return encode_impl(*v_, *v_->enc_, use_cache_, text, out, add_special, parse_special, nullptr);
+}
+
+int Tokenizer::encode_no_special_spans(
+    std::string_view text, std::vector<int32_t>& out, bool add_special,
+    const std::vector<std::pair<size_t, size_t>>& no_special_spans) const {
+    if (!v_ || !v_->ready()) return RAD_E_STATE;
+    return encode_impl(*v_, *v_->enc_, use_cache_, text, out, add_special, /*parse_special=*/true,
+                       no_special_spans.empty() ? nullptr : &no_special_spans);
 }
 
 Tokenizer::CacheStats Tokenizer::cache_stats() const {
@@ -1766,7 +1873,6 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids, bool render_speci
 Detokenizer::Detokenizer(std::shared_ptr<const Vocab> v, std::vector<std::string> stops,
                          bool render_special, const std::vector<std::string>& preserved)
     : v_(std::move(v)), stops_(std::move(stops)), render_special_(render_special) {
-    track_controls_ = v_ && v_->chat_template() == kQwen4Chat;
     /* `preserved` holds the markers the chat parser scans for (`<function name="`, `</param>`,
      * `<think>`), which are not necessarily tokens: MiniCPM5 spells the first as the control
      * token `<function` plus text. So each marker is tokenised with parse_special on, and the
@@ -1835,8 +1941,6 @@ size_t Detokenizer::safe_prefix() const {
     /* (3) a space a BPEDecoder suffix may have produced on what turns out to be the last token. */
     if (hold_space_ && !pending_.empty() && pending_.back() == ' ')
         cut = std::min(cut, pending_.size() - 1);
-    for (const auto& c : pending_controls_)
-        if (c.at < cut && c.at + c.size > cut) { cut = c.at; break; }
     return cut;
 }
 
@@ -1907,26 +2011,7 @@ size_t utf8_valid_prefix(std::string_view s) {
     return i;
 }
 
-std::string Detokenizer::take_prefix(size_t bytes) {
-    const std::string_view raw(pending_.data(), bytes);
-    std::string out = utf8_sanitize(raw);
-    size_t keep = 0;
-    for (auto c : pending_controls_) {
-        if (c.at + c.size <= bytes) {
-            c.at = utf8_sanitize(raw.substr(0, c.at)).size();
-            controls_.push_back(c);
-        } else if (c.at >= bytes) {
-            c.at -= bytes;
-            pending_controls_[keep++] = c;
-        }
-    }
-    pending_controls_.resize(keep);
-    pending_.erase(0, bytes);
-    return out;
-}
-
 std::string Detokenizer::push(int32_t token) {
-    controls_.clear();
     if (!v_ || !v_->ready() || stopped_) return {};
 
     /* One Tokenizer per stream, set up on the first push, to avoid a shared_ptr refcount round
@@ -1944,8 +2029,6 @@ std::string Detokenizer::push(int32_t token) {
     if (counts) first_ = false;
     if (strip_left_ > 0 && !p.empty()) strip_leading(p, strip_, &strip_left_);
 
-    if (track_controls_ && v_->type(token) == RAD_TT_CONTROL && !p.empty())
-        pending_controls_.push_back({pending_.size(), p.size(), token});
     all_ += p;
     pending_ += p;
 
@@ -1956,9 +2039,7 @@ std::string Detokenizer::push(int32_t token) {
     if (!armed_) {
         const size_t n = arm_after_.size();
         const size_t start = arm_scanned_ >= n ? arm_scanned_ - n + 1 : 0;
-        const size_t m = track_controls_
-            ? (v_->type(token) == RAD_TT_CONTROL && p == arm_after_ ? all_.size() - p.size() : std::string::npos)
-            : all_.find(arm_after_, start);
+        const size_t m = all_.find(arm_after_, start);
         arm_scanned_ = all_.size();
         if (m == std::string::npos) {
             from = std::string::npos;
@@ -1978,24 +2059,31 @@ std::string Detokenizer::push(int32_t token) {
             if (m != std::string::npos && m < best) { best = m; which = &s; }
         }
         if (which) {
-            std::string out = take_prefix(best);
+            std::string out = pending_.substr(0, best);
             pending_.clear();
-            pending_controls_.clear();
             stopped_ = true;
             stop_hit_ = *which;
-            return out;
+            return utf8_sanitize(out);
         }
     }
 
     const size_t cut = safe_prefix();
     if (cut == 0) return {};
-    return take_prefix(cut);
+    /* Sanitised straight out of pending_, which keeps its storage for the next token. */
+    std::string out = utf8_sanitize(std::string_view(pending_).substr(0, cut));
+    pending_.erase(0, cut);
+    return out;
 }
 
 std::string Detokenizer::flush() {
-    controls_.clear();
-    if (hold_space_ && !pending_.empty() && pending_.back() == ' ') pending_.pop_back();
-    return take_prefix(pending_.size());
+    /* End of stream: release everything held back. An incomplete UTF-8 tail (a length limit can
+     * stop mid-codepoint) leaves as U+FFFD, since raw invalid bytes cannot go into a JSON
+     * string. */
+    std::string out;
+    out.swap(pending_);
+    /* The held space was a suffix on the last token, which HuggingFace's BPEDecoder drops. */
+    if (hold_space_ && !out.empty() && out.back() == ' ') out.pop_back();
+    return utf8_sanitize(out);
 }
 
 /* ================================================================== UTF-8 unicode helpers

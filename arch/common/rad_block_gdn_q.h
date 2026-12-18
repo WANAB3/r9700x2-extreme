@@ -1,11 +1,11 @@
 /* rad_block_gdn_q.h -- the gated-delta-net block over LinearQ projections.
  *
  * The architecture (A_log convention, in-kernel L2 norm of q and k, the two declared paths,
- * `num_accepted`) is documented in rad_block_gdn.h and does not change with the weight format.
+ * `num_accepted`) is documented in rad_block_gdn_q.h and does not change with the weight format.
  *
  * ============================== a AND b SPLIT OUT; z FUSED ==============================
  *
- * rad_block_gdn.h fuses in_proj_qkv, in_proj_a and in_proj_b into one weight. Here the
+ * rad_block_gdn_q.h fuses in_proj_qkv, in_proj_a and in_proj_b into one weight. Here the
  * checkpoint prevents it:
  *
  *   in_proj_qkv.weight   F8_E4M3 [10240, 5120]   with weight_scale_inv [80, 40]
@@ -116,6 +116,10 @@ struct GdnQ {
      * projection would queue behind. Its concurrent buffers cost memory (at Qwen3.8-27B TP2: +70
      * MiB arena and +33 MiB queues a card) for about +1 % at one stream. */
     bool       ab_lane = false;
+    /* Set by the architecture before declare on the smallest layer index with a GDN block. Under
+     * chaining that layer's step does the empty lane-1 join that keeps the next step's prefill
+     * off its lane-1 stall (see step()'s else branch). */
+    bool       first_gdn = false;
     rad_weight w_a_log = 0, w_dt_bias = 0, w_out_norm = 0;
     LinearQ  in{}, out{};
     NormQuant nq_h{};
@@ -123,9 +127,6 @@ struct GdnQ {
 
     rad_op op_ab = 0;
     rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;   /* prefill */
-    /* Optional fused prefill gated-norm + width-128 FWHT + per-128 int8 quantiser (skips q_o). */
-    rad_op op_gnorm_had = 0;
-    bool   gnorm_write_o = true;
     rad_op op_conv_update = 0, op_recur = 0;                          /* decode */
     /* `gdn_conv_recurrent_update`, if it resolves: the pair above in one launch, with the
      * convolution in the recurrent update's prologue. The pair is declared either way; cr_rows is
@@ -156,6 +157,9 @@ struct GdnQ {
     bool ar_out = false;
     /* Which wires that consumer takes (ArOut, rad_linear.h); set before declare. */
     int  ar_out_take = kArOutNorm;
+    /* Set by the architecture: every sequence of a step is a whole prompt, so the chunked scan
+     * starts each from a zero state rather than the cache's. */
+    bool fresh_state = false;
 
     /* `fold`: the previous block left its delta in `w.h.x` for this norm to add. `add_out`: the
      * next block will not add, so this one issues the trailing add. See rad_linear.h. */
@@ -209,7 +213,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         return RAD_E_INVAL;
     }
 
-    /* The query scale is required; rad_block_gdn.h explains why the gated norm does not cancel
+    /* The query scale is required; rad_block_gdn_q.h explains why the gated norm does not cancel
      * it. */
     const double q_scale = 1.0 / std::sqrt((double)cfg.head_k);
 
@@ -429,7 +433,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                        RAD_INT("conv_width", cfg.conv_width)),
                             RAD_WEIGHTS(w_conv)),
                         {w.in.x}, {w.q, w.k, w.v});
-    /* `state_form`: anchor when speculating, else per_candidate (rad_block_gdn.h explains). */
+    /* `state_form`: anchor when speculating, else per_candidate (rad_block_gdn_q.h explains). */
     op_recur = rw(b, RAD_OP(b, "gdn_recurrent_update",
                       RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
                                  RAD_INT("head_v", cfg.head_v),
@@ -451,7 +455,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     /* The conv + recurrent fold. Its window is a register preload, so the band stops at eight
      * tokens per sequence. Optional (no RAD_ARCH_TRY): without it the pair runs. */
     {
-        const int64_t hi = g.max_tok < 10 ? g.max_tok : 10;
+        const int64_t hi = g.max_tok < 8 ? g.max_tok : 8;
         /* The fold's rotated epilogue writes one scale per (row, 128), or per 256 for an IQ8R
          * trunk's codes (ActQ::g8; `group`, stated to that form alone: last, and cut off
          * otherwise), where this rank's value heads pair up. */
@@ -515,21 +519,6 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                              RAD_SHARD_COL, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
                              cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
                              cfg.uneven() ? cfg.v_first * cfg.head_v + v_dim : 0));
-
-    /* Optional fused prefill gated-norm + width-128 FWHT + per-128 int8 quantiser when
-     * out-projection reads group=128 rotated int8 codes and the plugin provides the op. */
-    if (w.o.cq() && w.o.q8_rot && w.o.g8 == RAD_SCALE_GROUP && cfg.head_v == 128 &&
-        rad_op_declared(b, "gdn_gated_rmsnorm_had_quant_i8g")) {
-        gnorm_write_o = !out.i8 || out.op_q || out.bf16 || out.ggml ||
-                        out.row_i8 || out.w4 || out.viewed || out.plain_bf16_view;
-        op_gnorm_had = rw(b, RAD_OP(b, "gdn_gated_rmsnorm_had_quant_i8g",
-                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", cfg.head_v),
-                                         RAD_F64("eps", g.eps), RAD_STR("act", cfg.act)),
-                              RAD_WEIGHTS(w_out_norm)),
-                          {w.o.x, w.in.x},
-                          gnorm_write_o ? std::initializer_list<rad_buf>{w.o.x, w.o.cq(), w.o.cs()}
-                                        : std::initializer_list<rad_buf>{w.o.cq(), w.o.cs()});
-    }
 
     if (g.world > 1)
         op_ar = decl_all_reduce(b, g, w.h.x);
@@ -613,7 +602,8 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             RAD_ISSUE(c, op_scan,
                       brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
                       brows(w.gdec, T), brows(w.beta, T),
-                      kv_cache(kv_state, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                      fresh_state ? RAD_NONE : kv_cache(kv_state, layer),
+                      praw(batch->cu_seqlens + D, RAD_I32, P + 1),
                       brows(w.o.x, T), kv_cache(kv_state, layer),
                       praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
             RAD_ISSUE_N(c, op_gnorm, PT,
@@ -686,6 +676,15 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         in.step(c, w.h, w.in.x, T);
         rad_lane_join(c, 1, 0);
     } else {
+        /* Under chained launches lane 1 is otherwise never joined in a step. With it unjoined, the
+         * queued prefill steps after ran ~7% slower at 8k on qwen3.5-35B-A3B (one RX 7900 XTX). One
+         * empty join per step, in the first GDN layer, restores them; the mechanism is not
+         * understood. */
+        if (first_gdn && ab_lane && rad_chain_on() && T <= 64 && rad_lane_join(c, 0, 1) == RAD_OK &&
+            rad_lane(c, 1) == RAD_OK) {
+            rad_lane(c, 0);
+            rad_lane_join(c, 1, 0);
+        }
         in.step(c, w.h, w.in.x, T);
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     }
@@ -828,28 +827,19 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, op_scan,
                   brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
                   brows(w.gdec, T), brows(w.beta, T),
-                  kv_cache(kv_state, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                  fresh_state ? RAD_NONE : kv_cache(kv_state, layer),
+                  praw(batch->cu_seqlens + D, RAD_I32, P + 1),
                   brows(w.o.x, T), kv_cache(kv_state, layer),
                   praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
         }
         if (cut) {
             for (int64_t r0 = 0; r0 < T; r0 += pieces->rows) {
                 const int64_t n = T - r0 < pieces->rows ? T - r0 : pieces->rows;
-                if (op_gnorm_had) {
-                    RAD_ISSUE_N(c, op_gnorm_had, n,
-                                brow_slice(w.o.x, r0, n, v_dim),
-                                bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
-                                RAD_W(w_out_norm),
-                                gnorm_write_o ? brow_slice(w.o.x, r0, n, v_dim) : RAD_NONE,
-                                brow_slice(w.o.cq(), r0, n, v_dim),
-                                brow_slice(w.o.cs(), r0, n, v_dim / RAD_SCALE_GROUP));
-                } else {
-                    RAD_ISSUE_N(c, op_gnorm, n,
-                                brow_slice(w.o.x, r0, n, v_dim),
-                                bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
-                                RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
-                    q_o.step(c, T, r0, n);
-                }
+                RAD_ISSUE_N(c, op_gnorm, n,
+                            brow_slice(w.o.x, r0, n, v_dim),
+                            bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+                            RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
+                q_o.step(c, T, r0, n);
                 out.step(c, w.o, w.h.x, T, r0, n);
                 if (r0 + n < T) pieces->hand(r0, n);
             }
@@ -857,22 +847,14 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         }
         /* Per token, so a row slice over the prefill rows only; the recurrent kernel already
          * gated the decode rows. */
-        if (op_gnorm_had) {
-            RAD_ISSUE_N(c, op_gnorm_had, PT,
-                        brow_slice(w.o.x, DT, PT, v_dim),
-                        bcol_at(w.in.x, DT, in_w, conv_dim, v_dim, PT),
-                        RAD_W(w_out_norm),
-                        gnorm_write_o ? brow_slice(w.o.x, DT, PT, v_dim) : RAD_NONE,
-                        brow_slice(w.o.cq(), DT, PT, v_dim),
-                        brow_slice(w.o.cs(), DT, PT, v_dim / RAD_SCALE_GROUP));
-        } else {
-            RAD_ISSUE_N(c, op_gnorm, PT,
-                        brow_slice(w.o.x, DT, PT, v_dim),
-                        bcol_at(w.in.x, DT, in_w, conv_dim, v_dim, PT),
-                        RAD_W(w_out_norm), brow_slice(w.o.x, DT, PT, v_dim));
-            /* Only the prefill rows are quantised here; the decode kernel quantises in its epilogue. */
-            q_o.step(c, T, DT, PT);
-        }
+        RAD_ISSUE_N(c, op_gnorm, PT,
+                    brow_slice(w.o.x, DT, PT, v_dim),
+                    bcol_at(w.in.x, DT, in_w, conv_dim, v_dim, PT),
+                    RAD_W(w_out_norm), brow_slice(w.o.x, DT, PT, v_dim));
+        /* Only the prefill rows are quantised here; the decode kernel quantises in its epilogue.
+         * The chunked scan cannot: its workgroup is a chunk, not a row, so it cannot reduce a
+         * row group's amax. */
+        q_o.step(c, T, DT, PT);
     }
 
     out.step(c, w.o, w.h.x, T);

@@ -1408,6 +1408,7 @@ static int declare_audio(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     lay.in_name          = "conv_pre";
     lay.out_name         = "conv_post";
     lay.act_out          = "activation_post";
+    lay.act_decl         = "act_post";  /* the name every baked container holds it under */
     lay.out_act          = "clamp";
     lay.out_buf          = "mono";
     lay.down_filter      = "downsample.lowpass.filter";
@@ -1907,8 +1908,11 @@ static int declare_ups(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 const int kVEncGeomN = 25, kAEncGeomN = 13;
 
 static bool venc_geom(int64_t frames, int64_t h, int64_t w, int32_t* out) {
-    if (frames < 1 || frames > kEncMaxFrames || h < kVaeRatio || w < kVaeRatio ||
-        h % kVaeRatio || w % kVaeRatio)
+    /* VAE downscales spatially by kVaeRatio (16) and op_ve_fold packs kPatch x kPatch (2x2)
+     * latent patches, so encoded pixel dimensions must be positive multiples of kVaeRatio * kPatch. */
+    const int64_t mult = (int64_t)kVaeRatio * kPatch;
+    if (frames < 1 || frames > kEncMaxFrames || h < mult || w < mult ||
+        h % mult || w % mult)
         return false;
     const int64_t clip = frames == 1 ? 1 : kVaeClipLength;
     const int64_t n_clips = frames == 1 ? 1 : (frames + kVaeClipLength - 1) / kVaeClipLength;

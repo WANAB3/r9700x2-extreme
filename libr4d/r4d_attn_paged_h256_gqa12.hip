@@ -7,7 +7,6 @@
 //
 // No head_dim 128 leg: nothing in scope is gqa 12 at 128, so those entry points are not built.
 #define R4D_ATTN_GQA  12
-#define G8_MAX_DECODE_ROWS 192
 #define R4D_ATTN_H128 0
 // KV page of 4 tokens (as in the gqa6-bs4 unit for the same layers at four ranks; 16 elsewhere).
 // The QSA indexer selects 4-token blocks, so a selected block is a page and sparse attention is
@@ -18,7 +17,6 @@
 // pages at 4 (RadKVGroupDecl takes the block size from the resolved kernel). A row saying 16 here
 // would refuse at issue rather than at declare.
 #define G8_BLOCK_SIZE 4
-#define G8_TREE 1
 /* The sparse launch's prefill form (r4d_attn_usel.h): the launcher's geometry (eight waves, a
  * launch row each, staging for themselves), then the one r4d_selftest --perfusel times against it
  * (sixteen rows a tile behind eight stager waves). */

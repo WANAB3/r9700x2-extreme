@@ -58,11 +58,15 @@ std::string data_url(const std::string& bytes) {
  * is queued: unknown fields, a missing or non-string prompt, n outside 1..lanes, url output (no
  * picture is stored), a transparent jpeg, previews without a stream, a step count on a model with
  * its own schedule, half a size (naming the half that is missing), a malformed or oversized size,
- * guidance without a negative prompt, and pictures sent to the endpoint that takes none. */
+ * guidance without a negative prompt, pictures sent to the endpoint that takes none, and a
+ * priority that is not a 32-bit integer. */
 TEST(an_images_request_that_cannot_be_served_names_its_field) {
     Images s;
     s.img.inf.fixed_schedule = true;
     s.img.inf.fixed_steps = 8;
+    const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK_EQ(caps.value("image_fixed_steps", -1), 8);
+    CHECK(!caps.contains("image_default_steps") && !caps.contains("image_max_steps"));
     struct Case { json body; const char* param; };
     const Case cases[] = {
         { { { "prompt", "x" }, { "wobble", 1 } }, "wobble" },
@@ -80,6 +84,8 @@ TEST(an_images_request_that_cannot_be_served_names_its_field) {
         { { { "prompt", "x" }, { "size", "2048x2048" } }, "size" },
         { { { "prompt", "x" }, { "true_cfg_scale", 4.0 } }, "true_cfg_scale" },
         { { { "prompt", "x" }, { "image", "data:image/png;base64,AAAA" } }, "image" },
+        { { { "prompt", "x" }, { "priority", 1.5 } }, "priority" },
+        { { { "prompt", "x" }, { "priority", 2147483648LL } }, "priority" },
     };
     for (const Case& c : cases) {
         const json e = s.gen(c.body, 400);
@@ -107,26 +113,53 @@ TEST(an_image_model_names_the_images_endpoints_and_its_capabilities) {
     const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
     CHECK(caps.value("image_generation", false));
     CHECK(caps.value("image_edit", false));
+    CHECK_EQ(caps.value("image_max_batch", -1), 4);
+    CHECK_EQ(caps.value("image_max_ref_images", -1), 2);
+    CHECK_EQ(caps.value("image_max_output_pixels", -1), 4096 * 16 * 16);
+    CHECK_EQ(caps.value("image_size_multiple", -1), 32);
+    CHECK(!caps.value("image_negative_prompt", true));
+    CHECK(!caps.contains("image_default_guidance"));
+    CHECK_EQ(caps.value("image_default_steps", -1), 20);
+    CHECK_EQ(caps.value("image_max_steps", -1), 200);
+    CHECK(!caps.contains("image_fixed_steps"));
+    CHECK(caps.value("image_transparent", false));
+    s.img.inf.pixel_channels = 3;
+    CHECK(!json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"].value("image_transparent", true));
     CHECK(!caps.value("grammar", true));
     CHECK(!caps.value("video", true));
+    CHECK(!caps.value("loras", true));
+}
+
+/* A generator started with adapters says so on its card. */
+TEST(an_image_model_with_adapters_states_loras_on_its_card) {
+    FakeImageGen image;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.images = &image;
+        o.image_model = true;
+        o.gen_lora_acquire = [](const auto&, int32_t*, std::shared_ptr<void>*, std::string*,
+                                std::string*) { return RAD_OK; };
+    }});
+    CHECK(json::parse(f.get("/v1/models").body)["data"][0]["capabilities"].value("loras", false));
 }
 
 /* ================================================================== the request handed over */
 
 /* What reaches the generator: sides rounded down to the model's multiple, steps from `quality`
  * (half the default for low, three quarters for medium) unless named, the seed given or a fresh
- * one under 2^53 (returned for reuse, and JavaScript reads JSON numbers as doubles), and each
- * image's seed counting up from it. */
+ * one under 2^53 (returned for reuse, and JavaScript reads JSON numbers as doubles), each
+ * image's seed counting up from it, and the priority, 0 unless given. */
 TEST(the_generator_gets_rounded_sizes_quality_steps_and_a_readable_seed) {
     if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     const json a = s.gen({ { "prompt", "x" }, { "size", "300x200" }, { "quality", "low" },
-                           { "seed", 5 }, { "n", 2 } });
+                           { "seed", 5 }, { "n", 2 }, { "priority", -1 } });
+    CHECK_EQ(s.last().priority, -1);
     CHECK_EQ(s.last().width, 288);
     CHECK_EQ(s.last().height, 192);
     CHECK_EQ(s.last().steps, 10);
     CHECK_EQ(s.last().seed, (uint64_t)5);
     CHECK_EQ(a.value("size", ""), std::string("288x192"));
+    CHECK_EQ(a.value("model", ""), std::string("test-model"));   /* the model that made them */
     REQUIRE(a["data"].size() == 2);
     CHECK_EQ(a["data"][1]["seed"].get<uint64_t>(), (uint64_t)6);
     std::vector<uint8_t> file;
@@ -134,6 +167,7 @@ TEST(the_generator_gets_rounded_sizes_quality_steps_and_a_readable_seed) {
     CHECK(file.size() > 8 && file[1] == 'P' && file[2] == 'N' && file[3] == 'G');
 
     s.gen({ { "prompt", "x" }, { "quality", "medium" } });
+    CHECK_EQ(s.last().priority, 0);
     CHECK_EQ(s.last().steps, 15);
     CHECK_EQ(s.last().width, 256);
     CHECK_EQ(s.last().height, 128);
@@ -331,6 +365,9 @@ TEST(guidance_follows_the_model_cards_terms_and_its_default_negative) {
     s.img.inf.has_default_negative = true;
     s.img.inf.default_negative = "";
     s.img.inf.pixel_channels = 3;
+    const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK(caps.value("image_negative_prompt", false));
+    CHECK_EQ(caps.value("image_default_guidance", -1.0), 4.5);
     s.gen({ { "prompt", "a fox" } });
     REQUIRE(!s.img.got.empty());
     CHECK(s.last().has_neg);
@@ -358,9 +395,42 @@ TEST(an_auto_background_follows_the_pictures_alpha) {
     CHECK_EQ(edit(opaque).value("background", ""), std::string("opaque"));
     CHECK_EQ(edit(half).value("background", ""), std::string("transparent"));
     CHECK_EQ(s.gen({ { "prompt", "x" } }).value("background", ""), std::string("opaque"));
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT;
     const json m = json::parse(s.post("/v1/images/edits",
         { { "prompt", "x" }, { "image", data_url(opaque) }, { "mask", data_url(png(10, 10, 0, 0)) } }).body);
     CHECK_EQ(str_at(m["error"], "param"), std::string("mask"));
+}
+
+TEST(mask_discovery_matches_image_edit_admission) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    const json body = { { "prompt", "x" }, { "size", "64x64" },
+                        { "image", data_url(png(64, 64, 255, 255)) },
+                        { "mask", data_url(png(64, 64, 0, 255)) } };
+    auto caps = [&] {
+        return json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
+    };
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT;
+    CHECK_EQ(caps()["image_edit_mask"], true);
+    REQUIRE_EQ(s.post("/v1/images/edits", body).status, 200);
+    CHECK(s.last().inpaint);
+    CHECK_EQ(s.last().cond_opts, (int32_t)RAD_GEN_COND_INPAINT);
+    REQUIRE_EQ(s.last().inp_mask.size(), (size_t)16);
+    CHECK_EQ(s.last().inp_mask.front(), 1.0f);
+    CHECK_EQ(s.last().inp_mask.back(), 0.0f);
+    json unmasked = body;
+    unmasked.erase("mask");
+    s.img.inf.cond_opts = 0;
+    CHECK_EQ(caps()["image_edit_mask"], false);
+    const auto r = s.post("/v1/images/edits", body);
+    CHECK_EQ(r.status, 400);
+    CHECK_EQ(str_at(json::parse(r.body)["error"], "param"), std::string("mask"));
+    REQUIRE_EQ(s.post("/v1/images/edits", unmasked).status, 200);
+    CHECK(!s.last().inpaint);
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT;
+    s.img.inf.max_refs = 0;
+    CHECK_EQ(caps()["image_edit_mask"], false);
+    CHECK_EQ(s.post("/v1/images/edits", body).status, 501);
 }
 
 /* ================================================================== failures */
@@ -405,8 +475,8 @@ TEST(a_generators_failure_is_a_400_or_a_500_streamed_or_not) {
 
 /* ================================================================== the wire forms */
 
-/* An upload as multipart form-data: fields arrive as text (n as "2") and pictures as `image[]`
- * parts. */
+/* An upload as multipart form-data: fields arrive as text (n as "2", priority as "-1") and
+ * pictures as `image[]` parts. */
 TEST(a_multipart_edit_reads_text_fields_and_picture_parts) {
     if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
@@ -415,6 +485,7 @@ TEST(a_multipart_edit_reads_text_fields_and_picture_parts) {
     q.method = "POST";
     q.path = "/v1/images/edits";
     q.form = { FormPart{ "prompt", "", "", "a cat" }, FormPart{ "n", "", "", "2" },
+               FormPart{ "priority", "", "", "-1" },
                FormPart{ "image[]", "a.png", "image/png", pic },
                FormPart{ "image[]", "b.png", "image/png", pic } };
     HttpResponse r = s.f->srv->router().dispatch(q);
@@ -422,6 +493,7 @@ TEST(a_multipart_edit_reads_text_fields_and_picture_parts) {
     CHECK_EQ(json::parse(r.body)["data"].size(), (size_t)2);
     CHECK_EQ(s.last().n, 2);
     CHECK_EQ(s.last().refs.size(), (size_t)2);
+    CHECK_EQ(s.last().priority, -1);
     q.form[1].data = "two";
     CHECK_EQ(s.f->srv->router().dispatch(q).status, 400);
 }
@@ -574,6 +646,46 @@ TEST(an_admitted_image_waits_for_the_previous_adapter_slot) {
         R"({"prompt":"a cup","size":"64x64","loras":["turbo"]})");
     CHECK_EQ(result.status, 200);
     CHECK_EQ(attempts, 2);
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+/* A streamed request in line for an adapter slot waits inside its event stream, which carries the
+ * Front's keepalive comment until the slot frees and the picture follows. */
+TEST(a_streamed_image_waits_for_its_adapter_slot_with_keepalives) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    FakeImageGen image;
+    std::atomic<int> attempts{0};
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.images = &image;
+        o.image_model = true;
+        o.model_id = "image";
+        o.gen_lora_acquire = [&](const auto&, int32_t* slot, std::shared_ptr<void>* hold,
+                                 std::string*, std::string*) {
+            if (++attempts < 3) return RAD_E_FULL;
+            *slot = 0;
+            *hold = std::make_shared<int>(0);
+            return RAD_OK;
+        };
+    }});
+    Front front(TransportOptions{}, /*keepalive_ms=*/20);
+    front.add("image", {}, 5000, false);
+    front.attach("image", {}, f.srv.get());
+    {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/images/generations";
+        q.body = R"({"model":"image","prompt":"a cup","size":"64x64","loras":["busy"],"stream":true})";
+        HttpResponse r = front.forward(std::move(q));
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(attempts.load(), 1);
+        const std::string body = drain(r);
+        CHECK(body.starts_with(": waiting\n\n"));
+        const std::vector<json> ev = sse_events(body);
+        REQUIRE(!ev.empty());
+        CHECK_EQ(ev.back().value("type", ""), std::string("image_generation.completed"));
+        CHECK_EQ(attempts.load(), 3);
+    }
+    front.detach("image", 1000);
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
@@ -947,6 +1059,184 @@ TEST(early_stream_stop_cancels_inflight_image_ticket_and_releases_slot) {
     if (res.on_close) res.on_close(true);
     CHECK(gen.saved->cancel.load());
     CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(vit_ref_area_resizes_vit_separately_and_selects_drop_prefix_edit) {
+    if (!mm::decoder_available()) return;
+    Images s;
+    s.img.inf.max_tokens = 4096;
+    s.img.inf.size_multiple = 16;
+    s.img.inf.ref_area = 1024 * 1024;
+    s.img.inf.vit_ref_area = 384 * 384;
+    s.img.inf.refs_fit_output = false;
+    s.img.inf.drop_prefix = "SYS_GEN";
+    s.img.inf.drop_prefix_edit = "SYS_EDIT_64_LONGER_TURN";
+    s.img.inf.tmpl_text = "SYS_GEN{prompt}";
+    s.img.inf.tmpl_edit = "SYS_EDIT_64_LONGER_TURN{images}{prompt}";
+    s.img.inf.tmpl_image = "Picture {n}: {image}";
+    s.img.inf.tmpl_image_sep = "";
+    s.img.inf.default_negative = " ";
+    s.img.inf.has_default_negative = true;
+    s.img.inf.cfg_original = 0;
+    s.img.inf.default_cfg = 4.0;
+    s.img.inf.default_steps = 40;
+
+    const std::string pic = data_url(png(1600, 1600, 255, 255));
+    const HttpResponse r = s.post("/v1/images/edits",
+                                  { { "prompt", "make blue" },
+                                    { "size", "512x512" },
+                                    { "image", pic } });
+    REQUIRE_EQ(r.status, 200);
+    REQUIRE_EQ(s.img.got.size(), (size_t)1);
+    const gen::Request& req = s.last();
+    REQUIRE_EQ(req.refs.size(), (size_t)1);
+    CHECK_EQ(req.refs[0].w, 1024);
+    CHECK_EQ(req.refs[0].h, 1024);
+    REQUIRE_EQ(s.img.frames.size(), (size_t)1);
+    CHECK(s.img.frames[0].first * s.img.frames[0].second <= 400 * 400);
+    CHECK(s.img.frames[0].first >= 368 && s.img.frames[0].second >= 368);
+    CHECK_EQ(req.pos.n_drop, (int64_t)std::strlen("SYS_EDIT_64_LONGER_TURN"));
+    CHECK_EQ(req.steps, 0);
+    CHECK_NEAR(req.cfg, 4.0f, 1e-6);
+}
+
+TEST(extreme_aspect_image_rejected_with_400) {
+    if (!mm::decoder_available()) return;
+    Images s;
+    s.img.inf.max_tokens = 4096;
+    s.img.inf.size_multiple = 32;
+    s.img.inf.ref_area = 1024 * 1024;
+    s.img.inf.vit_ref_area = 384 * 384;
+    s.img.inf.refs_fit_output = false;
+    s.img.inf.drop_prefix = "SYS_GEN";
+    s.img.inf.drop_prefix_edit = "SYS_EDIT";
+    s.img.inf.tmpl_text = "SYS_GEN{prompt}";
+    s.img.inf.tmpl_edit = "SYS_EDIT{images}{prompt}";
+    s.img.inf.tmpl_image = "Picture {n}: {image}";
+    s.img.inf.tmpl_image_sep = "";
+    s.img.inf.default_negative = " ";
+    s.img.inf.has_default_negative = true;
+    s.img.inf.cfg_original = 0;
+    s.img.inf.default_cfg = 4.0;
+    s.img.inf.default_steps = 40;
+
+    const HttpResponse r_bad = s.post("/v1/images/edits",
+                                      { { "prompt", "extreme aspect" },
+                                        { "size", "auto" },
+                                        { "image", data_url(png(2010, 10, 255, 255)) } });
+    CHECK_EQ(r_bad.status, 400);
+    const json err = json::parse(r_bad.body)["error"];
+    CHECK_EQ(str_at(err, "param"), std::string("image"));
+
+    const HttpResponse r_ok = s.post("/v1/images/edits",
+                                     { { "prompt", "boundary aspect" },
+                                       { "size", "1024x1024" },
+                                       { "image", data_url(png(2000, 10, 255, 255)) } });
+    CHECK_EQ(r_ok.status, 200);
+}
+
+TEST(masked_edit_rejected_when_vit_ref_area_set) {
+    if (!mm::decoder_available()) return;
+    Images s;
+    s.img.inf.max_tokens = 4096;
+    s.img.inf.size_multiple = 32;
+    s.img.inf.ref_area = 1024 * 1024;
+    s.img.inf.vit_ref_area = 384 * 384;
+    s.img.inf.refs_fit_output = false;
+
+    const std::string pic = data_url(png(64, 64, 255, 255));
+    const std::string msk = data_url(png(64, 64, 0, 128));
+    const HttpResponse r = s.post("/v1/images/edits",
+                                  { { "prompt", "inpaint" },
+                                    { "size", "512x512" },
+                                    { "image", pic },
+                                    { "mask", msk } });
+    CHECK_EQ(r.status, 400);
+    const json err = json::parse(r.body)["error"];
+    CHECK_EQ(str_at(err, "param"), std::string("mask"));
+    CHECK(s.img.got.empty());
+}
+
+TEST(multi_ref_multipart_size_auto_uses_last_ref_aspect) {
+    if (!mm::decoder_available()) return;
+    Images s;
+    s.img.inf.max_tokens = 4096;
+    s.img.inf.size_multiple = 32;
+    s.img.inf.max_refs = 3;
+    s.img.inf.ref_area = 1024 * 1024;
+    s.img.inf.vit_ref_area = 384 * 384;
+    s.img.inf.refs_fit_output = false;
+    s.img.inf.drop_prefix = "SYS_GEN";
+    s.img.inf.drop_prefix_edit = "SYS_EDIT";
+    s.img.inf.tmpl_text = "SYS_GEN{prompt}";
+    s.img.inf.tmpl_edit = "SYS_EDIT{images}{prompt}";
+    s.img.inf.tmpl_image = "Picture {n}: {image}";
+    s.img.inf.tmpl_image_sep = "";
+
+    const std::string wide_png = png(1280, 720, 200, 255);
+    const std::string tall_png = png(600, 800, 100, 255);
+    const std::string sq_png   = png(512, 512, 150, 255);
+
+    /* 2-ref multipart edit with mixed aspect (16:9 + 3:4) and size=auto -> last-ref aspect (3:4). */
+    HttpRequest q2;
+    q2.method = "POST";
+    q2.path   = "/v1/images/edits";
+    q2.form   = { FormPart{ "prompt", "", "", "combine subjects" },
+                  FormPart{ "size", "", "", "auto" },
+                  FormPart{ "image[]", "wide.png", "image/png", wide_png },
+                  FormPart{ "image[]", "tall.png", "image/png", tall_png } };
+    const HttpResponse r2 = s.f->srv->router().dispatch(q2);
+    REQUIRE_EQ(r2.status, 200);
+    REQUIRE_EQ(s.last().refs.size(), (size_t)2);
+    REQUIRE_EQ(s.img.frames.size(), (size_t)2);
+    CHECK(s.last().height > s.last().width);
+    CHECK_EQ(s.last().width % 32, 0);
+    CHECK_EQ(s.last().height % 32, 0);
+
+    /* 3-ref edit (max_refs=3) via JSON image array. */
+    s.img.frames.clear();
+    const HttpResponse r3 = s.post("/v1/images/edits",
+                                   { { "prompt", "three refs" },
+                                     { "size", "auto" },
+                                     { "image", json::array({ data_url(sq_png),
+                                                              data_url(wide_png),
+                                                              data_url(tall_png) }) } });
+    REQUIRE_EQ(r3.status, 200);
+    CHECK_EQ(s.last().refs.size(), (size_t)3);
+    CHECK_EQ(s.img.frames.size(), (size_t)3);
+}
+
+TEST(null_compression_and_partial_images_do_not_leak_previous_int) {
+    Images s;
+    /* output_compression: 95 followed by partial_images: null must not leak 95 into previews, and
+     * n: 2 followed by output_compression: null, partial_images: null must not reject a
+     * non-streaming request or corrupt compression. */
+    const HttpResponse r1 = s.post("/v1/images/generations",
+                                   { { "prompt", "cat" },
+                                     { "output_compression", 95 },
+                                     { "partial_images", nullptr },
+                                     { "stream", true } });
+    REQUIRE_EQ(r1.status, 200);
+    CHECK_EQ(s.last().previews, 0);
+
+    const HttpResponse r2 = s.post("/v1/images/generations",
+                                   { { "prompt", "cat" },
+                                     { "n", 2 },
+                                     { "output_compression", nullptr },
+                                     { "partial_images", nullptr },
+                                     { "stream", false } });
+    REQUIRE_EQ(r2.status, 200);
+    CHECK_EQ(s.last().previews, 0);
+}
+
+TEST(null_image_and_mask_fields_on_generations_are_ignored) {
+    Images s;
+    const HttpResponse r = s.post("/v1/images/generations",
+                                  { { "prompt", "cat" },
+                                    { "image", nullptr },
+                                    { "images", nullptr },
+                                    { "mask", nullptr } });
+    REQUIRE_EQ(r.status, 200);
 }
 
 RAD_TEST_MAIN()

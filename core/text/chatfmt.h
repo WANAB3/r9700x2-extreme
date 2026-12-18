@@ -33,6 +33,11 @@
  * any other type is JSON, and text that does not parse as JSON is taken raw, since models often
  * write Python literals into a tag.
  *
+ * A value written on lines of its own (Qwen's) may hold its own suffix, as a file written through
+ * a tool does when it quotes the format: the suffix ends the value only where the next argument,
+ * the call's close or another call follows. The grammar admits both readings of each suffix
+ * when the request takes several calls; the vendored one ends every value at its first.
+ *
  * Object family (ChatArgs::Object): a call is its name and one object holding the arguments.
  *
  *   Gemma 4              <|tool_call>call:NAME{key:<|"|>text<|"|>,n:3}<tool_call|>
@@ -82,8 +87,9 @@ enum class ChatThink : uint32_t {
 
 /* How a call's arguments are written. The numbering is the ABI's (RAD_CHAT_ARGS_*). */
 enum class ChatArgs : uint32_t {
-    Tagged = 0,  /* each argument in its own tags: arg_prefix NAME .. VALUE arg_value_suffix */
-    Object = 1,  /* one object after the name: `{` key `:` value, ... `}` */
+    Tagged  = 0,  /* each argument in its own tags: arg_prefix NAME .. VALUE arg_value_suffix */
+    Object  = 1,  /* one object after the name: `{` key `:` value, ... `}` */
+    Harmony = 2,  /* OpenAI Harmony multi-channel protocol (GPT-OSS) */
 };
 
 struct ChatFormat {
@@ -171,10 +177,11 @@ struct ChatFormat {
      * reply is unconstrained. */
     std::vector<std::string> triggers;
 
-    bool has_reasoning() const { return !reasoning_close.empty(); }
+    bool has_reasoning() const { return !reasoning_close.empty() || harmony(); }
     bool typed_tags() const { return !arg_json_value_prefix.empty(); }
-    bool has_tools() const { return !name_prefix.empty(); }
+    bool has_tools() const { return !name_prefix.empty() || harmony(); }
     bool object_args() const { return args_form == ChatArgs::Object; }
+    bool harmony() const { return args_form == ChatArgs::Harmony; }
     bool args_envelope() const { return object_args() && !object_args_key.empty(); }
 };
 

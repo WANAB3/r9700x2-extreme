@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 47 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 47, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 50 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 50, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -234,17 +234,20 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
 }
 
-/* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape
- * (the probe keeps its 128 bytes); the batch's cut and bounds sit past its old end. */
+/* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
+ * the batch's cut and bounds sit past its old end. (The probe has since outgrown its 128 bytes --
+ * see the shard trade test below -- so only its size moved.) */
 TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)128);
+    CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)192);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
     CHECK_EQ(offsetof(RadBatch, n_mm_aux), (size_t)504);
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
-    CHECK_EQ(sizeof(RadBatch), (size_t)544);
+    CHECK_EQ(offsetof(RadBatch, filt_b), (size_t)544);           /* ABI 49 */
+    CHECK_EQ(sizeof(RadBatch), (size_t)552);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }
@@ -258,10 +261,45 @@ TEST(the_reference_fields_are_appended_past_the_generator_batchs_end) {
     CHECK_EQ(sizeof(RadGenBatch), (size_t)424);
 }
 
-/* ABI 45: a schedule's own lower bound sits past the generator declaration's old end. */
+/* ABI 45/48: a schedule's own lower bound sits past the generator declaration's old end,
+ * followed by the dual-resolution vision reference area and edit drop prefix. */
 TEST(the_schedule_lower_bound_is_appended_past_the_generator_declarations_end) {
     CHECK_EQ(offsetof(RadGeneratorDecl, sigma_lower), (size_t)376);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)384);
+    CHECK_EQ(offsetof(RadGeneratorDecl, vit_ref_area), (size_t)384);
+    CHECK_EQ(offsetof(RadGeneratorDecl, drop_prefix_edit), (size_t)392);
+}
+
+/* ABI 50: the logit-normal schedule, the Qwen-VL rotary scheme and a reference token's own scale
+ * sit past the generator declaration's old 400-byte end. */
+TEST(the_logit_normal_schedule_and_qwen_positions_are_appended_past_the_declarations_end) {
+    CHECK_EQ(offsetof(RadGeneratorDecl, ln_mu), (size_t)400);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ln_base_px), (size_t)424);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ln_logsnr_max), (size_t)440);
+    CHECK_EQ(offsetof(RadGeneratorDecl, rope_scheme), (size_t)448);
+    CHECK_EQ(offsetof(RadGeneratorDecl, rope_img_offset), (size_t)452);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ref_latent_scale), (size_t)456);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)464);
+}
+
+/* What sharding a model's replicated trunk trades, and what it answers with: the plugin's shard
+ * fields take the probe's bytes past its old 128 (so a plugin built without them leaves the
+ * engine's zeroed probe saying it declares no shard), the build context's flag for the engine's
+ * answer falls in the context's padding past the size the table recorded, and a device's memory
+ * bandwidth is past the props' old 216. Appended fields, so the version holds: the layout
+ * fingerprint moves with them, and nothing a plugin built either way reads has moved. */
+TEST(the_trunk_shard_trade_fields_are_appended_past_the_old_ends) {
+    CHECK_EQ(offsetof(RadArchProbe, trunk_shard_ok), (size_t)128);
+    CHECK_EQ(offsetof(RadArchProbe, shard_bytes), (size_t)136);
+    CHECK_EQ(offsetof(RadArchProbe, shard_ar_bytes), (size_t)144);
+    CHECK_EQ(offsetof(RadArchProbe, shard_ar_hops), (size_t)152);
+    CHECK_EQ(offsetof(RadArchProbe, attn_shard_ok), (size_t)156);
+    CHECK_EQ(offsetof(RadArchProbe, attn_shard_bytes), (size_t)160);
+    CHECK_EQ(offsetof(RadArchProbe, attn_shard_ar_bytes), (size_t)168);
+    CHECK_EQ(offsetof(RadArchProbe, attn_shard_ar_hops), (size_t)176);
+    CHECK_EQ(offsetof(RadArchProbe, attn_shard_groups), (size_t)180);
+    CHECK_EQ(offsetof(RadBuildCtx, trunk_shard), (size_t)232);
+    CHECK_EQ(offsetof(RadBuildCtx, attn_shard), (size_t)236);
+    CHECK_EQ(offsetof(RadDeviceProps, mem_bw_bytes_per_s), (size_t)216);
 }
 
 RAD_TEST_MAIN()

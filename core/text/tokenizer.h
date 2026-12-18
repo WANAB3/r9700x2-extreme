@@ -22,7 +22,6 @@
  */
 #pragma once
 #include "rad_internal.h"
-#include "util/text_control.h"
 
 #include <cstdint>
 #include <memory>
@@ -30,6 +29,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -72,6 +72,11 @@ enum : uint32_t {
 inline bool step_is_norm(uint32_t k) { return k >= 1  && k < 32; }
 inline bool step_is_pre (uint32_t k) { return k >= 32 && k < 64; }
 inline bool step_is_dec (uint32_t k) { return k >= 64 && k < 96; }
+
+/* RAD_PRE_DIGIT_GROUPS3's arg0 is the Split without its digit alternative, so the step
+ * compiles it like any other Split's pattern (spec §12). The two accepted spellings of the
+ * alternative itself live in tokenizer_json.cpp, where the shape that takes a Split to the
+ * step is recognized. */
 
 /* Everything the tokeniser needs, in a form that can be built, inspected, written and read.
  *
@@ -182,6 +187,13 @@ public:
     int encode(std::string_view text, std::vector<int32_t>& out,
                bool add_special, bool parse_special) const;
 
+    /* Same as encode() with parse_special = true, except control tokens overlapping any sorted,
+     * disjoint [begin, end) byte span in `no_special_spans` are encoded as ordinary text while
+     * preserving BPE merges across span boundaries. */
+    int encode_no_special_spans(std::string_view text, std::vector<int32_t>& out,
+                                bool add_special,
+                                const std::vector<std::pair<size_t, size_t>>& no_special_spans) const;
+
     /* Non-streaming detokenise, for tests, logging and the /v1/completions echo path. The server
      * streams through Detokenizer. */
     std::string decode(const std::vector<int32_t>& ids, bool render_special = false) const;
@@ -263,8 +275,6 @@ public:
 
     std::string push(int32_t token);
     std::string flush();
-    const std::vector<TextControl>& controls() const { return controls_; }
-    bool tracks_controls() const { return track_controls_; }
 
     /* True once a stop string has been seen. The text before it has already been returned; the
      * stop string itself and anything after it never is. */
@@ -290,8 +300,6 @@ private:
     std::vector<std::string>     stops_;
     bool        render_special_ = false;
     std::unordered_set<int32_t>  preserved_;   /* control ids this stream renders anyway */
-    bool track_controls_ = false;
-    std::vector<TextControl> pending_controls_, controls_;
     std::string pending_;      /* decoded but not yet safe to emit */
     std::string all_;          /* everything, for the caller's record */
     bool        stopped_ = false;
@@ -312,7 +320,6 @@ private:
     bool        tok_ready_ = false;
 
     size_t safe_prefix() const;   /* how much of pending_ can be released */
-    std::string take_prefix(size_t bytes);
 };
 
 /* ================================================================== sources and sinks */

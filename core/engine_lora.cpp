@@ -12,6 +12,7 @@
  * or the least recently used one no request holds, and later ones find it there. */
 #include "engine_priv.h"
 #include "engine_hostmem.h"
+#include "lora/library.h"
 #include "lora/lora.h"
 #include "rad_plugin.h"
 
@@ -21,9 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <dirent.h>
 #include <fstream>
-#include <filesystem>
 #include <sstream>
 #include <sys/stat.h>
 #include <thread>
@@ -62,62 +61,9 @@ int read_targets(const std::string& dir, std::set<std::string>* out, std::string
     return RAD_OK;
 }
 
-/* A generator's adapter name: a file stem under --lora-dir, possibly in a subdirectory, never
- * leaving it. */
-bool valid_name(const std::string& n) {
-    if (n.empty() || n.size() > 200 || n[0] == '/' || n[0] == '.') return false;
-    if (n.find("..") != std::string::npos || n.find("//") != std::string::npos) return false;
-    for (char c : n)
-        if (!(std::isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.' || c == '/' ||
-              c == ' ' || c == '(' || c == ')' || c == '+' || c == ','))
-            return false;
-    return true;
-}
-
 bool is_file(const std::string& p) {
     struct stat sb{};
     return stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode);
-}
-
-/* Discovered adapters must stay inside the configured local library. */
-std::string discovered_path(const std::string& dir, const std::string& name) {
-    if (dir.empty() || !valid_name(name)) return {};
-    std::error_code ec;
-    const auto root = std::filesystem::canonical(dir, ec);
-    if (ec) return {};
-    const auto file = std::filesystem::canonical(root / (name + ".safetensors"), ec);
-    if (ec || !std::filesystem::is_regular_file(file, ec)) return {};
-    const auto relative = file.lexically_relative(root);
-    if (relative.empty() || *relative.begin() == "..") return {};
-    return file.string();
-}
-
-std::set<std::string> discovered_adapters(const std::string& directory) {
-    std::set<std::string> n;
-    if (!directory.empty()) {
-        /* Two levels: the directory and its subdirectories, as a UI's lora folder is laid out. */
-        std::vector<std::string> dirs{ "" };
-        for (size_t i = 0; i < dirs.size(); ++i) {
-            const std::string rel = dirs[i];
-            DIR* d = opendir((directory + "/" + rel).c_str());
-            if (!d) continue;
-            while (dirent* e = readdir(d)) {
-                const std::string fn = e->d_name;
-                if (fn.empty() || fn[0] == '.') continue;
-                const std::string p = rel + fn;
-                struct stat sb{};
-                if (stat((directory + "/" + p).c_str(), &sb) != 0) continue;
-                if (S_ISDIR(sb.st_mode)) { if (rel.empty()) dirs.push_back(p + "/"); continue; }
-                const size_t k = fn.size();
-                if (k > 12 && fn.compare(k - 12, 12, ".safetensors") == 0) {
-                    const std::string stem = p.substr(0, p.size() - 12);
-                    if (!discovered_path(directory, stem).empty()) n.insert(stem);
-                }
-            }
-            closedir(d);
-        }
-    }
-    return n;
 }
 
 /* '|' is excluded from adapter names and never appears in a printed strength. */
@@ -132,6 +78,22 @@ std::string combo_key(const std::vector<Engine::LoraUse>& uses,
     return k;
 }
 
+
+std::string format_compose_note(const lora::ComposeReport& rep, int rank) {
+    std::string n;
+    if (!rep.unplaced.empty())
+        n += fmt("%zu adapter module%s not on this model (%s)", rep.unplaced.size(),
+                 rep.unplaced.size() == 1 ? "" : "s", rep.unplaced[0].c_str());
+    if (!rep.skipped.empty())
+        n += fmt("%s%zu skipped adapter tensor(s) (%s)", n.empty() ? "" : "; ",
+                 rep.skipped.size(), rep.skipped.front().c_str());
+    if (rep.exact < rep.modules)
+        n += fmt("%s%lld module%s past rank %d were truncated to it, keeping at worst %.1f%% of the "
+                 "delta (%s)", n.empty() ? "" : "; ", (long long)(rep.modules - rep.exact),
+                 rep.modules - rep.exact == 1 ? "" : "s", rank, 100.0 * rep.worst_kept,
+                 rep.worst_module.c_str());
+    return n;
+}
 
 }  /* namespace */
 
@@ -206,7 +168,8 @@ int Engine::lora_start() {
     {
         const Program& P = ranks_[0]->program;
         int64_t slot_bytes = 0;
-        for (const LoraPool& p : P.lora_pools) slot_bytes += 2 * p.R * p.K + 2 * p.N * p.R + 4 * p.N;
+        for (const LoraPool& p : P.lora_pools)
+            slot_bytes += 2 * p.R * p.K + 2 * p.N * p.R + 4 * p.N + 4 * p.R;
         std::string t;
         for (const std::string& x : lora_targets_) t += (t.empty() ? "" : ",") + x;
         RAD_INFO("lora: %zu GEMMs over %zu weights carry adapters on rank 0 (%s); %d slots of rank "
@@ -232,7 +195,7 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
     if (name.empty()) { *err = "an adapter needs a name"; return RAD_E_INVAL; }
     if (lora_gen_) {
         /* A generator's adapter goes into the library; a slot takes it when a request asks. */
-        if (!valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
+        if (!lora::valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
         {
             std::lock_guard<std::mutex> lk2(lora_lib_mu_);
             if (lora_lib_.count(name)) { *err = "an adapter named '" + name + "' is already loaded"; return RAD_E_INVAL; }
@@ -247,7 +210,8 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
             if (first.empty()) first = m.key + ": " + why;
         }
         for (const lora::FileModule& m : f->modules())
-            if (m.kind == lora::FileModule::LORA && m.t[0]) rank = std::max(rank, (int)m.t[0]->shape[0]);
+            if (m.kind == lora::FileModule::LORA && m.t[0] && !m.t[0]->shape.empty())
+                rank = std::max(rank, (int)m.t[0]->shape[0]);
         std::vector<std::string> skipped_biases;
         std::map<std::string, std::vector<float>> bias_deltas;
         RAD_TRY(lora::compose_biases(*lora_keys_, {{name, f, 1.0}}, gen_bias_modules_,
@@ -271,7 +235,7 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
      * retry: the step loop goes round idle or busy, so the wait is milliseconds, and a hot swap
      * (unload, then load at once) would otherwise fail under traffic. Only other loads wait on
      * lora_mu_ meanwhile; requests and unloads use the table alone. */
-    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     int slot = -1;
     for (;;) {
         bool cooling = false;
@@ -309,6 +273,19 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
     return RAD_OK;
 }
 
+template <class Fn>
+static int run_rank_copy_stream(size_t ri, int device, int slot, const char* what, std::string* err, Fn&& fn) {
+    if (rad_dev_set(device) < 0) { *err = fmt("rank %zu: cannot bind its device", ri); return RAD_E_DEVICE; }
+    RadStream st{};
+    if (rad_stream_create(&st, 0) < 0) { *err = fmt("rank %zu: no copy stream", ri); return RAD_E_DEVICE; }
+    int rc = fn(st);
+    const int sy = rad_stream_sync(st);
+    rad_stream_destroy(st);
+    if (rc >= 0 && sy < 0) rc = RAD_E_DEVICE;
+    if (rc < 0 && err->empty()) *err = fmt("rank %zu: %s into slot %d failed", ri, what, slot);
+    return rc;
+}
+
 int Engine::lora_copy(int slot, const std::vector<std::vector<lora::PackedSite>>& packed,
                       std::string* err, const LoraReplacements* replacements) {
     /* Each rank on a stream of its own: the compute stream may be recording a pass. */
@@ -320,60 +297,97 @@ int Engine::lora_copy(int slot, const std::vector<std::vector<lora::PackedSite>>
                        packed[ri].size(), P.lora_pools.size());
             return RAD_E_STATE;
         }
-        if (rad_dev_set(r.device) < 0) { *err = fmt("rank %zu: cannot bind its device", ri); return RAD_E_DEVICE; }
-        RadStream st{};
-        if (rad_stream_create(&st, 0) < 0) { *err = fmt("rank %zu: no copy stream", ri); return RAD_E_DEVICE; }
-        int rc = RAD_OK;
-        for (size_t p = 0; p < P.lora_pools.size() && rc >= 0; ++p) {
-            const LoraPool& lp = P.lora_pools[p];
-            const lora::PackedSite& ps = packed[ri][p];
-            const int64_t ab = 2 * lp.R * lp.K, bb = 2 * lp.N * lp.R, sb = 4 * lp.N;
-            char* da = (char*)P.buffers[lp.a].ptr;
-            char* db = (char*)P.buffers[lp.b].ptr;
-            char* ds = (char*)P.buffers[lp.scale].ptr;
-            if (!da || !db || !ds) {
-                rc = RAD_E_STATE;
-                *err = "the adapter pool of '" + lp.weight + "' has no buffer address";
-                break;
+        int64_t max_r = 0;
+        for (const LoraPool& lp : P.lora_pools) max_r = std::max(max_r, lp.R);
+        std::vector<float> ones((size_t)max_r, 1.0f);
+        RAD_TRY(run_rank_copy_stream(ri, r.device, slot, "the copy", err, [&](RadStream st) -> int {
+            for (size_t p = 0; p < P.lora_pools.size(); ++p) {
+                const LoraPool& lp = P.lora_pools[p];
+                const lora::PackedSite& ps = packed[ri][p];
+                const int64_t ab = 2 * lp.R * lp.K, bb = 2 * lp.N * lp.R, sb = 4 * lp.N, rb = 4 * lp.R;
+                char* da = (char*)P.buffers[lp.a].ptr;
+                char* db = (char*)P.buffers[lp.b].ptr;
+                char* ds = (char*)P.buffers[lp.scale].ptr;
+                char* dr = lp.r_scale ? (char*)P.buffers[lp.r_scale].ptr : nullptr;
+                if (!da || !db || !ds || (lp.r_scale && !dr)) {
+                    *err = "the adapter pool of '" + lp.weight + "' has no buffer address";
+                    return RAD_E_STATE;
+                }
+                da += (int64_t)slot * ab; db += (int64_t)slot * bb; ds += (int64_t)slot * sb;
+                if (dr) dr += (int64_t)slot * rb;
+                /* A pool this adapter does not touch is zeroed, not left as it was: the bytes are
+                 * what the slot's last adapter or the arena held, and a scale of 0 times a NaN is a NaN. */
+                if (ps.empty) {
+                    if (rad_memset_async(da, 0, ab, st) < 0 || rad_memset_async(db, 0, bb, st) < 0 ||
+                        rad_memset_async(ds, 0, sb, st) < 0 || (dr && rad_memset_async(dr, 0, rb, st) < 0))
+                        return RAD_E_DEVICE;
+                    continue;
+                }
+                if ((int64_t)ps.a.size() * 2 != ab || (int64_t)ps.b.size() * 2 != bb ||
+                    (int64_t)ps.scale.size() * 4 != sb) {
+                    *err = fmt("rank %zu: pool '%s' was packed as %zu/%zu/%zu elements, its slot holds "
+                               "%lld/%lld/%lld", ri, lp.weight.c_str(), ps.a.size(), ps.b.size(),
+                               ps.scale.size(), (long long)(ab / 2), (long long)(bb / 2), (long long)(sb / 4));
+                    return RAD_E_STATE;
+                }
+                if (rad_memcpy_async(da, ps.a.data(), ab, st) < 0 ||
+                    rad_memcpy_async(db, ps.b.data(), bb, st) < 0 ||
+                    rad_memcpy_async(ds, ps.scale.data(), sb, st) < 0)
+                    return RAD_E_DEVICE;
+                if (dr) {
+                    if (!ps.r_scale.empty() && (int64_t)ps.r_scale.size() * 4 != rb) {
+                        *err = fmt("rank %zu: pool '%s' r_scale has %zu elements, expected %lld",
+                                   ri, lp.weight.c_str(), ps.r_scale.size(), (long long)lp.R);
+                        return RAD_E_STATE;
+                    }
+                    const float* src = ps.r_scale.empty() ? ones.data() : ps.r_scale.data();
+                    if (rad_memcpy_async(dr, src, rb, st) < 0) return RAD_E_DEVICE;
+                }
             }
-            da += (int64_t)slot * ab; db += (int64_t)slot * bb; ds += (int64_t)slot * sb;
-            /* A pool this adapter does not touch is zeroed, not left as it was: the bytes are what
-             * the slot's last adapter or the arena held, and a scale of 0 times a NaN is a NaN. */
-            if (ps.empty) {
-                if (rad_memset_async(da, 0, ab, st) < 0 || rad_memset_async(db, 0, bb, st) < 0 ||
-                    rad_memset_async(ds, 0, sb, st) < 0)
-                    rc = RAD_E_DEVICE;
-                continue;
+            if (replacements) {
+                for (const auto& [buffer, values] : (*replacements)[ri]) {
+                    auto* dst = static_cast<uint16_t*>(r.ctx.buf_ptr(buffer));
+                    if (!dst) return RAD_E_STATE;
+                    RAD_TRY(rad_memcpy_async(dst + slot * values.size(), values.data(),
+                                             values.size() * sizeof(uint16_t), st));
+                }
             }
-            if ((int64_t)ps.a.size() * 2 != ab || (int64_t)ps.b.size() * 2 != bb ||
-                (int64_t)ps.scale.size() * 4 != sb) {
-                *err = fmt("rank %zu: pool '%s' was packed as %zu/%zu/%zu elements, its slot holds "
-                           "%lld/%lld/%lld", ri, lp.weight.c_str(), ps.a.size(), ps.b.size(),
-                           ps.scale.size(), (long long)(ab / 2), (long long)(bb / 2), (long long)(sb / 4));
-                rc = RAD_E_STATE;
-                break;
-            }
-            if (rad_memcpy_async(da, ps.a.data(), ab, st) < 0 ||
-                rad_memcpy_async(db, ps.b.data(), bb, st) < 0 ||
-                rad_memcpy_async(ds, ps.scale.data(), sb, st) < 0)
-                rc = RAD_E_DEVICE;
+            return RAD_OK;
+        }));
+    }
+    return RAD_OK;
+}
+
+int Engine::lora_copy_r_scale(int slot, const std::vector<std::vector<std::vector<float>>>& r_scales,
+                              std::string* err) {
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Rank& r = *ranks_[ri];
+        const Program& P = r.program;
+        if (r_scales[ri].size() != P.lora_pools.size()) {
+            *err = fmt("rank %zu: r_scale update for %zu pools, the program has %zu", ri,
+                       r_scales[ri].size(), P.lora_pools.size());
+            return RAD_E_STATE;
         }
-        if (replacements && rc >= 0) {
-            for (const auto& [buffer, values] : (*replacements)[ri]) {
-                auto* dst = static_cast<uint16_t*>(r.ctx.buf_ptr(buffer));
-                if (!dst) { rc = RAD_E_STATE; break; }
-                rc = rad_memcpy_async(dst + slot * values.size(), values.data(),
-                                      values.size() * sizeof(uint16_t), st);
-                if (rc < 0) break;
+        RAD_TRY(run_rank_copy_stream(ri, r.device, slot, "in-place r_scale update", err, [&](RadStream st) -> int {
+            for (size_t p = 0; p < P.lora_pools.size(); ++p) {
+                const LoraPool& lp = P.lora_pools[p];
+                const std::vector<float>& rs = r_scales[ri][p];
+                if (rs.empty() || !lp.r_scale) continue;
+                const int64_t rb = 4 * lp.R;
+                char* dr = (char*)P.buffers[lp.r_scale].ptr;
+                if (!dr) {
+                    *err = "the adapter r_scale pool of '" + lp.weight + "' has no buffer address";
+                    return RAD_E_STATE;
+                }
+                if ((int64_t)rs.size() * 4 != rb) {
+                    *err = fmt("rank %zu: pool '%s' r_scale size mismatch (%zu vs %lld)", ri,
+                               lp.weight.c_str(), rs.size(), (long long)lp.R);
+                    return RAD_E_STATE;
+                }
+                if (rad_memcpy_async(dr + (int64_t)slot * rb, rs.data(), rb, st) < 0) return RAD_E_DEVICE;
             }
-        }
-        const int sy = rad_stream_sync(st);
-        rad_stream_destroy(st);
-        if (rc >= 0 && sy < 0) rc = RAD_E_DEVICE;
-        if (rc < 0) {
-            if (err->empty()) *err = fmt("rank %zu: the copy into slot %d failed", ri, slot);
-            return rc;
-        }
+            return RAD_OK;
+        }));
     }
     return RAD_OK;
 }
@@ -391,13 +405,14 @@ int Engine::lora_unload(const std::string& name, std::string* err, int* in_fligh
     {
         std::lock_guard<std::mutex> lk(lora_lib_mu_);
         if (unloaded_gen_adapters_.count(name) ||
-            (!lora_lib_.erase(name) && discovered_path(cfg_.lora.dir, name).empty())) {
+            (!lora_lib_.erase(name) && lora::discovered_path(cfg_.lora.dir, name).empty())) {
             *err = "no adapter named '" + name + "' is loaded";
             return RAD_E_NOTFOUND;
         }
         unloaded_gen_adapters_.insert(name);
     }
     *in_flight = 0;
+    std::set<std::string> unloaded_keys;
     for (const std::string& k : lora_table_.names()) {
         bool uses = false;
         size_t at = 0;
@@ -411,13 +426,35 @@ int Engine::lora_unload(const std::string& name, std::string* err, int* in_fligh
         int n = 0;
         std::string e;
         lora_table_.unload(k, &n, &e);
+        unloaded_keys.insert(k);
         *in_flight += n;
+    }
+    /* Also check LoraSlotState::base_adapters so a slot holding `name` at weight 0.0 from a
+     * superset in-place r_scale update is properly drained and cleared. */
+    for (LoraSlotState& st : lora_slot_state_) {
+        if (!st.valid) continue;
+        bool has_adapter = unloaded_keys.count(st.combo_key) != 0;
+        if (!has_adapter) {
+            for (const auto& [ad_name, ver] : st.base_adapters)
+                if (ad_name == name) { has_adapter = true; break; }
+        }
+        if (!has_adapter) continue;
+        if (!st.combo_key.empty() && !unloaded_keys.count(st.combo_key)) {
+            int n = 0;
+            std::string e;
+            if (lora_table_.unload(st.combo_key, &n, &e) == RAD_OK) *in_flight += n;
+            unloaded_keys.insert(st.combo_key);
+        }
+        st = LoraSlotState{};
     }
     return RAD_OK;
 }
 
 std::vector<std::string> Engine::lora_names() const {
-    return lora_gen_ ? gen_lora_names() : lora_table_.names();
+    if (!lora_gen_) return lora_table_.names();
+    std::vector<std::string> names;
+    for (const auto& [name, path] : gen_loras()) names.push_back(name);
+    return names;
 }
 
 /* ================================================================== generator adapters */
@@ -493,6 +530,7 @@ int Engine::gen_lora_start() {
     for (const auto& [name, count] : bias_rank_count)
         if (count == ranks_.size()) gen_bias_modules_.insert(name);
     lora_keys_ = std::make_unique<lora::KeyMap>(ranks_[0]->program, ranks_[0]->lora_sites);
+    lora_slot_state_.assign((size_t)cfg_.lora.slots(), LoraSlotState{});
     for (const auto& [name, path] : cfg_.lora.adapters) {
         std::string err;
         const int s = lora_load(name, path, &err);
@@ -502,7 +540,7 @@ int Engine::gen_lora_start() {
         }
     }
     if (!cfg_.lora.dir.empty())
-        RAD_INFO("lora: requests may name the %zu adapter files under %s", gen_lora_names().size(),
+        RAD_INFO("lora: requests may name the %zu adapter files under %s", gen_loras().size(),
                  cfg_.lora.dir.c_str());
     return RAD_OK;
 }
@@ -567,7 +605,7 @@ int Engine::resolve_gen_adapter(const std::string& name, AdapterEntry* entry, st
         *entry = it->second;
         return RAD_OK;
     }
-    const std::string path = discovered_path(cfg_.lora.dir, name);
+    const std::string path = lora::discovered_path(cfg_.lora.dir, name);
     FileRevision revision;
     if (read_file_revision(path, &revision) < 0) {
         *err = "no local adapter named '" + name + "'";
@@ -596,13 +634,13 @@ int Engine::snapshot_gen_adapter(const std::string& path,
     return RAD_OK;
 }
 
-std::vector<std::string> Engine::gen_lora_names() const {
-    auto n = discovered_adapters(cfg_.lora.dir);
+std::map<std::string, std::string> Engine::gen_loras() const {
+    auto n = lora::discovered_adapters(cfg_.lora.dir);
     const std::lock_guard lock(lora_lib_mu_);
     for (const auto& [name, entry] : lora_lib_)
-        if (!entry.revision) n.insert(name);
+        if (!entry.revision) n[name] = entry.path;
     for (const auto& name : unloaded_gen_adapters_) n.erase(name);
-    return std::vector<std::string>(n.begin(), n.end());
+    return n;
 }
 
 int Engine::gen_lora_acquire(const std::vector<LoraUse>& uses_in, int32_t* slot,
@@ -643,11 +681,17 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
     uint64_t uid = 0;
     std::vector<AdapterEntry> sources(uses.size());
     std::string key;
+    std::vector<std::pair<std::string, uint64_t>> req_adapters;
+    std::vector<double> weights(uses.size());
+    for (size_t i = 0; i < uses.size(); ++i) weights[i] = uses[i].weight;
     auto resolve_sources = [&]() -> int {
         std::vector<std::string> versions;
+        req_adapters.clear();
+        req_adapters.reserve(uses.size());
         for (size_t i = 0; i < uses.size(); ++i) {
             RAD_TRY(resolve_gen_adapter(uses[i].name, &sources[i], err));
             versions.push_back(std::to_string(sources[i].version));
+            req_adapters.emplace_back(uses[i].name, sources[i].version);
         }
         key = combo_key(uses, versions);
         return RAD_OK;
@@ -662,8 +706,71 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
     RAD_TRY(resolve_sources());
     if (!validate_only && lora_table_.acquire(key, slot, &uid, hold) == RAD_OK) return RAD_OK;
     const auto t0 = std::chrono::steady_clock::now();
+    const int rank = cfg_.lora.rank(true);
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+
+    /* ---- Fast path: in-place r_scale update on an idle VRAM slot holding an exact match or
+     * superset of the requested adapters (preferring exact matches over supersets). Both A and B
+     * remain verbatim in VRAM; only ~350 KiB of per-rank f32 r_scale is uploaded. */
+    if (!validate_only) {
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool want_exact = (pass == 0);
+            for (size_t i = 0; i < lora_slot_state_.size(); ++i) {
+                LoraSlotState& st = lora_slot_state_[i];
+                if (!st.valid) continue;
+                std::vector<double> slot_weights;
+                bool is_exact = false;
+                if (!lora::match_slot_adapters(st.base_adapters, req_adapters, weights,
+                                               &slot_weights, &is_exact))
+                    continue;
+                if (is_exact != want_exact) continue;
+                int reclaimed = -1;
+                std::string why;
+                if (lora_table_.reclaim_idle_slot(st.combo_key, key, &reclaimed, &why) != RAD_OK ||
+                    reclaimed != (int)i)
+                    continue;
+                bool reserved = false;
+                for (;;) {
+                    bool cooling = false;
+                    const int s = lora_table_.reserve_slot((int)i, key, &cooling, err);
+                    if (s >= 0) { reserved = true; break; }
+                    if (s != RAD_E_FULL || !cooling || stopping_.load(std::memory_order_acquire) ||
+                        std::chrono::steady_clock::now() >= give_up) {
+                        st = LoraSlotState{};
+                        return s;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                if (!reserved) { st = LoraSlotState{}; break; }
+                std::vector<std::vector<std::vector<float>>> r_scales(ranks_.size());
+                for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                    const size_t np = st.rank_adapter[ri].size();
+                    r_scales[ri].resize(np);
+                    for (size_t p = 0; p < np; ++p)
+                        if (!st.rank_adapter[ri][p].empty())
+                            lora::fill_r_scale(st.rank_adapter[ri][p], slot_weights, &r_scales[ri][p]);
+                }
+                const int crc = lora_copy_r_scale((int)i, r_scales, err);
+                if (crc < 0) { st = LoraSlotState{}; return crc; }
+                /* Preserve st.base_adapters and st.rank_adapter so re-enabling a zeroed adapter
+                 * also hits this fast path. */
+                st.combo_key = key;
+                lora_table_.publish((int)i, key, "");
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                const std::string n = format_compose_note(st.report, rank);
+                RAD_INFO("lora: slot %zu <- %s: in-place %sr_scale update in %.1f ms%s%s", i, key.c_str(),
+                         is_exact ? "" : "superset ", ms, n.empty() ? "" : "; ", n.c_str());
+                if (note) *note = n;
+                if (lora_table_.acquire(key, slot, &uid, hold) != RAD_OK) {
+                    *err = "the combination's slot was taken back before the request could hold it; retry";
+                    return RAD_E_STATE;
+                }
+                return RAD_OK;
+            }
+        }
+    }
+
     /* A slot: free, or freed from the least recently used combination no request holds. */
-    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     int sl = -1;
     if (!validate_only) {
         for (;;) {
@@ -672,7 +779,11 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
             if (s >= 0) break;
             if (s == RAD_E_FULL && !cooling) {
                 std::string ev;
-                if (lora_table_.evict_idle(&ev) == RAD_OK) continue;
+                if (lora_table_.evict_idle(&ev) == RAD_OK) {
+                    for (LoraSlotState& st : lora_slot_state_)
+                        if (st.valid && st.combo_key == ev) st = LoraSlotState{};
+                    continue;
+                }
                 *err = fmt("all %d adapter slots are held by running requests with other adapters "
                            "(--max-loras); retry when one finishes", cfg_.lora.slots());
                 return RAD_E_FULL;
@@ -685,6 +796,7 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
     }
     // reserve() only selects a free UID-zero slot under lora_mu_. Until publish(), any
     // snapshot/compose/copy failure leaves it unpublished and available to the next load.
+    const auto t_open0 = std::chrono::steady_clock::now();
     std::vector<lora::Strength> ss;
     for (size_t i = 0; i < uses.size(); ++i) {
         auto& source = sources[i];
@@ -694,12 +806,42 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
         }
         ss.push_back({uses[i].name, source.file, uses[i].weight});
     }
-    const int rank = cfg_.lora.rank(true);
+    const auto t_comp0 = std::chrono::steady_clock::now();
+    std::map<std::string, std::vector<float>> biases;
+    std::vector<std::string> bias_skipped;
+    RAD_TRY(lora::compose_biases(*lora_keys_, ss, gen_bias_modules_, &bias_skipped, &biases, err));
+
+    bool want_separable = !validate_only && biases.empty() && lora::can_separate_scales(*lora_keys_, ss, rank);
+    if (want_separable) {
+        std::set<std::string> mixers;
+        for (const auto& r : ranks_)
+            for (const auto& [w, repl] : r->program.lora_replacements)
+                if (repl.row_mixer) mixers.insert(repl.module);
+        if (!mixers.empty()) {
+            for (const auto& s : ss) {
+                for (const lora::FileModule& fm : s.file->modules()) {
+                    std::string why;
+                    for (const lora::Target& t : lora_keys_->resolve(fm.key, &why))
+                        if (mixers.count(t.module)) { want_separable = false; break; }
+                    if (!want_separable) break;
+                }
+                if (!want_separable) break;
+            }
+        }
+    }
+    std::vector<lora::Strength> compose_ss = ss;
+    if (want_separable)
+        for (lora::Strength& s : compose_ss) s.weight = 1.0;
+
     std::map<std::string, lora::Composite> comp;
     lora::ComposeReport rep;
-    RAD_TRY(lora::compose(*lora_keys_, ss, rank, &comp, &rep, err));
-    std::map<std::string, std::vector<float>> biases;
-    RAD_TRY(lora::compose_biases(*lora_keys_, ss, gen_bias_modules_, &rep.skipped, &biases, err));
+    RAD_TRY(lora::compose(*lora_keys_, compose_ss, rank, &comp, &rep, err));
+    rep.skipped.insert(rep.skipped.end(), bias_skipped.begin(), bias_skipped.end());
+    /* Release safetensors snapshots before packing allocates the packed pools. */
+    compose_ss.clear();
+    ss.clear();
+    ss.shrink_to_fit();
+    for (auto& source : sources) source.file.reset();
     if (validate_only && (!rep.unplaced.empty() || !rep.skipped.empty())) {
         *err = "adapter combination is incompatible: " +
                (!rep.unplaced.empty() ? rep.unplaced.front() : rep.skipped.front());
@@ -710,7 +852,9 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
                (rep.unplaced.empty() ? std::string() : " (" + rep.unplaced[0] + ")");
         return RAD_E_NOTFOUND;
     }
-    const std::map<std::string, lora::AdModule> mods = lora::as_modules(comp, *lora_keys_);
+    const auto t_pack0 = std::chrono::steady_clock::now();
+    const bool is_separable = want_separable && rep.scale_separable;
+    std::map<std::string, lora::AdModule> mods = lora::as_modules(comp, *lora_keys_);
     std::vector<std::vector<lora::PackedSite>> packed(ranks_.size());
     std::vector<lora::AdapterInfo> placement(ranks_.size());
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
@@ -722,9 +866,16 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
         }
         /* Pools past the last one a site names hold nothing (lora_declare's dropped GEMMs). */
         packed[ri].resize(ranks_[ri]->program.lora_pools.size());
+        if (is_separable) {
+            for (lora::PackedSite& ps : packed[ri])
+                if (!ps.empty && !ps.rank_adapter.empty())
+                    lora::fill_r_scale(ps.rank_adapter, weights, &ps.r_scale);
+        }
     }
+    mods.clear();
     LoraReplacements replacements;
     RAD_TRY(gen_lora_prepare_replacements(comp, biases, &replacements, err));
+    comp.clear();
     if (validate_only) {
         std::vector<std::map<std::string, std::string>> issues;
         std::vector<std::set<std::string>> required_slices(ranks_.size());
@@ -754,7 +905,31 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
         }
         return RAD_OK;
     }
+
+    const auto t_upload0 = std::chrono::steady_clock::now();
     RAD_TRY(lora_copy(sl, packed, err, &replacements));
+    const auto t_upload1 = std::chrono::steady_clock::now();
+
+    /* Retain ONLY the tiny rank->adapter map (~120 KiB total, 0 B of A/B) for future in-place
+     * r_scale updates. */
+    if (sl >= 0 && (size_t)sl < lora_slot_state_.size()) {
+        LoraSlotState& st = lora_slot_state_[(size_t)sl];
+        st = LoraSlotState{};
+        if (is_separable) {
+            st.valid = true;
+            st.combo_key = key;
+            st.base_adapters = req_adapters;
+            st.report = rep;
+            st.rank_adapter.resize(ranks_.size());
+            for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                st.rank_adapter[ri].resize(packed[ri].size());
+                for (size_t p = 0; p < packed[ri].size(); ++p)
+                    if (!packed[ri][p].empty)
+                        st.rank_adapter[ri][p] = std::move(packed[ri][p].rank_adapter);
+            }
+        }
+    }
+
     /* The ranks each pool takes in this slot, before a pass can name the slot (the publish). */
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         Program& P = ranks_[ri]->program;
@@ -764,21 +939,17 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
                 P.lora_rused[p * S + (size_t)sl] = packed[ri][p].empty ? 0 : (int32_t)packed[ri][p].r_used;
     }
     lora_table_.publish(sl, key, "");
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::string n;
-    if (!rep.unplaced.empty())
-        n += fmt("%zu adapter module%s not on this model (%s)", rep.unplaced.size(),
-                 rep.unplaced.size() == 1 ? "" : "s", rep.unplaced[0].c_str());
-    if (!rep.skipped.empty())
-        n += fmt("%s%zu skipped adapter tensor(s) (%s)", n.empty() ? "" : "; ",
-                 rep.skipped.size(), rep.skipped.front().c_str());
-    if (rep.exact < rep.modules)
-        n += fmt("%s%lld module%s past rank %d were truncated to it, keeping at worst %.1f%% of the "
-                 "delta (%s)", n.empty() ? "" : "; ", (long long)(rep.modules - rep.exact),
-                 rep.modules - rep.exact == 1 ? "" : "s", rank, 100.0 * rep.worst_kept,
-                 rep.worst_module.c_str());
-    RAD_INFO("lora: slot %d <- %s: %lld modules (%lld exact) in %.0f ms%s%s", sl, key.c_str(),
-             (long long)rep.modules, (long long)rep.exact, ms, n.empty() ? "" : "; ", n.c_str());
+    const auto t_done = std::chrono::steady_clock::now();
+    const double ms        = std::chrono::duration<double, std::milli>(t_done - t0).count();
+    const double open_ms   = std::chrono::duration<double, std::milli>(t_comp0 - t_open0).count();
+    const double comp_ms   = std::chrono::duration<double, std::milli>(t_pack0 - t_comp0).count();
+    const double pack_ms   = std::chrono::duration<double, std::milli>(t_upload0 - t_pack0).count();
+    const double upload_ms = std::chrono::duration<double, std::milli>(t_upload1 - t_upload0).count();
+    const std::string n = format_compose_note(rep, rank);
+    RAD_INFO("lora: slot %d <- %s: %lld modules (%lld exact) in %.0f ms "
+             "(open %.0f / compose %.0f / pack %.0f / upload %.0f ms)%s%s",
+             sl, key.c_str(), (long long)rep.modules, (long long)rep.exact, ms,
+             open_ms, comp_ms, pack_ms, upload_ms, n.empty() ? "" : "; ", n.c_str());
     if (note) *note = n;
     if (lora_table_.acquire(key, slot, &uid, hold) != RAD_OK) {
         *err = "the combination's slot was taken back before the request could hold it; retry";

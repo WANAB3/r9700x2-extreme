@@ -25,10 +25,12 @@
 #include <set>
 #include "build/startup.h"
 #include "diag/diag.h"
-#include "mem/hostarena.h"
+#include "mem/ckpt_store.h"
+#include "mem/parcel.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
+#include "sched/derive.h"
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
@@ -45,6 +47,7 @@
 #include <chrono>
 #include <cstdio>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -54,12 +57,15 @@
 namespace rad {
 
 /* While on, the sweeps' pinned staging is kept for the next sweep, for a process that restores
- * models again and again; off frees what is kept. */
+ * models again and again; off frees what is kept. `sweep_buffers_trim` drops what is currently
+ * cached without changing the keep policy. */
 void sweep_buffers_keep(bool on);
+void sweep_buffers_trim();
 
 class Kld;
 class StallWatch;
-namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; struct IPassDriver; }
+namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class FilterDriver;
+                class RestorationDriver; struct IPassDriver; }
 namespace server { class Sink; class Front; class Server; }
 struct TierPump;
 struct TierJob;
@@ -72,6 +78,15 @@ struct VramFacts;   /* mem/vram_budget.h */
 struct WeightFootprint;   /* place/planner.h */
 
 struct EngineMemoryTestAccess;
+
+/* How far start() has come: preparing until the weights are read, reading them, then starting
+ * (the cache, the contexts, the vocabulary) until it serves. `total` is what the read takes from
+ * the container, or hands its workers from a checkpoint, and is 0 until that is known. */
+struct LoadProgress {
+    enum Phase { kPreparing = 0, kReading, kStarting };
+    std::atomic<int>     phase{ kPreparing };
+    std::atomic<int64_t> read{ 0 }, total{ 0 };
+};
 
 class Engine {
 public:
@@ -96,13 +111,21 @@ public:
      * serve(). */
     void set_front(server::Front* front, std::vector<std::string> aliases) {
         front_ = front;
+        set_front_aliases(std::move(aliases));
+    }
+    void set_front_aliases(std::vector<std::string> aliases) {
+        std::lock_guard<std::mutex> lk(front_aliases_mu_);
         front_aliases_ = std::move(aliases);
     }
     /* Ends serve() behind a front: the model stops taking requests, its in-flight responses are
      * waited for, and serve() returns. Safe from any thread. */
     void request_stop(int64_t drain_ms = 600000) {
         stop_drain_ms_.store(drain_ms, std::memory_order_relaxed);
-        stop_requested_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(stop_mu_);
+            stop_requested_.store(true, std::memory_order_release);
+        }
+        stop_cv_.notify_all();
     }
     /* The fleet that grants this engine its part of the cards (fleet/broker.h); null splits the
      * cards as a process of one model does. Set before start(). */
@@ -111,10 +134,10 @@ public:
      * since only this engine's own steps need the bring-up lock (engine_bringup.cpp). Called on
      * the starting thread, inside the grant. */
     /* What this engine keeps pinned in host memory: its pools, its tables and its prefix cache's
-     * host tier, as configured. */
+     * host tier, as configured, and a prefill end's handoff pool as opened. */
     int64_t host_pinned_bytes() const {
-        return ((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
-                cfg_.prefix_cache_mib) << 20;
+        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
+                 cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
     void bringup_resume() { if (bringup_lk_ && !bringup_lk_->owns_lock()) bringup_lk_->lock(); }
@@ -164,7 +187,7 @@ public:
     static constexpr int64_t kRefillStaging = (int64_t)2 << 30;
     static constexpr int64_t kRefillHost = (int64_t)4 << 30;
     /* What release_host_spare gave back and unpark will pin again. */
-    int64_t host_spare_released() const { return ck_released_.load(std::memory_order_acquire) ? ck_cap_ : 0; }
+    int64_t host_spare_released() const { return ck_released_.load(std::memory_order_acquire) ? ck_pinned_ : 0; }
     /* Runs `fn` on the step loop between steps, with nothing of the engine's in flight on any rank
      * (every stream drained), and returns its result; for mapping changes under a serving engine.
      * RAD_E_STATE when the engine stops first. From any thread but the step loop's. */
@@ -190,6 +213,7 @@ public:
     int64_t expert_flex_wanted() const { return xflex_want_.load(std::memory_order_acquire); }
     /* True once serve() has attached to its front (or listens): the model takes requests. */
     bool serving() const { return serving_.load(std::memory_order_acquire); }
+    const LoadProgress& load_progress() const { return load_progress_; }
 
     /* --debug-graph and friends: print everything declare and plan learned, without serving. A
      * first-class mode rather than a verbose-flag side effect, so what runs is always visible. */
@@ -209,10 +233,11 @@ public:
      * serving cards' power-management files (hardware_facts). */
     std::string diagnostics_json() const;
     bool startup_report_printed() const { return report_printed_; }
-    /* The cards an engine may run on, as start() filters them (one architecture, discrete before
-     * integrated; `prefer`, a card the configuration lists first, chooses the architecture); the
-     * fleet places models on them. */
-    static int usable_cards(std::vector<int>* out, int prefer = -1);
+    /* The cards an engine or fleet may run on (discrete before integrated). With `all_arches`
+     * false (the default, used by Engine::start), restricts to one architecture chosen by `prefer`
+     * or the first kept card. With `all_arches` true, enumerates all readable cards (discrete and
+     * integrated) across architectures so a fleet process can place engines on heterogeneous GPUs. */
+    static int usable_cards(std::vector<int>* out, int prefer = -1, bool all_arches = false);
 
     /* --proceed-with-incompatible-configuration's banner (diag::unsupported_banner) on W lines;
      * main prints it before anything else, so it heads the log. */
@@ -255,6 +280,48 @@ public:
      * exactly as before. */
     uint64_t cvec_salt_for(bool on) const { return on ? cvec_salt_ : 0; }
 
+    /* ---- disaggregated prefill (docs/DISAGG.md): what the server on each end asks its engine.
+     *
+     * Two engines of one model on disjoint cards. The decode end's server asks its own engine
+     * where a prompt should be handed over (handoff_point), takes a parcel for that prefix from
+     * the prefill end's pool (parcel_take, with the decode end's layout so a mismatch is refused
+     * before any work), submits the prefix there as a prefill-only request (Request::parcel_out),
+     * and once that finishes submits the whole prompt here with the parcel (Request::parcel_in).
+     * All three are safe from any thread once the engine serves. */
+    const ParcelLayout& parcel_layout() const { return parcel_layout_; }
+    /* Where a prompt of `n_prompt` tokens is handed over: the tokens before it are the prefill
+     * end's, the rest this engine's. On this engine's chunk quantum, and short of the prompt's end
+     * by the token a logit is computed from and, with a windowed block drafter, by its window,
+     * which only computing those tokens here fills. 0 when this engine can take no parcel or the
+     * prompt is shorter than a handoff is worth (--handoff-min-tokens). */
+    int64_t handoff_point(int64_t n_prompt) const;
+    /* What this engine wants brought for `prompt`: the blocks of [*from, *to), `*to` the handoff
+     * point and `*from` where its own cache stops holding the prompt, in any tier. False when the
+     * trip would save it fewer than --handoff-min-tokens tokens of prefill: a prompt it mostly
+     * holds (a conversation's next turn, a repeat) is computed here from its own cache. */
+    bool handoff_range(const std::vector<int32_t>& prompt, int64_t* from, int64_t* to);
+    /* A parcel for a prompt's tokens [first_token, n_tokens) from this engine's pool, or null: no
+     * pool, another layout than `want`, or no room. */
+    std::shared_ptr<KVParcel> parcel_take(int64_t first_token, int64_t n_tokens,
+                                          const ParcelLayout& want);
+    struct HandoffStats {
+        /* The prefill end: prefixes copied out, the ones that failed, their bytes and the time
+         * from the prompt's last step to the copy landed. */
+        int64_t exports = 0, export_failed = 0, export_bytes = 0, export_ns = 0;
+        /* The decode end: parcels taken in, the entries they brought (the rest were cached
+         * here), their bytes and the step thread's time on them; parcels refused for their layout,
+         * parcels the pool or the snapshot store had no room for and parcels whose copy in
+         * failed, whose prompts were computed here. A parcel counts as taken in when the request
+         * can hit it: every entry and, where the model resumes from state, the snapshot. */
+        int64_t imports = 0, import_entries = 0, import_bytes = 0, import_ns = 0;
+        int64_t import_refused = 0, import_short = 0, import_failed = 0;
+        int64_t p2p_stream_chunks_out = 0, p2p_stream_chunks_in = 0;
+        int64_t p2p_backpressure_ns = 0;
+        int64_t p2p_ring_cap_slots = 0, p2p_ring_free_slots = 0;
+        ParcelPool::Stats pool;
+    };
+    HandoffStats handoff_stats() const;
+
 private:
     friend struct EngineBaseWeightsTestAccess;
     friend struct EngineQuietTestAccess;
@@ -271,12 +338,117 @@ private:
     std::vector<std::vector<KVStageRun>> stage_runs_;
     /* The tiers' work in flight: the host-memory copies the transfer streams are running. */
     std::unique_ptr<TierPump> pump_;
+    /* ---- disaggregated prefill (docs/DISAGG.md).
+     * The layout a parcel must have to be this engine's blocks; valid once the tiers' transfer is
+     * configured. The pool is the prefill end's (--handoff-pool-mib), fixed at bring-up. */
+    ParcelLayout parcel_layout_;
+    std::shared_ptr<ParcelPool> parcel_pool_;
+    std::shared_ptr<P2PParcelArena> p2p_parcel_arena_;
+    std::shared_ptr<P2PStreamSink>  p2p_stream_sink_;
+    /* What the pool pins: its blocks and a snapshot a parcel (host_pinned_bytes). */
+    int64_t handoff_host_bytes_ = 0;
+    /* Lazily enabled (pre_dev, dec_dev) peer pairs and P2P arena wake registrations. */
+    std::mutex p2p_peers_mu_;
+    std::vector<std::pair<int, int>> p2p_peers_ok_;
+    std::vector<std::pair<std::weak_ptr<P2PParcelArena>, uint64_t>> p2p_arena_wakes_;
+    bool enable_handoff_p2p(const ParcelLayout& want);
+    /* Per-rank compute completion events recorded on step_loop right after a prefill chunk (and
+     * any final snapshot save) so the async export pump thread never touches ctx.stream(). */
+    struct ExportEvents {
+        std::vector<RadEvent> ev;
+        std::vector<int>      dev;
+        bool                  incomplete = false;
+        ~ExportEvents();
+    };
+    /* Prefill-only requests (or intermediate streaming chunks) queued for copy out, oldest first;
+     * drained continuously on export_thread_ while GPU prefill runs the next chunk. */
+    struct Export {
+        uint64_t id = 0;
+        uint32_t gen = 0;
+        std::shared_ptr<KVParcel> parcel;
+        int64_t  from_entry = 0;
+        int64_t  to_entry = 0;
+        bool     is_final = true;
+        bool     snap_queued = false;       /* at least one rank enqueued a snapshot save */
+        int      snap_err = 0;
+        std::shared_ptr<ExportEvents> ready_ev;
+        std::vector<int32_t> chunk_slots;   /* allocated on demand for p2p_streaming */
+        uint64_t t0 = 0;                    /* when this chunk/prompt step was committed */
+    };
+    std::vector<Scheduler::ExportDue> export_due_;
+    std::mutex                        tierx_mu_;   /* serializes TierExec issue_copy / issue_restore across step_loop and export_thread_ */
+    std::mutex                        export_q_mu_;
+    std::condition_variable           export_q_cv_;
+    std::condition_variable           export_done_cv_;
+    std::deque<Export>                export_q_;
+    std::vector<std::shared_ptr<ExportEvents>> export_ev_pool_;
+    std::atomic<int64_t>              export_inflight_{0};
+    bool                              export_stop_ = false;
+    std::thread                       export_thread_;
+    void export_pump_start();
+    void export_pump_stop();
+    void drain_export_pump();
+    void notify_export_pump();
+    void export_pump_loop();
+    void export_run_one(Export& x);
+    /* Under the scheduler's lock: plan KV writeback jobs for one export (or streaming chunk). */
+    int  export_plan_kv_locked(const Export& x, std::vector<TierJob>* jobs);
+    bool export_fence_async(const Export& x, bool wait_snap);
+    std::vector<std::shared_ptr<KVParcel>> parcel_kept_;
+    /* The decode end, at admission, under the scheduler's lock (installed in restore_fn): what
+     * the request's parcel holds and this engine's cache does not becomes cache entries and a
+     * snapshot here. Whole or nothing: a prefix handed over in part resumes nowhere. */
+    void handoff_import(const Request& req);
+    /* Drain completed intermediate P2P streaming chunks into decode PrefixCache and immediately
+     * recycle their P2P staging slots back to p2p_parcel_arena_. */
+    void drain_stream_imports_locked();
+    void drain_stream_imports();
+    /* Parcels whose scatter may still be queued: held until the step that reads them commits, so
+     * a request cancelled right after its admission cannot return slots a copy still reads. */
+    std::vector<std::shared_ptr<KVParcel>> import_hold_;
+    /* Decode-side P2P VRAM snapshots currently persisting asynchronously to ck_store_ (keyed by
+     * decode checkpoint slot). While an entry is here, step 0 restores directly from local HBM
+     * (p2p_arena->snap_at) instead of waiting on host RAM; once all ranks' d2h_ev complete, the
+     * entry is removed and ~KVParcel() returns p2p_snap_slot to P2PParcelArena. */
+    struct P2PSnapPending {
+        std::shared_ptr<KVParcel> parcel;
+        std::vector<RadEvent>     d2h_ev;
+        std::vector<int>          d2h_dev;
+        P2PSnapPending() = default;
+        P2PSnapPending(P2PSnapPending&&) = default;
+        P2PSnapPending& operator=(P2PSnapPending&&) = default;
+        P2PSnapPending(const P2PSnapPending&) = delete;
+        P2PSnapPending& operator=(const P2PSnapPending&) = delete;
+        ~P2PSnapPending();
+    };
+    std::unordered_map<int32_t, P2PSnapPending> p2p_snap_pending_;
+    void poll_p2p_snaps_locked();
+    int  fence_p2p_snap_locked(int32_t ck_slot);
+    void drain_p2p_snaps();
+    bool import_warned_ = false;
+    bool import_room_warned_ = false;
+    bool import_mixed_noted_ = false;
+    bool import_asym_noted_ = false;
+    bool import_p2p_noted_ = false;
+    bool import_stream_noted_ = false;
+    bool import_p2p_snap_noted_ = false;
+    std::atomic<bool> take_warned_{false};
+    std::atomic<bool> take_mixed_warned_{false};
+    std::atomic<bool> take_p2p_noted_{false};
+    struct HandoffCounters {
+        std::atomic<int64_t> exports{0}, export_failed{0}, export_bytes{0}, export_ns{0};
+        std::atomic<int64_t> imports{0}, import_entries{0}, import_bytes{0}, import_ns{0};
+        std::atomic<int64_t> import_refused{0}, import_short{0}, import_failed{0};
+        std::atomic<int64_t> p2p_stream_chunks_out{0}, p2p_stream_chunks_in{0};
+        std::atomic<int64_t> p2p_backpressure_ns{0};
+    } hand_;
     /* serve()'s startup stall watch, released when the server listens (run_server) or the KL
      * mode starts (run_kld). */
     std::unique_ptr<StallWatch> startup_watch_;
     /* rad_mono_ns at the top of start(), so serve() can report how long bringup took. The same
      * span the startup watch covers (main.cpp creates it here and ends it at the listen). */
     uint64_t              startup_begin_ns_ = 0;
+    LoadProgress          load_progress_;
     std::vector<std::thread>           rank_threads_;
 
     Config cfg_;
@@ -300,8 +472,6 @@ private:
      * planes. Null when none is given (open_weight_sidecar). */
     std::unique_ptr<RadFile> side_;
     int open_weight_sidecar();
-    std::unique_ptr<RadFile> draft_file_;
-    int open_draft_sidecar();
     /* The source rad_weight_encoding answers from: container entries (or a sidecar's in their
      * place) or checkpoint tensors. */
     WeightSourceFn sources() const;
@@ -314,6 +484,9 @@ private:
     /* This engine's share of the process plugin set (plugin/registry.h, Sharing): its device facts,
      * selection table and kernel instances. Made by load_plugins; plugins_.registry points at it. */
     std::unique_ptr<Registry> reg_;
+    /* This model's resolved plugin options (plugin/options.h): meta_.options points into them, so
+     * they are kept as long as the engine. */
+    std::shared_ptr<const ResolvedPluginOptions> plugin_options_;
     /* The first of this engine's instance slots (RadBuildCtx::slot_base), held from load_plugins
      * to the destructor (rad_engine_claim); -1 while none is held. */
     int slot_base_ = -1;
@@ -364,7 +537,11 @@ public:
      * a structural rank bound above capacity fail; an uncached acquire may wait for its CPU work. */
     int gen_lora_validate(const std::vector<LoraUse>& uses, std::string* err);
     /* The adapter files a generator request may name: --lora's and those under --lora-dir. */
-    std::vector<std::string> gen_lora_names() const;
+    std::map<std::string, std::string> gen_loras() const; // Adapter name to file.
+    /* Test hook: advance the step-loop epoch when serve() is not running so slot cooling completes. */
+    void test_advance_lora_epoch(uint64_t n = lora::kSlotCoolRounds) {
+        lora_epoch_.fetch_add(n, std::memory_order_acq_rel);
+    }
 private:
     /* A generator keeps explicitly loaded files and snapshots discovered files on a cache miss. */
     int gen_lora_start();
@@ -381,8 +558,23 @@ private:
     /* Every rank's packed bytes into `slot` of its pools, each rank on a stream of its own. */
     int lora_copy(int slot, const std::vector<std::vector<lora::PackedSite>>& packed,
                   std::string* err, const LoraReplacements* replacements = nullptr);
+    /* In-place per-rank scale update for `slot`: uploads ONLY `r_scale` (~350 KiB), leaving both
+     * `a` and `b` verbatim in VRAM. */
+    int lora_copy_r_scale(int slot, const std::vector<std::vector<std::vector<float>>>& r_scales,
+                          std::string* err);
+    struct LoraSlotState {
+        bool        valid = false;
+        std::string combo_key;     /* exact key published in lora_table_ */
+        /* Ordered (name, version) pairs of the full base set in VRAM (preserved across superset
+         * in-place r_scale updates so re-enabling a zeroed adapter hits the fast path again). */
+        std::vector<std::pair<std::string, uint64_t>> base_adapters;
+        /* Per-rank, per-pool rank->adapter index map [rank][pool][R] (~120 KiB total; 0 B of A/B). */
+        std::vector<std::vector<std::vector<int16_t>>> rank_adapter;
+        lora::ComposeReport report;
+    };
     bool                        lora_gen_ = false;
     std::unique_ptr<lora::KeyMap> lora_keys_;
+    std::vector<LoraSlotState>  lora_slot_state_;
     mutable std::mutex          lora_lib_mu_;
     struct AdapterEntry {
         std::string path;
@@ -456,8 +648,6 @@ private:
                          std::vector<RadFileProfile>* out) const;
     int load_weights();
     void seal_base_weights();
-    void init_draft_head_shortlist();
-    void clear_draft_head_shortlist();
     /* After a page-in: every weight with a byte in `spans` (memory the page-in mapped back empty,
      * dev_page_refilled) is read from the container and laid out again at its current address,
      * through the load's sweep and relayout pool. */
@@ -469,8 +659,9 @@ private:
     /* dev_page_in (or the live form with `left`) and the refill of what it mapped back empty. */
     int page_back_in(int64_t* left);
     int configure_kv();
-    /* Resolves --checkpoint-slots auto for snapshots of `slot` bytes (`what` names their kind). */
-    int size_checkpoint_store(int64_t slot, const char* what);
+    /* Resolves --checkpoint-slots auto for snapshots of `slot` bytes (`what` names their kind;
+     * `stored`, appended to the line, what --checkpoint-dtype narrowed). */
+    int size_checkpoint_store(int64_t slot, const char* what, const std::string& stored = "");
     /* Maps the step's logits rows back to the sequences that wanted them. Not the identity: a
      * mid-prompt prefill chunk produces no row, and a speculative verify produces 1 + n_spec. */
     struct StepOut {
@@ -494,9 +685,6 @@ private:
         /* [n_seq][RAD_SCHED_MAX_SPEC] on a tree step (StepPlan::spec_is_tree): each entry's
          * accepted nodes in commit order (accept_tree's path). Empty on a chain step. */
         std::vector<int32_t> path;
-        bool                  tok_synced = false;  /* tok_end_ already synced during adaptive draft */
-        std::vector<uint8_t>  early_pushed;        /* [n_seq] prefill token #1 already pushed */
-        std::vector<uint8_t>  early_overflow;      /* [n_seq] early push overflowed */
     };
 
     /* The text frontend, loaded from the container. The sampler's grammars walk `vocab_view_`,
@@ -527,24 +715,26 @@ private:
      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
      * release must set it; a stale value would make a draft pass issue only its sampler. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueDraftPass = 3, kIssueModelAdv = 4 };
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2 };
     std::atomic<int>              issue_what_{kIssueAll};
-    std::atomic<bool>             draft_burst_{false};
-    int                           draft_adv_mode_ = 0;
-    int                           draft_adv_round_ = 0;
-    bool                          draft_from_prop_ = false;
-    int                           draft_adv_rows_ = -1;
-    int                           draft_greedy_n_ = 0;
-    int                           draft_rb_round_ = 0;
-    int                           draft_rb_n_ = 0;
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
+    /* Set only by the stepper thread (after step/gen_loop finishes or in fail_loop) right before
+     * barrier_->abort(), so rank threads never exit between the release and join barriers. */
+    std::atomic<bool>             ranks_stopping_{false};
     /* The error the step loop ended on; RAD_OK while running or after a clean stop. Written once
      * by fail_loop(); read by the server watcher to stop HTTP and by serve() to return it. */
     std::atomic<int>              loop_status_{RAD_OK};
     server::Front*                front_ = nullptr;
+    mutable std::mutex            front_aliases_mu_;
     std::vector<std::string>      front_aliases_;
+    std::vector<std::string>      front_aliases_copy() const {
+        std::lock_guard<std::mutex> lk(front_aliases_mu_);
+        return front_aliases_;
+    }
     std::atomic<bool>             stop_requested_{false};
+    std::mutex                    stop_mu_;
+    std::condition_variable       stop_cv_;
     /* How long a stop lets responses already handed out finish before the server ends them. */
     std::atomic<int64_t>          stop_drain_ms_{600000};
     VramBroker*                   broker_ = nullptr;
@@ -569,12 +759,49 @@ private:
     int                           unpark_with(std::string* why, int64_t* left);
     int                           drain_streams();
     int                           drain_tier_streams();
+    int                           drain_restore_events();
     int                           report_tier_jobs(std::vector<TierJob>& jobs,
                                                    const std::vector<char>& ok, uint64_t now);
     void                          issue_planned_copy(TierPump& P);
     int                           release_deferred_quietly();
     std::vector<int>              rank_devices() const;   /* each rank's card, in rank order */
-    server::Server*               srv_ = nullptr;   /* run_server's, while it runs */
+    server::Server*               srv_ = nullptr;   /* run_server's, guarded by srv_mu_ */
+    mutable std::mutex            srv_mu_;
+    std::condition_variable       srv_cv_;
+    int                           srv_users_ = 0;   /* active park/unpark pins on srv_ */
+    bool                          srv_closing_ = false;
+    struct SrvPin {
+        Engine* e = nullptr;
+        server::Server* srv = nullptr;
+        SrvPin() = default;
+        SrvPin(Engine* eng, server::Server* s) : e(eng), srv(s) {}
+        SrvPin(SrvPin&& o) noexcept : e(o.e), srv(o.srv) { o.e = nullptr; o.srv = nullptr; }
+        SrvPin& operator=(SrvPin&& o) noexcept {
+            if (this != &o) { release(); e = o.e; srv = o.srv; o.e = nullptr; o.srv = nullptr; }
+            return *this;
+        }
+        SrvPin(const SrvPin&) = delete;
+        SrvPin& operator=(const SrvPin&) = delete;
+        void release() {
+            if (!e) return;
+            std::lock_guard<std::mutex> lk(e->srv_mu_);
+            if (--e->srv_users_ == 0 && e->srv_closing_) e->srv_cv_.notify_all();
+            e = nullptr;
+            srv = nullptr;
+        }
+        ~SrvPin() { release(); }
+        explicit operator bool() const { return srv != nullptr; }
+    };
+    SrvPin pin_srv() {
+        std::lock_guard<std::mutex> lk(srv_mu_);
+        if (!srv_ || srv_closing_) return {};
+        ++srv_users_;
+        return SrvPin(this, srv_);
+    }
+    bool srv_is_closing() const {
+        std::lock_guard<std::mutex> lk(srv_mu_);
+        return srv_closing_;
+    }
     std::atomic<int64_t>          background_jobs_{0};  /* server::Deps::background */
     /* flex_release's handoff to the step loop (flex_service). */
     int64_t                       flex_floor_bytes_ = 0;   /* rank 0's KV backing after the carve */
@@ -629,6 +856,24 @@ private:
     int64_t              score_embd_ = 0;
     int  stage_scored_rows(const StepPlan& plan, const StepOut& so, std::vector<uint64_t>& cancel);
     int  issue_scored_rows(Rank& r);
+    /* Sampler </think> logit-bias exit (disabled unless configured in control-vector JSON). */
+    struct ThinkExitRow {
+        int32_t row   = 0;
+        int32_t tok   = -1;
+        float   boost = 0.0f;
+    };
+    struct TgatePidSlot {
+        uint64_t req_id = 0;
+        bool     valid  = false;
+        float    prev_e[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES] = {};
+        float    pid_u[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]  = {};
+        float    u_max[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]  = {};
+    };
+    void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
+    int  issue_think_exit_rows(Rank& r);
+    bool think_exit_needs_pid() const;
+    int  tgate_pid_probe_issue(const RadBatch* b, const StepOut& so);
+    void tgate_pid_probe_take(const StepPlan& plan, const StepOut& so);
     int  collect_scored_rows();
 
     /* Gate for the sampler's host work, which runs while the device executes the model.
@@ -661,7 +906,6 @@ private:
      * Split so the copy is issued before draft passes overwrite the ids. With `fence` the copy
      * records tok_end_, so the wait for the ids skips the passes (StepOut::early). */
     int  collect_issue(StepOut& so, bool fence = false);
-    void early_push_prefill(StepOut& so);
     int  collect_step(const RadBatch* b, StepOut& so);
     /* `row`'s logprobs for `token`, filed at `at` (default `row`): a tree verify emits a token from
      * its parent node's row but files it as the entry's j-th emitted token. */
@@ -741,12 +985,13 @@ private:
     gen::AudioDriver*                 aud_gen_ = nullptr;
     gen::VideoDriver*                 vid_gen_ = nullptr;
     gen::ShapeDriver*                 shp_gen_ = nullptr;
+    gen::FilterDriver*                flt_gen_ = nullptr;
+    gen::RestorationDriver*           restoration_ = nullptr;
     int  gen_loop();
     /* Zeroes the state slots the KV manager granted since the last step, on every rank's stream,
      * before the step or pass that first reads them. */
     void clear_fresh_states();
     bool serial_drafting() const;
-    int  advance_rank(int rank, int mode, int round, bool from_proposal, int rows = -1);
     int  advance_all(int mode, int round, bool from_proposal, int rows = -1);
     int  issue_serial_drafter(int step, StepOut& so);
     /* The next step's forward pass, issued before this one is read back; null when the scheduler
@@ -777,6 +1022,8 @@ private:
     int64_t  couple_rows_ = 0;                       /* the state plane's rows per round */
     RadMtpCoupleDraw*  couple_draw_stage_ = nullptr;   /* pinned [max_seqs] */
     RadMtpCoupleState* couple_readback_  = nullptr;    /* pinned [rounds, couple_rows_] */
+    std::vector<RadEvent> couple_copy_ev_;             /* per-rank H2D copy fence for couple_draw_stage_ */
+    std::vector<uint8_t>  couple_copy_armed_;          /* whether couple_copy_ev_[r] has an in-flight copy */
     std::vector<RadMtpCoupleDraw> couple_by_card_;      /* the plan's draw per card slot */
     RadMtpCoupleState  couple_bound_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     bool couple_evidence_ = false;   /* the completed-verify line was written (once a process) */
@@ -793,10 +1040,12 @@ private:
     RadEvent      depth_ev_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     bool          depth_issued_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
-    uint64_t*     depth_flags_ = nullptr;               /* pinned [rounds], system-scope done seq */
-    uint64_t      depth_seq_ = 0;                       /* monotonic sequence per draft step */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
+    /* --draft-depth-lawless N on a coupled block drafter: issue_block_drafter cuts each row's
+     * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
+     * drafts the block produced. */
+    int                        df2_lawless_ = 0;
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {
@@ -846,7 +1095,7 @@ private:
      * rounds every row ran. */
     int  depth_row_nodes(int i) const;
     int  depth_readback_issue(int round, int n);
-    int  depth_observe_upto(int round, int n, StepOut& so);
+    int  depth_observe_upto(int round, int n, const StepOut& so);
     void depth_log_stats(const char* when);
     /* `rows` are serial_row_ or block_row_ (Scheduler::SerialRow / BlockRow). */
     template <class Row> int stage_couple_draws(const Row* rows, int n);
@@ -874,6 +1123,14 @@ private:
     /* RadBuildCtx::draft_tree for every declare: decided once in declare() from the plugin's probe
      * (RadArchProbe::tree_pays). */
     bool draft_tree_ = false;
+    /* RadBuildCtx::trunk_shard for every declare: whether the plugin declares its replicated
+     * feed-forward trunk as this rank's slice of it. Decided once in declare() for the machine
+     * the engine is on -- what the plugin says the trade is (RadArchProbe::shard_bytes), the
+     * cards' bandwidth (RadDeviceProps::mem_bw_bytes_per_s) and the wire between them -- with
+     * --shard-trunk able to overrule it. */
+    int  trunk_shard_ = 0;
+    /* RadBuildCtx::attn_shard for every declare: attention head sharding over attn_world. */
+    int  attn_shard_ = 0;
     int  block_pass(const RadBatch* db, const char* what, int step);
     /* A program's block drafter rides its window in the window snapshot: it stores its context
      * in the context pass right behind the trunk step, and the snapshot is saved after that. Only
@@ -903,8 +1160,9 @@ private:
      * drafter window would be stale, so the copy is skipped (the slot may be shared with a
      * committed checkpoint) and the checkpoint is not committed. */
     bool ckpt_save_skip_ = false;
-    /* Rate-limit state for the two skip warnings (per engine, not per process). */
+    /* Rate-limit state for the skip warnings (per engine, not per process). */
     int  ckpt_win_missing_ = 0;
+    int  ckpt_disk_busy_ = 0;
     bool ckpt_stale_warned_ = false;
     int  save_checkpoints();
     /* Checkpoints through the stage (KVManager::ckpt_stage).
@@ -916,7 +1174,7 @@ private:
      * group. */
     bool ckpt_snap_ok_ = false;
     bool ckpt_inside_ = false;
-    std::vector<int64_t>   ck_stage_off_, ck_stage_lb_;
+    std::vector<std::vector<int64_t>> ck_stage_off_, ck_stage_lb_;
     int  ckpt_stage_open();
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
@@ -925,30 +1183,8 @@ private:
      * ADV_COMPACT moves the accepted path's K and V after the acceptance, and ADV_CTXTREE stages
      * the context pass by that path. */
     bool    tree_ = false;
-    bool    serial_tree_ = false;
     rad_buf tree_parents_ = 0;
-    rad_buf tree_didx_buf_ = 0, tree_dval_buf_ = 0;
-    int32_t*  tree_didx_host_ = nullptr;
-    float*    tree_dval_host_ = nullptr;
-    StepSlot* tree_slot_stage_ = nullptr;
-    bool    serial_tree_used_ = false;
-    int     serial_tree_nodes_ = 0;
-    int32_t serial_tree_tok_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
-    int32_t serial_tree_par_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
-    int32_t serial_tree_dep_[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
-    RadMtpCoupleState serial_tree_states_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
-    bool    serial_tree_graft_ = false;
-    int     serial_graft_base_d_ = 0;
-    int     serial_graft_u_ = -1;
-    RadMtpCoupleState serial_graft_st_u_{};
-    struct SerialTreeStats {
-        uint64_t steps = 0, branched = 0, fast_chain = 0;
-        uint64_t nodes_sum = 0, rounds_sum = 0;
-        uint64_t acc_steps = 0, acc_sum = 0;
-    } tree_stats_;
     int     tree_compact(int rows);
-    int     try_serial_tree_graft(int rounds, int n, int base_d);
-    int     bind_couple_tree(uint64_t seq, int32_t card, bool drafted);
     int  issue_block_drafter(int step, StepOut& so);
     int  finish_block_drafter(const StepOut& so);
     /* The block and proposal count this step's query pass runs at: the drafter's own, or its short
@@ -979,6 +1215,23 @@ private:
     /* Issue and land every waiting host copy now. Called under the scheduler's lock by an
      * eviction that would otherwise erase what the copies cover. True when any landed. */
     bool flush_copies();
+    /* --prefix-cache-save: what a saved cache must match to be loaded, the load before the step
+     * loop starts, and the save after it stopped (PrefixCache::save). */
+    std::string prefix_file_identity() const;
+    void prefix_file_load();
+    void prefix_file_save();
+    struct PrefixSaveStats {
+        std::string path;
+        int64_t     entries   = 0;
+        int64_t     tokens    = 0;
+        int64_t     snapshots = 0;
+        int64_t     sessions  = 0;
+        int64_t     bytes     = 0;
+    };
+    int save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why);
+    /* Serialises concurrent HTTP /admin/prefix-cache/save calls outside sched_.hold() so two
+     * writers never collide on the same .tmp file while inference continues uninterrupted. */
+    std::mutex prefix_save_mu_;
     /* The KV loan: what the cache is not using, lent to every rank's expert slab at addresses the
      * cache already owns (KVManager, the loan block). Lives here, not in the scheduler, because
      * rank 0's cache sets the amount while every rank's mover fills or empties slots, and a mover
@@ -1008,12 +1261,13 @@ private:
      * checked against both. */
     int64_t  late_step_bytes_ = 0;
     int64_t  late_lazy_bytes_ = 0;
-    /* Linear-state snapshot store: pinned host memory, --checkpoint-slots slots, each holding every
+    /* Linear-state snapshot store: pinned host memory (or NVMe sparse file with a 2-slot pinned
+     * staging ring when --checkpoint-dir is set), --checkpoint-slots slots, each holding every
      * rank's shard of one snapshot (KVManager::set_checkpoint_store). Off the card because no
      * kernel reads a snapshot; it is only copied back into a sequence's state. */
-    HostArena ck_store_;
+    CheckpointStore ck_store_;
     std::atomic<bool> ck_released_{ false };   /* release_host_spare closed it; unpark opens it */
-    int64_t           ck_slot_ = 0, ck_cap_ = 0;
+    int64_t           ck_slot_ = 0, ck_cap_ = 0, ck_slots_ = 0, ck_pinned_ = 0;
     int  repin_host_spare(std::string* why);
     int  run_server();
     /* KL mode (core/kld.h), replacing run_server: submits the corpus documents as scoring
@@ -1028,13 +1282,13 @@ private:
      * engine -- decode by prompt category, a concurrency sweep, a prefill sweep, interference --
      * and writes DIR/diagnose.json and DIR/diagnose.md instead of listening. */
     int  run_diagnose();
+    /* --autodiagnose (core/engine_diagnose.cpp): automated correctness checks (greedy
+     * determinism, op-repeat, op-oracle vs libref, prefix-cache consistency) on short forwards. */
+    int  run_autodiagnose();
     int  score_rows(const RadBatch* b, const StepOut& so);
     std::unique_ptr<Kld> kld_;
     std::vector<float*>  kld_host_;
-    rad_buf              kld_taps_buf_ = 0;
-    int64_t              kld_taps_cols_ = 0;
-    uint16_t*            kld_taps_host_ = nullptr;
-    std::vector<int64_t> kld_vocab0_, kld_width_;   /* per rank read: its logits columns */
+    std::vector<int64_t> kld_vocab0_, kld_width_, kld_pitch_; /* per rank read: logits columns & row stride */
     /* --calib-corpus, replacing run_server: the corpus, loaded before declare so the plugin is told
      * its token count (RadBuildCtx::calib_tokens), submitted as plain prefill requests. */
     int  run_calib();
@@ -1071,6 +1325,16 @@ private:
      * reused by a step that would compute different hidden states from the same tokens. */
     ControlVector                  cvec_;
     std::vector<RadControlVector>  cvec_views_;
+    CvecCastState                  cvec_cast_;
+    std::vector<ThinkExitRow>      think_exit_rows_;
+    /* Double-buffered pinned host shadow of rank 0's tgate_pid_state so an issued-ahead step
+     * never races with the async D2H copy of the step being collected. */
+    float*                         tgate_pid_host_[2]      = { nullptr, nullptr };
+    int64_t                        tgate_pid_floats_       = 0;
+    int64_t                        tgate_pid_max_slots_    = 0;
+    int                            tgate_pid_wr_           = 0;
+    bool                           tgate_pid_issued_       = false;
+    std::vector<TgatePidSlot>      tgate_pid_slots_;
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

@@ -132,6 +132,7 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     first_op_ = true;
     next_ = 0;
     first_li_ = -1;
+    last_li_ = -1;
     for (int32_t& g : gate_li_) g = -1;
     return true;
 }
@@ -296,6 +297,12 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     if ((size_t)h >= first_of_.size()) return RAD_OK;
     const int32_t li = first_of_[(size_t)h];
     if (li < 0) return RAD_OK;
+    /* A layer started again after a later one (a looped trunk runs a range of layers twice): the
+     * layers retired in between are published at their pool slots, but an op table takes that
+     * only at a resync, and without one the second run would read ring places a later copy may
+     * lap. */
+    if (li < last_li_) *resync = true;
+    last_li_ = li;
     /* The run's arrival at this layer paces the copies kLead layers on. */
     RAD_TRY(rad_event_record(gate_[li % kGates], s));
     gate_li_[li % kGates] = li;
@@ -551,8 +558,12 @@ int FileStager::top_up(int32_t li, RadStream s, bool* resync) {
     *resync = true;
     const int rc = mover_->stage_file_units(again_, buf_[b], cap_, nullptr, done_[b], &rd_[b],
                                             ecnt, n_expert, protect, 3);
+    if (rc < 0) {
+        rd_[b].skipped.swap(again_);
+        again_.clear();
+        return rc;
+    }
     again_.clear();
-    RAD_TRY(rc);
     if (rd_[b].copied) pending_[b] = true;
     return wait(b, s);
 }
@@ -624,6 +635,192 @@ int FileStager::end_pass(RadStream s) {
     for (int b = 0; b < 2; ++b)
         if (holds_[b] >= 0) {
             const int r = finish(b, s);
+            if (r < 0 && rc >= 0) rc = r;
+        }
+    cur_ = -1;
+    return rc;
+}
+
+/* ================================================================== the layer stager */
+LayerStager::~LayerStager() {
+    for (int b = 0; b < 2; ++b) {
+        if (done_[b]) rad_event_destroy(done_[b]);
+        if (free_[b]) rad_event_destroy(free_[b]);
+    }
+}
+
+int LayerStager::init(const Program& prog, const Plan& plan, Mover* mover) {
+    layers_.clear();
+    first_of_.clear();
+    last_of_.clear();
+    if (!mover) return RAD_OK;
+
+    size_t c = 0;
+    layers_ = routed_layers(
+        plan,
+        [](const MoveUnit& mu) {
+            return mu.site == Site::DeviceStaged && mu.expert < 0 && mu.layer >= 0;
+        },
+        &c);
+    if (c > 0) {
+        RAD_ERR("layer stager: dense layers %d and %d are read by interleaved ops (%d..%d and "
+                "%d..%d)",
+                layers_[c - 1].layer, layers_[c].layer, layers_[c - 1].first_op,
+                layers_[c - 1].last_op, layers_[c].first_op, layers_[c].last_op);
+        layers_.clear();
+        return RAD_E_UNSUPPORTED;
+    }
+    if (layers_.empty()) return RAD_OK;
+
+    first_of_.assign(prog.ops.size(), -1);
+    last_of_.assign(prog.ops.size(), -1);
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        if ((size_t)layers_[i].first_op < first_of_.size())
+            first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
+        if ((size_t)layers_[i].last_op < last_of_.size())
+            last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
+    }
+
+    for (const Layer& L : layers_) {
+        for (int32_t u : L.units) {
+            const int32_t klass = plan.units[(size_t)u].slab_class;
+            if (klass >= 0) {
+                const int rc = mover->reserve_layer_stage(klass);
+                if (rc < 0) {
+                    layers_.clear();
+                    return rc;
+                }
+            }
+        }
+    }
+
+    for (int b = 0; b < 2; ++b)
+        if ((!done_[b] && rad_event_create_local(&done_[b]) < 0) ||
+            (!free_[b] && rad_event_create_local(&free_[b]) < 0)) {
+            layers_.clear();
+            return RAD_E_DEVICE;
+        }
+    mover_ = mover;
+    pass_uses_.clear();
+    return RAD_OK;
+}
+
+bool LayerStager::begin_pass(const RadBatch* b) {
+    armed_ = enabled() && b != nullptr;
+    if (!armed_) return false;
+    holds_[0] = holds_[1] = -1;
+    pending_[0] = pending_[1] = false;
+    read_[0] = read_[1] = false;
+    staged_[0].clear();
+    staged_[1].clear();
+    cur_ = -1;
+    first_op_ = true;
+    hit_ = false;
+    pass_key_ = ((uint64_t)(uint32_t)b->gen << 32) | (uint32_t)b->draft_pass;
+    const auto it = pass_uses_.find(pass_key_);
+    may_use_ = it == pass_uses_.end() ? true : it->second;
+    return true;
+}
+
+int LayerStager::start(int32_t li, bool* resync) {
+    const int b = li & 1;
+    if (holds_[b] >= 0) return RAD_E_STATE;
+    const Layer& L = layers_[(size_t)li];
+    RadEvent after = free_rec_[b] ? free_[b] : nullptr;
+    for (int32_t u : L.units) {
+        const int rc = mover_->stage_layer_unit(u, b, after, done_[b]);
+        if (rc < 0) {
+            if (!staged_[b].empty()) {
+                for (int32_t done_u : staged_[b]) mover_->republish(done_u);
+                staged_[b].clear();
+                if (resync) *resync = true;
+            }
+            return rc;
+        }
+        after = nullptr;
+        staged_[b].push_back(u);
+    }
+    holds_[b] = li;
+    pending_[b] = !L.units.empty();
+    read_[b] = false;
+    if (resync) *resync = true;
+    return RAD_OK;
+}
+
+int LayerStager::release_slot(int b, RadStream s, bool* resync) {
+    if (holds_[b] < 0) return RAD_OK;
+    if (pending_[b]) {
+        RAD_TRY(rad_event_wait(s, done_[b]));
+        pending_[b] = false;
+    }
+    if (!read_[b]) {
+        RAD_TRY(rad_event_record(free_[b], s));
+        free_rec_[b] = true;
+    }
+    read_[b] = false;
+    for (int32_t u : staged_[b]) mover_->republish(u);
+    staged_[b].clear();
+    holds_[b] = -1;
+    if (resync) *resync = true;
+    return RAD_OK;
+}
+
+int LayerStager::before_op(rad_op h, RadStream s, bool* resync) {
+    *resync = false;
+    if (first_op_) {
+        first_op_ = false;
+        if (may_use_) {
+            const auto it = std::lower_bound(
+                layers_.begin(), layers_.end(), (int32_t)h,
+                [](const Layer& L, int32_t op) { return L.first_op < op; });
+            if (it != layers_.end())
+                RAD_TRY(start((int32_t)(it - layers_.begin()), resync));
+        }
+    }
+
+    if ((size_t)h >= first_of_.size()) return RAD_OK;
+    const int32_t li = first_of_[(size_t)h];
+    if (li < 0) return RAD_OK;
+    hit_ = true;
+    if (li == cur_) return RAD_OK;
+
+    for (int b = 0; b < 2; ++b)
+        if (holds_[b] >= 0 && holds_[b] != li)
+            RAD_TRY(release_slot(b, s, resync));
+
+    const int b = li & 1;
+    if (holds_[b] != li) RAD_TRY(start(li, resync));
+    if (pending_[b]) {
+        RAD_TRY(rad_event_wait(s, done_[b]));
+        pending_[b] = false;
+    }
+    cur_ = li;
+
+    const int32_t next = li + 1;
+    if ((size_t)next < layers_.size()) RAD_TRY(start(next, resync));
+    return RAD_OK;
+}
+
+int LayerStager::after_op(rad_op h, RadStream s) {
+    if ((size_t)h >= last_of_.size()) return RAD_OK;
+    const int32_t li = last_of_[(size_t)h];
+    if (li < 0) return RAD_OK;
+    const int b = li & 1;
+    if (holds_[b] != li) return RAD_OK;
+    RAD_TRY(rad_event_record(free_[b], s));
+    free_rec_[b] = true;
+    read_[b] = true;
+    return RAD_OK;
+}
+
+int LayerStager::end_pass(RadStream s) {
+    if (!armed_) return RAD_OK;
+    armed_ = false;
+    pass_uses_[pass_key_] = hit_;
+    int rc = RAD_OK;
+    for (int b = 0; b < 2; ++b)
+        if (holds_[b] >= 0) {
+            const int r = release_slot(b, s, nullptr);
             if (r < 0 && rc >= 0) rc = r;
         }
     cur_ = -1;

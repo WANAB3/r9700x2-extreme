@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 
 // Internal linkage, as each unit's own definitions had: the same code generation in every kernel
@@ -35,14 +36,10 @@ struct Protect {
 
 /* Local expert `e`'s place in the sort: the protected ones last, the rest closed up in order. */
 __device__ __forceinline__ int32_t sort_place(int32_t e, uint32_t n_local, const Protect& p) {
-    if (p.n == 0) return e;
     int32_t below = 0;
-#pragma unroll
-    for (uint32_t j = 0; j < kMaxProtect; ++j) {
-        if (j < p.n) {
-            if ((int32_t)p.e[j] == e) return (int32_t)(n_local - p.n + j);
-            below += (int32_t)p.e[j] < e;
-        }
+    for (uint32_t j = 0; j < p.n; ++j) {
+        if ((int32_t)p.e[j] == e) return (int32_t)(n_local - p.n + j);
+        below += (int32_t)p.e[j] < e;
     }
     return e - below;
 }
@@ -180,13 +177,15 @@ __device__ __forceinline__ void scatter_small_place(
 }
 
 /* moe_scatter's small form: the slot list from `ids`, then the sort. A template only so a unit that
- * includes this header and does not launch it compiles no kernel. */
+ * includes this header and does not launch it compiles no kernel. CH = r4dchain is the chained form
+ * (r4d_chain.h): one workgroup, waiting before its first read and adding once after the sort. */
 constexpr uint32_t kScatWaves = 8;          /* 256 threads */
-template <bool INV>
+template <bool INV, class CH = R4dUnchained>
 __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
     const int32_t* __restrict__ ids, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, uint32_t T, uint32_t n_expert, int32_t base, Protect prot,
     int32_t* __restrict__ inv) {
+    if (CH::on) r4d_chain_wait();
     __shared__ ScatterLds<kScatWaves> sl;
     const uint32_t tid = threadIdx.x;
     for (uint32_t e = tid; e < n_expert; e += blockDim.x) sl.cnt[e] = 0;
@@ -196,6 +195,7 @@ __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
     }
     lds_barrier();
     scatter_small_place<kScatWaves, INV>(sorted, off, cnt, T, n_expert, sl, inv);
+    if (CH::on) r4d_chain_done();
 }
 
 }  // namespace

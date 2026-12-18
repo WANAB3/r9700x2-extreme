@@ -164,7 +164,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     Ctx c = c0;
     c.tab = s_tab;
     D::stage(s_tab, c, tid, NW * kWave);
-    lds_barrier();
+    __syncthreads();
 
     /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
     const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;
@@ -303,7 +303,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 #pragma unroll
         for (uint32_t m = 0; m < MT; ++m) s_red[wave0][lane * MT + m] = rv[m];
     }
-    lds_barrier();
+    __syncthreads();
     if constexpr (GATED) {
         if (tid < 16u * MT) {
             const uint32_t q = red16_row(tid / MT), m = tid % MT;
@@ -372,14 +372,10 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave0 = __builtin_amdgcn_readfirstlane(tid / kWave);
     Ctx c = c0;
+    c.tab = s_tab;
     uint8_t* const tr = s_tr + wave0 * kTrBytes;
-    if constexpr (!D::MAD) {
-        c.tab = s_tab;
-        D::stage(s_tab, c, tid, NW * kWave);
-        lds_barrier();
-    } else {
-        c.tab = nullptr;
-    }
+    D::stage(s_tab, c, tid, NW * kWave);
+    __syncthreads();
 
     /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
     const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;
@@ -420,9 +416,11 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
             nxt = D::fetch(c, rt, kb + KW, lane, true);
             bload(0u, kb + KW, bn, true);
         }
-        D::rows_to_tr(cur, c, rb_ratio<F>(c, row0 + (lane & 15u), kb), tr, lane, rt, kb);
+        uint32_t w[16];
+        D::rows(cur, c, rb_ratio<F>(c, row0 + (lane & 15u), kb), w);
+        D::unzero(c, rt, kb, w);
         Stage8 a8[2];
-        frag_load(tr, lane, a8);
+        frag(w, tr, lane, a8);
         float wsr[8];   /* the lane's eight rows' (row, block) scales, where the form has them */
         if constexpr (!BIAS) {
             if constexpr (F::SC == kBf16 && F::LRB == 0) {
@@ -490,7 +488,7 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
         for (uint32_t t = 0; t < 8; ++t)
             red(wave0, j)[t * kWave + lane] =
                 BIAS ? __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]) : out[j][t];
-    lds_barrier();
+    __syncthreads();
     if constexpr (GATED) {
         if (wave0 == 0) {
             const uint32_t col = frag_c(lane);
@@ -591,7 +589,7 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
         const uint32_t kb = kbeg / kBlock + p;
         pf[p] = D::fetch(c, arow, kb, lane, alive && kb < c.nkb);
     }
-    lds_barrier();     /* the table */
+    __syncthreads();   /* the table */
 
     for (uint32_t c0k = kbeg; c0k < kend; c0k += FK) {
 #pragma unroll
@@ -599,7 +597,7 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
             const uint32_t r = sn + p * kRPP;
             if (r < FN) stage8_store<FK>(s_b, r, sk, pb[p]);
         }
-        lds_barrier();
+        __syncthreads();
         const uint32_t c1 = c0k + FK;
         if (c1 < kend) {
             const bool live = c1 + sk + kSeg <= cols;
@@ -686,7 +684,7 @@ __device__ __forceinline__ void iqr_m64_body(R4D_IQR_M64_PARAMS) {
         }
 #pragma unroll
         for (uint32_t p = 0; p < kU; ++p) pf[p] = pfn[p];
-        lds_barrier();
+        __syncthreads();
     }
 
     /* The int8 narrow tile's store: eight consecutive weight rows of one token a lane a tile, one
@@ -820,10 +818,12 @@ struct IqrPre {
             typename D::Raw cur = D::fetch(cc, rt, wave, lane, wave < c.nkb), nxt;
             for (uint32_t kb = wave; kb < c.nkb; kb += kPWaves) {
                 if (kb + kPWaves < c.nkb) nxt = D::fetch(cc, rt, kb + kPWaves, lane, true);
-                D::rows_to_tr(cur, cc, rb_ratio<F>(cc, rt * 16u + (lane & 15u), kb), tr, lane, rt, kb);
+                uint32_t w[16];
+                D::rows(cur, cc, rb_ratio<F>(cc, rt * 16u + (lane & 15u), kb), w);
                 cur = nxt;
+                D::unzero(cc, rt, kb, w);
                 Stage8 s8[2];
-                frag_load(tr, lane, s8);
+                frag(w, tr, lane, s8);
 #pragma unroll
                 for (uint32_t h = 0; h < 2; ++h) {
                     uint8_t* d = fragp + ((size_t)rt * ksuper + 2u * kb + h) * kTileBytes +
@@ -1172,7 +1172,7 @@ int m64_part(const Operands& g, void* scratch, long long scratch_bytes, int spli
 }  // namespace
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_m64_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
+    Operands g{};
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
     if (g.M > 64) return R4D_NO(RAD_E_SHAPE);
@@ -1227,6 +1227,7 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
         return R4D_NO(RAD_E_ALIGN);
     const Form f = form(g->word);
     if (is_trellis(f.kind) && g->N % ((long long)1 << f.lrun)) return R4D_NO(RAD_E_SHAPE);
+    g->chain = r4d_geti_or(a, "chain", 0) != 0;
     go->Q = (int8_t*)q->data;
     go->S = (float*)sc->data;
     go->Yb = yb ? (uint16_t*)yb->data : nullptr;
@@ -1264,8 +1265,8 @@ extern "C" int64_t r4d_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
 #endif
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_gated_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
-    GatedOut go;
+    Operands g{};
+    GatedOut go{};
     const int rc = gated_operands(a, &g, &go);
     if (rc != RAD_OK) return rc;
     if (!a->scratch || (long long)a->scratch_bytes < align256(g.M * (g.N / 2) * 2))
@@ -1294,7 +1295,7 @@ extern "C" int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs* a) {
 #endif
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_tiled_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
+    Operands g{};
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
     if (g.N % kBlock) return R4D_NO(RAD_E_SHAPE);

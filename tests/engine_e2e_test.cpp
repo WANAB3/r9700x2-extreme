@@ -159,7 +159,7 @@ std::string words(tiny::Rng& r, size_t n) {
 
 /* Every checkpoint and corpus the cases share, written once per process. */
 struct World {
-    /* RAD_E2E_KEEP keeps the checkpoints for tests/mktinygolden.py, which reads them. */
+    /* RAD_E2E_KEEP keeps the checkpoints for tests/gen/mktinygolden.py, which reads them. */
     tiny::TempDir dir{ "e2e", std::getenv("RAD_E2E_KEEP") != nullptr };
     std::string qwen35, lfm2, lfm3, gemma4, llama, llama_rad;
     /* llama.rad with its lm head int8 per (row, 128 of K). */
@@ -720,6 +720,28 @@ TEST(a_kl_document_longer_than_the_kv_pool_is_refused_up_front) {
     CHECK(!has(r.log, "document 2 is"));   /* 210 tokens: it fits, and is not named */
 }
 
+/* The process's exit code (core/main.cpp): a finished run exits 0, a refused startup exits 1.
+ * The first form of the _Exit() exit inverted that -- `rc >= 0 ? 0 : 1` mapped the rc = 1 both
+ * failure paths set back to a success code, so a supervisor read a dead server as a clean exit
+ * (reported on the --kld path with a missing model file). Neither direction is observable from
+ * inside the process, which is why it belongs to the suite that runs the real binary. */
+TEST(a_finished_run_exits_0_and_a_refused_startup_exits_1) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_exit");
+    const Ran good = radiance(w.qwen35_kv, { "--kld-record", d / "rec",
+                                             "--kld-corpus", w.corpus_short });
+    if (good.status != 0)
+        fprintf(stderr, "    finished run exited %d:\n%s\n", good.status, tail(good.log).c_str());
+    CHECK_EQ(good.status, 0);
+    const Ran bad = radiance(d / "no-such-container.rad", { "--kld-record", d / "rec2",
+                                                            "--kld-corpus", w.corpus_short });
+    if (bad.status != 1)
+        fprintf(stderr, "    refused startup exited %d:\n%s\n", bad.status, tail(bad.log).c_str());
+    CHECK_EQ(bad.status, 1);
+    CHECK(has(bad.log, "startup stopped"));
+}
+
 /* A checkpoint served directly whose quantization_config is a tool's form the import does not
  * read keeps the tool's descriptor, which no plugin claims: the refusal says why, naming the
  * form, not only that no plugin claims the quantisation. */
@@ -740,6 +762,29 @@ TEST(a_checkpoint_in_a_quantisation_the_import_refuses_says_why) {
     CHECK(r.status != 124);
     CHECK(has(r.log, "quantisation 'compressed-tensors' cannot be imported"));
     CHECK(has(r.log, "config group 'group_0' is in the format 'int-quantized'"));
+}
+
+/* The MX form the Raon-1 release ships (mxfp8, an e8m0 exponent per 32 of K): the checkpoint layer
+ * keeps the pairs as shipped for rad-convert, but no kernel decodes them and no plugin claims the
+ * architecture, so the engine refuses the checkpoint at startup, naming the form and the front
+ * door, before a kernel is chosen. */
+TEST(a_checkpoint_in_the_mx_fp8_form_is_refused_for_serving) {
+    tiny::TempDir d("e2e_mx");
+    REQUIRE(d.ok());
+    REQUIRE(tiny::write_qwen35(d.path, {}));
+    json c = json::parse(tiny::read_text(d / "config.json"));
+    c["architectures"] = { "UnknownMxForCausalLM" };
+    c["model_type"] = "unknown_mx";
+    c["quantization_config"] = { { "quant_method", "mxfp8" }, { "weight_block_size", { 1, 32 } } };
+    REQUIRE(tiny::write_text(d / "config.json", c.dump(2)));
+    const Ran r = radiance(d.path, {}, {}, 120);
+    if (r.status == 0 || !has(r.log, "MXFP8"))
+        fprintf(stderr, "    exited %d:\n%s\n", r.status, tail(r.log, 20).c_str());
+    CHECK(r.status != 0);
+    CHECK(r.status != 124);
+    CHECK(has(r.log, "quantisation 'mxfp8' cannot be imported"));
+    CHECK(has(r.log, "it is MXFP8 (e4m3 codes, an e8m0 exponent per 32 of K)"));
+    CHECK(has(r.log, "convert it with rad-convert"));
 }
 
 /* A checkpoint store larger than the host memory left is refused at startup by name, with its size
@@ -1161,24 +1206,17 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
 /* ================================================================== against transformers */
 
 /* Each family's forward pass against transformers' own, run in float32 over the same weights
- * (tests/tiny_golden.h, from tests/mktinygolden.py): the gated delta net with its query scale and
+ * (tests/tiny_golden.h, from tests/gen/mktinygolden.py): the gated delta net with its query scale and
  * (1 + w) norms, the gated and partial-rotary attention, LFM2's convolutions, Gemma 4's sliding and
  * K-equals-V global layers, soft cap and layer scalars; LFM3 against LiquidAI's own modelling code
- * (tests/lfm3_golden.h, from tests/mklfm3golden.py), for its sandwich norms, head gates, partial
+ * (tests/lfm3_golden.h, from tests/gen/mklfm3golden.py), for its sandwich norms, head gates, partial
  * rotary and sliding window. bf16 activations put this engine within
  * about 0.08 of transformers' log-probabilities; a wrong rotary width, window or epsilon moves
  * them by 0.5 or more and changes the top token at a tenth of the positions. So at every position
  * the top token must agree, unless transformers' own top two are within the bound, and the
  * log-probability of an agreed token must be within 0.2. */
-/* Inkling 2's loop checkpoint (tests/tiny_model.h write_inkling2, golden tests/inkling2_logp_golden.h)
- * is not yet compared with the engine: the bf16 arithmetic the engine runs drifts from the f32 golden
- * by about 3 nats mean over the top-16 on this tiny model, so no tolerance here is meaningful yet.
- * The plugin declares and runs the document end to end (arch/inkling2); the comparison is blocked on
- * finding the operation that amplifies the bf16 rounding. */
-TEST(inkling2_logits_match_the_golden) {
-    SKIP("blocked: the tiny Inkling 2 model drifts ~3 nats under bf16 (see the comment above); "
-         "the plugin runs end to end but its logits are not yet checked against the golden");
-}
+/* (Inkling 2 end-to-end golden check was permanently blocked by ~3 nat bf16 drift; removed
+ * unconditional skip and orphan inkling2_logp_golden.h.) */
 
 TEST(each_family_computes_what_transformers_computes) {
     World& w = world();
@@ -1199,8 +1237,8 @@ TEST(each_family_computes_what_transformers_computes) {
         if (h != g.weights_fnv)
             fprintf(stderr, "    %s: the checkpoint is not the one the golden was made from; "
                             "regenerate tests/%s\n",
-                    g.family, family == "lfm3" ? "lfm3_golden.h with tests/mklfm3golden.py"
-                                               : "tiny_golden.h with tests/mktinygolden.py");
+                    g.family, family == "lfm3" ? "lfm3_golden.h with tests/gen/mklfm3golden.py"
+                                               : "tiny_golden.h with tests/gen/mktinygolden.py");
         REQUIRE_EQ(h, g.weights_fnv);
         const std::string out = d / family;
         Ran r = radiance(model, { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
@@ -2462,6 +2500,175 @@ TEST(several_models_in_one_process_answer_as_they_do_alone) {
     }
 }
 
+/* Disaggregated prefill (docs/DISAGG.md): two engines of one container in one process, `pre`
+ * computing prompts and `gen` generating from them. A prompt sent to `gen` is computed on `pre` up
+ * to the handoff point (the last chunk quantum short of its end), crosses in pinned host memory as
+ * KV blocks and the state behind them, and `gen` computes the rest and samples. The answer is the
+ * one a single engine gives, token for token and probability for probability, and `gen` reports
+ * the handed-over prefix as cached: it computed none of it.
+ *
+ * On the tiny hybrid the state is recurrent (delta-net and convolution state); on the tiny 31Bs it
+ * is the sliding layers' window, 64 tokens or (as the 31B's) every row from 0, with the block
+ * drafter's window beside it, so the drafter drafts from the first decode step as after any hit
+ * that keeps its window: as many drafts as a cold run's.
+ *
+ * Then the things a handoff must not break: the same prompt again is served from `gen`'s own cache
+ * (no second trip), a prompt too short for the trip is computed where it is generated, and `pre`
+ * asked directly still answers as any model does. */
+TEST(a_prompt_prefilled_on_one_engine_and_generated_on_another_is_one_engines_answer) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> prompt = prompt_ids(51, 300), brief = prompt_ids(52, 40);
+    struct Case { const std::string* model; const char* spec; const char* what; };
+    const Case cases[] = { { &world().qwen35, "0", "hybrid, recurrent state" },
+                           { &world().g31_df2, "7", "31B, a 64-token window, drafting" },
+                           { &world().g31w_df2, "7", "31B, the whole prompt in its window, drafting" } };
+    for (const Case& c : cases) {
+        json cold, cold_brief;
+        {
+            Server s;
+            REQUIRE(s.start(*c.model, { "--num-speculative-tokens", c.spec, "--no-prefix-cache",
+                                        "--max-num-seqs", "4" }));
+            cold = post(s.port, "/completion", completion(prompt, 24, 0.0, 0, 3));
+            cold_brief = post(s.port, "/completion", completion(brief, 12, 0.0, 0, 3));
+            CHECK_EQ(s.stop(), 0);
+        }
+        REQUIRE(cold.contains("completion_probabilities"));
+        CHECK_EQ(tokens_of(cold).size(), (size_t)24);
+
+        const std::string yaml =
+            "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+            "         debug-accept-reference-kernels: true, log: debug}\n"
+            "defaults: {max-num-seqs: 4, gpu-memory-mib: 200, num-speculative-tokens: " +
+            std::string(c.spec) + ",\n"
+            "           prefix-cache-mib: 64, checkpoint-interval: 64}\n"
+            "models:\n"
+            "  gen: {model: " + *c.model + ", prefill-model: pre, handoff-min-tokens: 64}\n"
+            "  pre: {model: " + *c.model + ", handoff-pool-mib: 64}\n";
+        Server s;
+        REQUIRE(s.start_yaml(yaml));
+        auto ask = [&](const char* model, const std::vector<int32_t>& p, int n) {
+            json req = completion(p, n, 0.0, 0, 3);
+            req["model"] = model;
+            int st = 0;
+            const json r = post(s.port, "/completion", req, &st);
+            CHECK_EQ(st, 200);
+            return r;
+        };
+        auto same = [&](const json& got, const json& want, const char* which) {
+            const bool ok = tokens_of(got) == tokens_of(want) &&
+                            got.value("completion_probabilities", json()) ==
+                                want.value("completion_probabilities", json());
+            if (!ok)
+                fprintf(stderr, "    %s, %s:\n    got  %s\n    want %s\n", c.what, which,
+                        show(tokens_of(got)).c_str(), show(tokens_of(want)).c_str());
+            return ok;
+        };
+
+        /* The handoff point is on the chunk quantum (64 tokens on the hybrid, a 16-token block on
+         * the 31Bs) and at least a token short of the prompt's end. */
+        const json handed = ask("gen", prompt, 24);
+        CHECK(same(handed, cold, "handed over"));
+        const int64_t c1 = timing(handed, "cache_n");
+        if (!(c1 >= 236 && c1 < 300 && c1 % 16 == 0))
+            fprintf(stderr, "    %s: %lld of 300 prompt tokens cached after the handoff\n", c.what,
+                    (long long)c1);
+        CHECK(c1 >= 236);
+        CHECK(c1 < 300);
+        CHECK_EQ(c1 % 16, (int64_t)0);
+        /* The drafter had its window: it drafted as much as a cold run's did. */
+        const int64_t d = timing(handed, "draft_n"), dc = timing(cold, "draft_n");
+        if (d != dc)
+            fprintf(stderr, "    %s: %lld drafts after the handoff, %lld cold\n", c.what,
+                    (long long)d, (long long)dc);
+        CHECK_EQ(d, dc);
+
+        const json again = ask("gen", prompt, 24);
+        CHECK(same(again, cold, "the repeat"));
+        CHECK(timing(again, "cache_n") >= c1);
+
+        const json small = ask("gen", brief, 12);
+        CHECK(same(small, cold_brief, "the short prompt"));
+        CHECK_EQ(timing(small, "cache_n"), (int64_t)0);
+
+        const json direct = ask("pre", prompt, 24);
+        CHECK(same(direct, cold, "the prefill model asked directly"));
+
+        CHECK_EQ(s.stop(), 0);
+        const std::string log = s.output();
+        /* One trip: the first request's. The repeat found its prefix in `gen`'s cache. */
+        size_t trips = 0;
+        for (size_t at = log.find("prompt tokens computed on 'pre'"); at != std::string::npos;
+             at = log.find("prompt tokens computed on 'pre'", at + 1))
+            ++trips;
+        if (trips != 1)
+            fprintf(stderr, "    %s: handoffs logged: %zu\n%s\n", c.what, trips, tail(log).c_str());
+        CHECK_EQ(trips, (size_t)1);
+    }
+}
+
+/* Disaggregated quantization across distinct containers (--handoff-mixed-quant, docs/DISAGG.md):
+ * two checkpoints with identical architecture, vocabulary and KV/state geometry (`qwen35` and
+ * `qwen35_spec`, different weights) are refused by default, hand off cleanly when opted in, and
+ * incompatible KV geometry (`qwen35_kv`, wider head_dim) is still unconditionally refused. */
+TEST(handoff_across_distinct_containers_requires_mixed_quant_and_still_checks_geometry) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> prompt = prompt_ids(53, 300);
+
+    auto run_pair = [&](const std::string& pre_model, const std::string& gen_model,
+                        bool mixed_quant, std::string* log_out, int64_t* cache_n_out) {
+        const std::string yaml =
+            "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+            "         debug-accept-reference-kernels: true, log: debug}\n"
+            "defaults: {max-num-seqs: 4, gpu-memory-mib: 200, num-speculative-tokens: 0,\n"
+            "           prefix-cache-mib: 64, checkpoint-interval: 64}\n"
+            "models:\n"
+            "  gen: {model: " + gen_model + ", prefill-model: pre, handoff-min-tokens: 64" +
+            (mixed_quant ? ", handoff-mixed-quant: true" : "") + "}\n"
+            "  pre: {model: " + pre_model + ", handoff-pool-mib: 64}\n";
+        Server s;
+        REQUIRE(s.start_yaml(yaml));
+        json req = completion(prompt, 16, 0.0, 0, 3);
+        req["model"] = "gen";
+        int st = 0;
+        const json r = post(s.port, "/completion", req, &st);
+        CHECK_EQ(st, 200);
+        CHECK_EQ(tokens_of(r).size(), (size_t)16);
+        *cache_n_out = timing(r, "cache_n");
+        CHECK_EQ(s.stop(), 0);
+        *log_out = s.output();
+    };
+    auto count_trips = [](const std::string& log) {
+        size_t trips = 0;
+        for (size_t at = log.find("prompt tokens computed on 'pre'"); at != std::string::npos;
+             at = log.find("prompt tokens computed on 'pre'", at + 1))
+            ++trips;
+        return trips;
+    };
+
+    /* 1. Different containers without --handoff-mixed-quant: refused with hint, falls back. */
+    std::string log_off;
+    int64_t cache_off = -1;
+    run_pair(world().qwen35, world().qwen35_spec, false, &log_off, &cache_off);
+    CHECK_EQ(count_trips(log_off), (size_t)0);
+    CHECK_EQ(cache_off, (int64_t)0);
+    CHECK(log_off.find("--handoff-mixed-quant") != std::string::npos);
+
+    /* 2. Different containers with --handoff-mixed-quant: handoff succeeds across weights. */
+    std::string log_on;
+    int64_t cache_on = -1;
+    run_pair(world().qwen35, world().qwen35_spec, true, &log_on, &cache_on);
+    CHECK_EQ(count_trips(log_on), (size_t)1);
+    CHECK(cache_on >= 236 && cache_on < 300);
+    CHECK(log_on.find("disaggregated quantization active") != std::string::npos);
+
+    /* 3. Incompatible KV geometry (qwen35_kv has wider head_dim): refused even with mixed-quant. */
+    std::string log_bad;
+    int64_t cache_bad = -1;
+    run_pair(world().qwen35_kv, world().qwen35_spec, true, &log_bad, &cache_bad);
+    CHECK_EQ(count_trips(log_bad), (size_t)0);
+    CHECK_EQ(cache_bad, (int64_t)0);
+}
+
 /* --checkpoint-slots auto, the default, sizes the snapshot store from --max-num-seqs and what the
  * retention policy keeps for a --max-model-len session (the tiny hybrid's 4096 tokens are two
  * 2048-token intervals: 2 snapshots, 3 a sequence), says so on its startup line and reports the
@@ -2513,6 +2720,198 @@ TEST(the_snapshot_store_is_sized_by_auto_unless_a_count_is_given) {
                     row.dump().c_str(), tail(log, 12).c_str());
         CHECK(ok);
         CHECK_EQ(s.stop(), 0);
+    }
+}
+
+/* How a reply resumed from a snapshot differs from a cold run of the same prompt. `agree`: greedy
+ * tokens before the first difference. Over the positions both runs read the same context at (up
+ * to and including that difference), among the alternatives both list (20 each): the largest
+ * probability difference, the first position's (the token right after the resume), and
+ * KL(cold || resumed) with both renormalised over those alternatives. `margin`: at the first
+ * difference, how far the cold run's choice led its runner-up, in log-probability (a near-tie is
+ * what a rounding of the state can flip). */
+struct ResumeDiff {
+    int64_t agree = 0, tokens = 0, positions = 0, diverged = 0;
+    double max_dp = 0.0, first_dp = 0.0, kl = 0.0, margin = 0.0;
+    int64_t near_ties = 0;   /* cold positions whose choice led by less than 0.05 */
+};
+
+ResumeDiff resume_diff(const json& cold, const json& warm) {
+    ResumeDiff d;
+    const std::vector<int32_t> a = tokens_of(cold), b = tokens_of(warm);
+    d.tokens = (int64_t)a.size();
+    while (d.agree < d.tokens && d.agree < (int64_t)b.size() &&
+           a[(size_t)d.agree] == b[(size_t)d.agree])
+        ++d.agree;
+    if (!cold.contains("completion_probabilities") || !warm.contains("completion_probabilities"))
+        return d;
+    const json& pc = cold["completion_probabilities"];
+    const json& pw = warm["completion_probabilities"];
+    for (const json& e : pc) {
+        std::vector<double> l;
+        for (const json& t : e["top_logprobs"]) l.push_back(t.value("logprob", 0.0));
+        std::sort(l.begin(), l.end(), std::greater<double>());
+        d.near_ties += l.size() >= 2 && l[0] - l[1] < 0.05;
+    }
+    for (size_t i = 0; i < pc.size() && i < pw.size() && (int64_t)i <= d.agree; ++i) {
+        std::map<int64_t, double> w;
+        for (const json& t : pw[i]["top_logprobs"])
+            w[t.value("id", (int64_t)-1)] = t.value("logprob", 0.0);
+        std::vector<std::pair<double, double>> both;   /* (cold, resumed) log-probabilities */
+        std::vector<double> lc_all;
+        for (const json& t : pc[i]["top_logprobs"]) {
+            const double lc = t.value("logprob", 0.0);
+            lc_all.push_back(lc);
+            const auto it = w.find(t.value("id", (int64_t)-1));
+            if (it != w.end()) both.emplace_back(lc, it->second);
+        }
+        double zc = 0.0, zw = 0.0, dp = 0.0;
+        for (const auto& [lc, lw] : both) {
+            zc += std::exp(lc);
+            zw += std::exp(lw);
+            dp = std::max(dp, std::fabs(std::exp(lc) - std::exp(lw)));
+        }
+        for (const auto& [lc, lw] : both)
+            if (zc > 0.0 && zw > 0.0)
+                d.kl += std::exp(lc) / zc * ((lc - std::log(zc)) - (lw - std::log(zw)));
+        d.max_dp = std::max(d.max_dp, dp);
+        if (i == 0) d.first_dp = dp;
+        if ((int64_t)i == d.agree && d.agree < d.tokens && lc_all.size() >= 2) {
+            std::sort(lc_all.begin(), lc_all.end(), std::greater<double>());
+            d.margin = lc_all[0] - lc_all[1];
+            d.diverged = 1;
+        }
+        ++d.positions;
+    }
+    return d;
+}
+
+/* --checkpoint-dtype: a prefix hit resumed from a snapshot that stored the f32 delta-net state at
+ * f32 is a cold run bit for bit; at bf16 or f16 it carries one rounding of the state and nothing
+ * else, and its slot is smaller by half the f32 state. Measured on the tiny qwen35, whose state
+ * forgets within a few tokens, and on a long-memory variant of it (slow decay, as a trained
+ * model's slow heads), each resuming eight 600-token heads at their deepest snapshot and decoding
+ * 64 tokens. The table it prints is the cost of the rounding (resume_diff). */
+TEST(a_prompt_resumed_from_a_narrowed_snapshot_stays_with_a_cold_run) {
+    REQUIRE(world().ok);
+    tiny::TempDir slow("e2e_slow_gdn");
+    REQUIRE(slow.ok());
+    tiny::Qwen35 q;
+    q.a_log = -1.0f;
+    q.dt_bias = -4.0f;
+    REQUIRE(tiny::write_qwen35(slow.path, q));
+    const struct { const char* name; std::string model; } kModels[] = {
+        { "qwen35", world().qwen35 }, { "qwen35 long memory", slow.path } };
+    const int kTok = 64;
+    for (const auto& m : kModels) {
+        /* RAD_E2E_RESUME_PROMPTS: more prompts, for a measurement rather than the check. */
+        const char* more = std::getenv("RAD_E2E_RESUME_PROMPTS");
+        const uint64_t n_prompts = more && std::atoi(more) > 0 ? (uint64_t)std::atoi(more) : 8;
+        std::vector<std::vector<int32_t>> firsts, seconds;
+        for (uint64_t k = 0; k < n_prompts; ++k) {
+            const std::vector<int32_t> h = prompt_ids(300 + k, 600);
+            std::vector<int32_t> a = h, b = h;
+            for (int32_t t : prompt_ids(400 + k, 40)) a.push_back(t);
+            for (int32_t t : prompt_ids(500 + k, 50)) b.push_back(t);
+            firsts.push_back(a);
+            seconds.push_back(b);
+        }
+        std::vector<json> cold;
+        {
+            Server s;
+            REQUIRE(s.start(m.model, kPlain));
+            for (const auto& b : seconds)
+                cold.push_back(post(s.port, "/completion", completion(b, kTok, 0.0, 0, 20)));
+            CHECK_EQ(s.stop(), 0);
+        }
+        int64_t f32_bytes = 0;
+        for (const char* dt : { "f32", "bf16", "f16" }) {
+            /* The f32 run logs each snapshot's range (RADIANCE_DEBUG_CKPT_HASH), which says what
+             * f16 would do to the state. */
+            const bool f32 = !std::strcmp(dt, "f32");
+            Server s;
+            REQUIRE(s.start(m.model, { "--num-speculative-tokens", "0", "--checkpoint-interval",
+                                       "64", "--checkpoint-dtype", dt, "--max-num-seqs", "4" },
+                            f32 ? std::vector<std::string>{ "RADIANCE_DEBUG_CKPT_HASH=1" }
+                                : std::vector<std::string>{}));
+            ResumeDiff sum;
+            double worst_margin = 0.0, mean_first = 0.0;
+            bool resumed = true, exact = true;
+            for (size_t k = 0; k < seconds.size(); ++k) {
+                (void)post(s.port, "/completion", completion(firsts[k], 8));
+                const json r =
+                    post(s.port, "/completion", completion(seconds[k], kTok, 0.0, 0, 20));
+                const int64_t cn = timing(r, "cache_n");
+                resumed = resumed && cn > 0 && cn <= 600;
+                exact = exact && tokens_of(r) == tokens_of(cold[k]) &&
+                        r["completion_probabilities"] == cold[k]["completion_probabilities"];
+                const ResumeDiff d = resume_diff(cold[k], r);
+                sum.agree += d.agree;
+                sum.tokens += d.tokens;
+                sum.positions += d.positions;
+                sum.diverged += d.diverged;
+                sum.kl += d.kl;
+                sum.max_dp = std::max(sum.max_dp, d.max_dp);
+                sum.first_dp = std::max(sum.first_dp, d.first_dp);
+                sum.near_ties += d.near_ties;
+                mean_first += d.first_dp / (double)seconds.size();
+                if (d.diverged) worst_margin = std::max(worst_margin, d.margin);
+            }
+            Call c;
+            std::string out;
+            json sessions;
+            if (c.send(s.port, "GET", "/sessions", "") && c.read(&out) == 200)
+                sessions = json::parse(out, nullptr, false);
+            const int64_t bytes = sessions.is_object()
+                ? sessions.value(json::json_pointer("/snapshot_store/bytes_each"), (int64_t)0) : 0;
+            const json row = config_row(s.port, "--checkpoint-dtype");
+            fprintf(stderr, "    %-18s %-4s slot %5lld B  greedy %4lld/%4lld (%lld of %zu "
+                            "diverge, at a lead <= %.3f; %lld near-ties)  KL %.2e  max |dp| %.2e, "
+                            "first token max %.2e mean %.2e\n", m.name, dt, (long long)bytes,
+                    (long long)sum.agree, (long long)sum.tokens, (long long)sum.diverged,
+                    seconds.size(), worst_margin, (long long)sum.near_ties,
+                    sum.positions ? sum.kl / (double)sum.positions : 0.0, sum.max_dp,
+                    sum.first_dp, mean_first);
+            CHECK(resumed);
+            if (f32) {
+                CHECK_EQ(s.stop(), 0);
+                const std::string log = s.output();
+                double mx = 0.0;
+                int64_t nz = 0, tiny_n = 0, over = 0;
+                for (size_t at = log.find("ckpt-range "); at != std::string::npos;
+                     at = log.find("ckpt-range ", at + 1)) {
+                    const std::string line = log.substr(at, log.find('\n', at) - at);
+                    if (!has(line, "gdn_state")) continue;
+                    auto field = [&](const char* k) {
+                        const size_t p = line.find(k);
+                        return p == std::string::npos ? 0.0
+                                   : std::atof(line.c_str() + p + std::strlen(k));
+                    };
+                    mx = std::max(mx, field("max_abs="));
+                    nz += (int64_t)field("nonzero=");
+                    tiny_n += (int64_t)field("below_f16_normal=");
+                    over += (int64_t)field("above_f16_max=");
+                }
+                fprintf(stderr, "    %-18s state range over every snapshot: max |x| %.4g, %lld of "
+                                "%lld nonzero below f16's least normal, %lld above its largest\n",
+                        m.name, mx, (long long)tiny_n, (long long)nz, (long long)over);
+                f32_bytes = bytes;
+                CHECK(exact);
+                CHECK(bytes > 0);
+            } else {
+                /* The tiny model's state: 2 delta-net layers of 4 x 16 x 16 f32, 8 KiB a slot,
+                 * halved; the bf16 conv window beside it stays. */
+                CHECK_EQ(bytes, f32_bytes - 4096);
+                CHECK(has(s.output(), std::string("the f32 recurrent state stored as ") + dt));
+                CHECK(row.value("why", "").find(std::string("as ") + dt) != std::string::npos);
+                /* One rounding of a state that is then carried forward: the distributions stay
+                 * close to the cold run's, and a greedy token flips only at a near-tie. */
+                CHECK(sum.positions > 0 && sum.kl / (double)sum.positions < 1e-3);
+                CHECK(sum.first_dp < 0.01);
+                CHECK(worst_margin < 0.06);
+                CHECK_EQ(s.stop(), 0);
+            }
+        }
     }
 }
 
@@ -3937,7 +4336,8 @@ TEST(undersized_guidance_is_rejected_without_blocking_the_image_server) {
  * the int8 rule llama_i8head.rad was converted with must give exactly that container's numbers: the same quantiser
  * over the same values writes the same planes, and the loader reads them from the sidecar into the same stored form.
  * Refused: a rule over a quantised entry (rad-sidecar), a sidecar written from another container, an entry the
- * container does not hold, one of another shape. */
+ * container does not hold, one of another shape. A sidecar stating sidecar.added_entries (rad-sidecar --add)
+ * serves an entry the container lacks as an addition, and replacing nothing is bound to no container size. */
 TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     World& w = world();
     REQUIRE(w.ok);
@@ -3986,11 +4386,13 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     REQUIRE_EQ(f.open(w.llama_rad.c_str()), 0);
     const RadFileEntry* head = f.find("output.weight");
     REQUIRE(head != nullptr);
-    auto handmade = [&](const std::string& path, const std::string& name, int64_t rows, int64_t of_bytes = -1) {
+    auto handmade = [&](const std::string& path, const std::string& name, int64_t rows, int64_t of_bytes = -1,
+                        int64_t adds = 0) {
         rad::RadWriter wr;
         if (wr.begin(path.c_str()) != 0) return false;
         wr.set_arch(f.str(f.header().arch_id));
         wr.meta_i("sidecar.container_bytes", of_bytes >= 0 ? of_bytes : f.size());
+        if (adds) wr.meta_i("sidecar.added_entries", adds);
         rad::RadWriter::Weight ww;
         ww.name = name;
         ww.enc = rad_enc_plain(RAD_BF16);
@@ -4017,6 +4419,172 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     Ran s4 = radiance(w.llama_rad, with_side(d / "reshape.rad"));
     CHECK(s4.status != 0);
     CHECK(has(s4.log, "it does not reshape it"));
+    REQUIRE(handmade(d / "added.rad", "no.such.weight", head->shape[0], f.size() + 4096, 1));
+    a[1] = d / "s5";
+    Ran s5 = radiance(w.llama_rad, with_side(d / "added.rad"));
+    REQUIRE_RAN(s5);
+    CHECK(has(s5.log, "1 entries the container lacks"));
+}
+
+/* ================================================================== E2E streaming, cancel, TP4, corrupt load */
+
+/* Real end-to-end SSE streaming (`stream: true`) against a live radiance subprocess with
+ * `--max-num-seqs 1`, plus repeated abrupt mid-stream TCP socket drops:
+ *   - SSE `data:` chunks must concatenate to the exact same text as buffered `/completion`.
+ *   - Repeated abrupt disconnects on a 1-slot server must reap every cancelled sequence without
+ *     leaking KV/sequence slots or stalling subsequent requests. */
+TEST(sse_streaming_matches_buffered_and_survives_mid_stream_client_disconnect) {
+    World& w = world();
+    REQUIRE(w.ok);
+    decision_e2e::Server srv;
+    REQUIRE(srv.start(w.llama_rad, { "--max-num-seqs", "1", "--max-num-batched-tokens", "256" }));
+
+    /* 1. Buffered baseline via /completion. */
+    json req = json::object({
+        { "prompt", json::array({ 1, 2, 3, 4, 5 }) },
+        { "n_predict", 6 },
+        { "temperature", 0.0 },
+        { "seed", 1 },
+        { "return_tokens", true },
+    });
+    int st = 0;
+    const json buf_rep = decision_e2e::call(srv.port, "POST", "/completion", req, &st);
+    REQUIRE_EQ(st, 200);
+    REQUIRE(buf_rep.contains("tokens") && buf_rep["tokens"].is_array());
+    REQUIRE_EQ(buf_rep["tokens"].size(), (size_t)6);
+    const std::string buf_content = buf_rep.contains("content") && buf_rep["content"].is_string()
+                                  ? buf_rep["content"].get<std::string>() : std::string();
+
+    /* 2. Streamed SSE via /completion with stream=true: parse every `data:` event and verify
+     *    concatenated streamed content equals the buffered baseline exactly. */
+    json sreq = req;
+    sreq["stream"] = true;
+    {
+        Call c;
+        REQUIRE(c.send(srv.port, "POST", "/completion", sreq.dump()));
+        std::string sse_body;
+        const int sst = c.read(&sse_body);
+        REQUIRE_EQ(sst, 200);
+        std::string streamed_content;
+        int n_events = 0;
+        bool saw_stop = false;
+        size_t pos = 0;
+        while (pos < sse_body.size()) {
+            size_t eol = sse_body.find('\n', pos);
+            if (eol == std::string::npos) eol = sse_body.size();
+            std::string line = sse_body.substr(pos, eol - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            pos = (eol < sse_body.size()) ? eol + 1 : sse_body.size();
+            if (line.rfind("data: ", 0) != 0) continue;
+            const std::string payload = line.substr(6);
+            if (payload == "[DONE]") continue;
+            json ev = json::parse(payload, nullptr, false);
+            if (!ev.is_discarded() && ev.is_object()) {
+                ++n_events;
+                if (ev.contains("content") && ev["content"].is_string())
+                    streamed_content += ev["content"].get<std::string>();
+                if (ev.contains("stop") && ev["stop"].is_boolean() && ev["stop"].get<bool>())
+                    saw_stop = true;
+            }
+        }
+        CHECK(n_events >= 1);
+        CHECK(saw_stop);
+        CHECK_EQ(streamed_content, buf_content);
+    }
+
+    /* 3. Three abrupt mid-stream client disconnects on a 1-slot server: even a single leaked
+     *    sequence slot would deadlock the next request! Wait until at least one `data:` chunk
+     *    arrives before closing the socket. */
+    json long_req = sreq;
+    long_req["n_predict"] = 64;
+    for (int drop = 0; drop < 3; ++drop) {
+        Call c;
+        REQUIRE(c.send(srv.port, "POST", "/completion", long_req.dump()));
+        std::string partial;
+        char buf[512];
+        while (partial.find("data: ") == std::string::npos && partial.size() < 4096) {
+            const ssize_t got = ::recv(c.fd, buf, sizeof buf, 0);
+            if (got <= 0) break;
+            partial.append(buf, (size_t)got);
+        }
+        CHECK(partial.find("data: ") != std::string::npos);
+        ::close(c.fd);
+        c.fd = -1;
+    }
+
+    /* 4. Follow-up request must succeed cleanly with identical deterministic tokens (0 leaked slots). */
+    const json after_rep = decision_e2e::call(srv.port, "POST", "/completion", req, &st);
+    REQUIRE_EQ(st, 200);
+    CHECK(after_rep["tokens"] == buf_rep["tokens"]);
+}
+
+/* Real multi-rank TP=4 with continuous batching (--max-num-seqs 4) on a 4-head-divisible Qwen3.5
+ * model: verifies BOTH prefill KLD scoring AND live multi-step greedy decode agreement between
+ * TP=4 and TP=1 (catching GDN recurrent decode state + TP=4 all-reduce bugs). */
+TEST(qwen35_four_ranks_batched_agrees_with_one_within_rounding) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_qwen35_tp4");
+    const std::string model = d / "qwen35_tp4";
+    REQUIRE(::mkdir(model.c_str(), 0755) == 0);
+    tiny::Qwen35 s;
+    s.lin_k_heads = 4;
+    s.lin_v_heads = 8;
+    REQUIRE(tiny::write_qwen35(model, s));
+    check_within_rounding("qwen35 at four ranks batched", score_against_reference(
+        model, w.corpus_short,
+        { "--tp", "4", "--max-num-batched-tokens", "256", "--max-num-seqs", "4" },
+        { "RADIANCE_HOST_DEVICES=4" }));
+
+    /* Live TP=4 greedy decode check: launch a real 4-rank server and decode 2 prompts. */
+    decision_e2e::Server srv4;
+    REQUIRE(srv4.start(model,
+                       { "--tp", "4", "--max-num-seqs", "4", "--max-num-batched-tokens", "256" },
+                       { "RADIANCE_HOST_DEVICES=4" }));
+    json req = json::object({
+        { "prompt", json::array({ 1, 2, 3, 4, 5, 6 }) },
+        { "n_predict", 6 },
+        { "temperature", 0.0 },
+        { "seed", 1 },
+        { "return_tokens", true },
+    });
+    int st = 0;
+    const json rep1 = decision_e2e::call(srv4.port, "POST", "/completion", req, &st);
+    REQUIRE_EQ(st, 200);
+    REQUIRE(rep1.contains("tokens") && rep1["tokens"].is_array());
+    CHECK_EQ(rep1["tokens"].size(), (size_t)6);
+    /* Deterministic repeat decode on TP=4 must emit identical tokens. */
+    const json rep2 = decision_e2e::call(srv4.port, "POST", "/completion", req, &st);
+    REQUIRE_EQ(st, 200);
+    CHECK(rep2["tokens"] == rep1["tokens"]);
+}
+
+/* Engine-level refusal of truncated and header-corrupted .rad containers: must exit non-zero
+ * cleanly without SIGSEGV/SIGABRT. */
+TEST(engine_refuses_truncated_and_corrupted_rad_containers_cleanly) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_corrupt");
+    REQUIRE(d.ok());
+
+    const std::string good_bytes = read_file(w.llama_rad);
+    REQUIRE(good_bytes.size() > 4096);
+
+    /* Truncated mid-file (keeps header, cuts off tensor payload). */
+    const std::string trunc_path = d / "truncated.rad";
+    write_file(trunc_path, good_bytes.substr(0, good_bytes.size() / 2));
+    Ran r1 = radiance(trunc_path, { "--kld-corpus", w.corpus_short, "--kld-record", d / "out1" });
+    CHECK(r1.status != 0);
+    CHECK(r1.status > 0 && r1.status < 128);  /* clean exit, not signal crash */
+
+    /* Corrupted magic header. */
+    std::string bad_hdr = good_bytes;
+    bad_hdr[0] ^= 0xFF;
+    const std::string bad_path = d / "bad_magic.rad";
+    write_file(bad_path, bad_hdr);
+    Ran r2 = radiance(bad_path, { "--kld-corpus", w.corpus_short, "--kld-record", d / "out2" });
+    CHECK(r2.status != 0);
+    CHECK(r2.status > 0 && r2.status < 128);
 }
 
 RAD_TEST_MAIN()

@@ -6,10 +6,13 @@
  */
 #include "mover.h"
 #include "../device/device.h"
+#include "../runtime/wtab.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <queue>
@@ -54,6 +57,15 @@ int FileTier::read(uint64_t offset, int64_t bytes, void* dst, int64_t dst_cap) {
 void Residency::init(const Program& prog) {
     slot_.assign(prog.weights.size(), WeightSlot{});
     noted_.assign(prog.weights.size(), 0);
+    aliases_.assign(prog.weights.size(), {});
+    alias_off_.assign(prog.weights.size(), 0);
+    for (rad_weight w = 1; (size_t)w < prog.weights.size(); ++w) {
+        const WeightInfo& wi = prog.weights[w];
+        if (wi.alias_of > 0 && wi.alias_of < prog.weights.size()) {
+            aliases_[wi.alias_of].push_back(w);
+            alias_off_[w] = wi.alias_byte_off;
+        }
+    }
     changed_.clear();
     ++epoch_;
 }
@@ -67,23 +79,61 @@ void Residency::begin_transfer(rad_weight w, void* ptr, RadEvent ready) {
     slot_[w].ptr = ptr;
     slot_[w].ready = ready;
     ++slot_[w].generation;
-    ++epoch_;
     note(w);
+    for (rad_weight aw : aliases_[w]) {
+        slot_[aw].ptr = ptr ? (char*)ptr + alias_off_[aw] : nullptr;
+        slot_[aw].ready = ready;
+        ++slot_[aw].generation;
+        note(aw);
+    }
+    ++epoch_;
+}
+
+void Residency::settle(rad_weight w) {
+    if ((size_t)w >= slot_.size()) return;
+    slot_[w].ready = nullptr;
+    for (rad_weight aw : aliases_[w]) slot_[aw].ready = nullptr;
+    ++epoch_;
 }
 
 /* ------------------------------------------------------------------ the mover */
+namespace {
+
+/* Lists the prefetch DMA queue may hold before a mover batch goes to the compute stream instead:
+ * a soft limit that keeps the ring from filling. The hard one is RAD_XP_NO_WAIT, which refuses a
+ * list the ring has no room for. */
+constexpr int64_t kDmaBehindMax = 512;
+
+}  /* namespace */
+
 Mover::~Mover() {
-    /* Drain the stream first: its queued gate waits, event records and copies refer to the
-     * events and memory freed below. */
+    /* Copies still queued (never issued) may point into memory ~Engine has already released;
+     * nothing reads their results once the mover is gone. Drop them, then drain what was already
+     * issued. When sharing the compute stream, the engine detaches the mover first
+     * (detach_compute); a mover still attached here drains it now without destroying it. */
+    move_segs_.clear();
+    move_recs_.clear();
+    if (stage_stream_) {
+        const int sr = rad_stream_sync(stage_stream_);
+        rad_stream_destroy(stage_stream_);
+        stage_stream_ = nullptr;
+        if (sr < 0)
+            fatal("mover: refusing to free its memory after its staging copies did not drain (%s)",
+                  rad_dev_last_error());
+    }
     if (mover_) {
-        (void)flush_moves();
-        rad_stream_sync(mover_);
-        rad_stream_destroy(mover_);
+        int rc = dma_wait_on_stream();
+        if (const int sr = rad_stream_sync(mover_); rc >= 0) rc = sr;
+        if (rc < 0)
+            fatal("mover: refusing to free its memory after its copies did not drain (%s)",
+                  rad_dev_last_error());
+        if (!mover_shared_) rad_stream_destroy(mover_);
     }
     for (Move& m : moves_) if (m.ev) rad_event_destroy(m.ev);
     for (RadEvent e : lead_) if (e) rad_event_destroy(e);
     for (RadEvent e : win_ev_) if (e) rad_event_destroy(e);
     if (gate_) rad_event_destroy(gate_);
+    if (wb_) rad_event_destroy(wb_);
     /* Only what this object allocated; a Pool reservation belongs to the Pool. */
     if (owns_memory_) {
         for (ClassPools& c : pools_) {
@@ -146,6 +196,16 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         if (mu.tier == Tier::VRAM && mu.slab_slot >= 0) {
             n_slab[(size_t)mu.slab_class] = std::max(n_slab[(size_t)mu.slab_class],
                                                      (int64_t)mu.slab_slot + 1);
+            /* Copyless-resident model (--copyless-residents): only a FUNDED copy claims a pool
+             * slot (MoveUnit::copy, set by the planner); an unfunded resident keeps full
+             * residency without a slot, and seed_host_copies / the classic demote path key on
+             * this same predicate. Classic model (off): only non-resident (HostPinned) units
+             * get a pool slot below. The planner sets the flags and the mover counts slots from
+             * them, so the two cannot drift into a weights-pool overrun. */
+            if (cfg_.copyless_residents && mu.copy) {
+                us.pool_slot = n_pool[(size_t)mu.slab_class]++;
+                pool_layer_[(size_t)mu.slab_class].push_back(mu.layer);
+            }
         } else if (mu.tier == Tier::VRAM) {
             us.static_off = align_up(static_need, RAD_ALIGN_UNIT);
             static_need = us.static_off + mu.bytes;
@@ -158,6 +218,36 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         }
     }
 
+    /* Spare pinned host pool bytes past what every class initially holds become free slots on
+     * movable classes, so initial-VRAM donors can demote under active loans without starving the
+     * pool or bouncing off donor_slot. */
+    int64_t spare_host = 0;
+    if (budget_ && plan.dynamic) {
+        int64_t planned_pool = 0;
+        for (size_t c = 0; c < plan.classes.size(); ++c)
+            if (n_pool[c] > 0)
+                planned_pool += align_up(n_pool[c] * plan.classes[c].stride, RAD_ALIGN_UNIT);
+        /* Subtract pinned host buffers that init() allocates below for the file tier (stage_,
+         * windows_, zero_region_) so extra_pool never starves --weights-disk-tier. */
+        int64_t widest_ssd = 0;
+        for (const MoveUnit& mu : plan.units) {
+            if (mu.tier != Tier::SSD || mu.slab_class < 0 ||
+                (size_t)mu.slab_class >= plan.classes.size())
+                continue;
+            widest_ssd = std::max(widest_ssd, plan.classes[(size_t)mu.slab_class].stride);
+        }
+        const int64_t stage_stride = FileTier::direct_align(widest_ssd);
+        if (cfg.stage_slots > 0 && stage_stride > 0)
+            planned_pool += align_up((int64_t)cfg.stage_slots * stage_stride, RAD_ALIGN_UNIT);
+        if (plan.file_stage_vram > 0) {
+            planned_pool += align_up((int64_t)RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES,
+                                     RAD_ALIGN_UNIT);
+            planned_pool += align_up((int64_t)RAD_PLACE_FILE_ZERO_BYTES, RAD_ALIGN_UNIT);
+        }
+        spare_host = std::max<int64_t>(0, budget_->host_pinned().avail() - planned_pool -
+                                              RAD_ALIGN_UNIT);
+    }
+
     /* ---- allocate ------------------------------------------------------------------------- */
     int64_t total_shadow = 0, total_turn = 0, total_slab = 0, total_pool = 0;
     for (size_t c = 0; c < plan.classes.size(); ++c) {
@@ -168,14 +258,25 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         /* Shadow slots follow the resident ones, so resident indices do not depend on the engine;
          * a static plan has none. Use the plan's count, which the planner budgeted. */
         const int64_t shadow = plan.dynamic ? sc.n_shadow : 0;
-        /* Shadow and staging slots share one free list: both are somewhere to copy into that
-         * nothing reads. */
+        /* In a movable class under a dynamic plan, staging slots are dedicated to LayerStager
+         * (never placed in `cp.slab`'s free list) so dynamic promotions/fills can never alias
+         * them. In a non-movable class (pure layer_offload), they start in `cp.slab` so exact
+         * prefetch (`prefetch_to_op`) can take them, and `reserve_layer_stage()` claims them out
+         * of `cp.slab` when LayerStager is active. */
+        const bool reserve_stage = plan.dynamic && sc.movable && sc.n_stage > 0;
         const int64_t slab_slots = n_slab[c] + shadow + sc.n_stage;
+        const int64_t free_end = reserve_stage ? (slab_slots - sc.n_stage) : slab_slots;
         /* Flex slots are added later by lend_from(), once the lender's memory is carved. */
         cp.n_fixed = slab_slots;
-        cp.n_work = shadow + sc.n_stage;
-        cp.n_turn = std::min<int64_t>(std::max(cfg.turnover_slots, 0),
-                                      shadow * RAD_PLACE_TURNOVER_SLOTS / RAD_PLACE_SHADOW_SLOTS);
+        cp.n_work = reserve_stage ? shadow : (shadow + sc.n_stage);
+        /* Copyless-resident drops hold a slot ~1 step (no copy in flight, freed at the next
+         * retire), not the ~3 steps a D2H demotion does, so the turnover free slots are sized
+         * 1x shadow instead of RAD_PLACE_TURNOVER_SLOTS/SHADOW (5x). The rest is filled with
+         * residents, raising the hit rate. Classic model keeps the 3-step sizing. */
+        const int64_t turn_cap = cfg.copyless_residents
+                                     ? shadow
+                                     : shadow * RAD_PLACE_TURNOVER_SLOTS / RAD_PLACE_SHADOW_SLOTS;
+        cp.n_turn = std::min<int64_t>(std::max(cfg.turnover_slots, 0), turn_cap);
         /* Under MoverConfig::turnover_adaptive the kept-free count starts at its floor: a fresh
          * placement fills what it can at once, and the first burst of swaps lands in the shadow
          * slots and these while balance() frees the rest. */
@@ -185,7 +286,13 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         total_turn += cp.n_turn;
         cp.slab.init(slab_slots, sc.stride);
         total_slab += slab_slots;
-        total_pool += n_pool[c];
+        int64_t extra_pool = 0;
+        if (plan.dynamic && sc.movable && n_pool[c] > 0 && spare_host >= sc.stride) {
+            extra_pool = std::min<int64_t>(n_slab[c], spare_host / sc.stride);
+            spare_host = std::max<int64_t>(0, spare_host - extra_pool * sc.stride - RAD_ALIGN_UNIT);
+        }
+        const int64_t pool_slots = n_pool[c] + extra_pool;
+        total_pool += pool_slots;
         if (slab_slots > 0) {
             /* Tail padding: a kernel assembling a packed code window from a wide read may read a
              * few bytes past the last slot; without padding that runs off the allocation and
@@ -198,15 +305,19 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                 return RAD_E_NOMEM;
             }
         }
-        for (int64_t s = n_slab[c]; s < slab_slots; ++s) cp.slab.add_free(s);
+        for (int64_t s = n_slab[c]; s < free_end; ++s) cp.slab.add_free(s);
+        if (reserve_stage) {
+            cp.layer_stage_slots.reserve((size_t)sc.n_stage);
+            for (int64_t s = free_end; s < slab_slots; ++s) cp.layer_stage_slots.push_back(s);
+        }
         total_shadow += shadow + sc.n_stage;
 
-        cp.pool.init(n_pool[c], sc.stride);
-        if (n_pool[c] > 0) {
-            cp.pool_base = reserve(sc.name.c_str(), n_pool[c] * sc.stride, RAD_MEM_HOST_PINNED);
+        cp.pool.init(pool_slots, sc.stride);
+        if (pool_slots > 0) {
+            cp.pool_base = reserve(sc.name.c_str(), pool_slots * sc.stride, RAD_MEM_HOST_PINNED);
             if (!cp.pool_base) {
                 RAD_ERR("mover: no pinned host memory for the '%s' pool: %lld slots of %s",
-                        sc.name.c_str(), (long long)n_pool[c], humanb(sc.stride).c_str());
+                        sc.name.c_str(), (long long)pool_slots, humanb(sc.stride).c_str());
                 return RAD_E_NOMEM;
             }
             /* The pool's base as the card addresses it (equal to the host address on a unified
@@ -221,6 +332,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                 cp.pool_dev = cp.pool_base;
             }
         }
+        for (int64_t g = n_pool[c]; g < pool_slots; ++g) cp.pool.add_free(g);
         /* The pool free list starts empty: every pooled unit occupies its slot. The engine primes
          * off the shadow slots and then alternates, a promotion freeing the pool slot a demotion
          * needs.
@@ -378,7 +490,8 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
      * set would only grow. The floor lets a one-shadow plan still hold a swap. */
     const int64_t n_records = std::max<int64_t>(2 * (total_shadow + total_turn), 4);
     moves_.assign((size_t)n_records, Move{});
-    for (Move& m : moves_) RAD_TRY(rad_event_create_local(&m.ev));
+    for (Move& m : moves_)
+        RAD_TRY(rad_event_create_as(&m.ev, RAD_EVENT_LOCAL | RAD_EVENT_ACQUIRE_SYSTEM));
 
     /* ---- publish the initial addresses ------------------------------------------------------ */
     res_.init(prog);
@@ -400,9 +513,47 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     return RAD_OK;
 }
 
-int Mover::bind_compute_stream(RadStream s) {
+int Mover::bind_compute_stream(RadStream s, int device) {
     if (!s) return RAD_E_INVAL;
     compute_ = s;
+    device_ = device;
+    /* When the card has a prefetch DMA queue (AQL), drop the mover's dedicated compute stream and
+     * share the compute stream while sending pinned-host stage copies and swap copies to the DMA
+     * engine (dma_copy). A dedicated compute queue parked on an unmet barrier adds latency to
+     * every dispatch of a busy queue sharing the same CP pipe, causing reload-dependent speed
+     * drops; DMA copies preserve overlap without a second compute queue. */
+    bool dma_addrs_ok = true;
+    for (const ClassPools& cp : pools_) {
+        if (cp.slab_base && !rad_dev_device_ptr(cp.slab_base)) dma_addrs_ok = false;
+        if (cp.pool_base && !rad_dev_device_ptr(cp.pool_base)) dma_addrs_ok = false;
+    }
+    if (device >= 0 && rad_xp_supported(device) != 0 && dma_addrs_ok) {
+        const char* no_stage = std::getenv("RADIANCE_NO_STAGER_STREAM");
+        const bool want_stage = !(no_stage && no_stage[0] == '1' && !no_stage[1]);
+        const bool had_stage = stage_stream_ != nullptr;
+        if (mover_ != s) {
+            if (mover_ && !mover_shared_) {
+                if (want_stage && !stage_stream_) {
+                    stage_stream_ = mover_;
+                } else {
+                    RAD_TRY(rad_stream_sync(mover_));
+                    rad_stream_destroy(mover_);
+                }
+            }
+            mover_ = s;
+            mover_shared_ = true;
+        }
+        if (want_stage && !stage_stream_)
+            RAD_TRY(rad_stream_create(&stage_stream_, /*high_priority=*/0));
+        /* Not RAD_EVENT_LOCAL: its record releases at system scope to flush L2 before DMA reads. */
+        if (!wb_) RAD_TRY(rad_event_create_as(&wb_, 0));
+        if (!mover_dma_) {
+            mover_dma_ = true;
+            RAD_INFO("mover: stage and swap copies use the DMA queue");
+        }
+        if (stage_stream_ && !had_stage)
+            RAD_INFO("mover: bulk prefill/file staging keeps its own stream");
+    }
     return RAD_OK;
 }
 
@@ -531,6 +682,88 @@ int Mover::prefetch_to_op(int32_t op_index) {
     return RAD_OK;
 }
 
+int Mover::relayout_weight(rad_weight wi, const uint8_t* const* planes, void* out) const {
+    if (!prog_ || !wi || (size_t)wi >= prog_->weights.size() || !planes || !out)
+        return RAD_E_INVAL;
+    const WeightInfo& w = prog_->weights[wi];
+    if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
+    const RadKernelInfo* ki = weight_layout_kernel(*prog_, w);
+    const OpInfo& op = prog_->ops[(size_t)w.lay_op];
+    const Resolved& res = op.bands[(size_t)w.lay_band].dom[w.lay_dom];
+    RadTensor pt[RAD_ENC_MAX_PLANES];
+    weight_planes(w, pt);
+    for (int k = 0; k < w.n_sel; ++k) {
+        if (!planes[k]) return RAD_E_INVAL;
+        pt[k].data = const_cast<uint8_t*>(planes[k]);
+    }
+    const int rc = ki->relayout(res.geom.params(), res.geom.n_params(), w.lay_operand,
+                                &w.enc, w.sel, pt, w.n_sel, out, w.stored_bytes);
+    if (rc < 0)
+        RAD_ERR("file tier: relayout '%s' via %s failed: %s",
+                w.name.c_str(), ki->name, rad_strerror(rc));
+    return rc;
+}
+
+int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
+    const UnitState& us = unit_[(size_t)unit];
+    const ClassPools& cp = pools_[(size_t)us.klass];
+    const void* src = nullptr;
+    if (us.tier == Tier::HostPinned && us.pool_slot >= 0 && cp.pool_base) {
+        src = (const char*)cp.pool_base + us.pool_slot * cp.stride;
+    } else if (us.tier == Tier::HostPageable && us.static_off >= 0 && pageable_) {
+        src = (const char*)pageable_ + us.static_off;
+    } else if (us.tier == Tier::SSD) {
+        /* A blocking host read inside the dispatch, counted in ssd_reads. */
+        if (!file_.ok() || !stage_) return RAD_E_STATE;
+        /* The ring has wrapped: the copies out of its slots may still be queued on the mover or
+         * staging stream, and the pread below would overwrite a source they have not read yet. */
+        if (stage_next_ == 0 && stats_.ssd_reads > 0) {
+            if (stage_stream_) RAD_TRY(rad_stream_sync(stage_stream_));
+            RAD_TRY(rad_stream_sync(mover_));
+        }
+        char* stage = (char*)stage_ + (int64_t)stage_next_ * stage_stride_;
+        stage_next_ = (stage_next_ + 1) % std::max(1, cfg_.stage_slots);
+        /* Weight by weight, each to its own offset in the unit. A container entry holds a
+         * weight's planes at 256-byte alignment while a unit lays weights out at their declared
+         * alignment, so one read of the unit's span would misplace every weight after the first. */
+        const MoveUnit& mu = plan_->units[(size_t)unit];
+        for (size_t k = 0; k < mu.weights.size(); ++k) {
+            const rad_weight wi = mu.weights[k];
+            const WeightInfo& w = prog_->weights[wi];
+            if (w.stored_bytes <= 0) continue;
+            if (weight_file_direct(w, prog_->ctx.world_size)) {
+                RAD_TRY(file_.read(w.file_offset, w.stored_bytes, stage + mu.offset[k],
+                                   stage_stride_ - mu.offset[k]));
+                continue;
+            }
+            if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
+            if (w.stored_bytes > stage_stride_ - mu.offset[k]) return RAD_E_SCRATCH;
+            int64_t total_raw = 0;
+            int64_t pb[RAD_ENC_MAX_PLANES] = {0}, poff[RAD_ENC_MAX_PLANES] = {0};
+            for (int m = 0; m < w.n_sel; ++m) {
+                pb[m] = weight_plane_bytes(w, m);
+                if (pb[m] <= 0) return RAD_E_FORMAT;
+                poff[m] = total_raw;
+                total_raw += FileTier::direct_align(pb[m]);
+            }
+            fraw_.resize((size_t)total_raw);
+            const uint8_t* ptrs[RAD_ENC_MAX_PLANES] = {nullptr};
+            for (int m = 0; m < w.n_sel; ++m) {
+                const int64_t cap = FileTier::direct_align(pb[m]);
+                RAD_TRY(file_.read(w.file_plane_offset[m], pb[m], fraw_.data() + poff[m], cap));
+                ptrs[m] = fraw_.data() + poff[m];
+            }
+            RAD_TRY(relayout_weight(wi, ptrs, stage + mu.offset[k]));
+        }
+        ++stats_.ssd_reads;
+        stats_.ssd_bytes += (uint64_t)us.bytes;
+        src = stage;
+    }
+    if (!src) return RAD_E_STATE;
+    *src_out = src;
+    return RAD_OK;
+}
+
 int Mover::start_stage(int32_t unit, int64_t slab_slot) {
     const int rec = free_move_record();
     if (rec < 0) { ++stats_.no_record; return RAD_E_FULL; }
@@ -541,37 +774,21 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
     char* dst = cp.slot_ptr(slab_slot);
 
     const void* src = nullptr;
-    if (us.tier == Tier::HostPinned && us.pool_slot >= 0)
-        src = (char*)cp.pool_base + us.pool_slot * cp.stride;
-    else if (us.tier == Tier::HostPageable && us.static_off >= 0)
-        src = (char*)pageable_ + us.static_off;
-    else if (us.tier == Tier::SSD) {
-        /* A blocking host read inside the dispatch, counted in ssd_reads. */
-        if (!file_.ok() || !stage_) return RAD_E_STATE;
-        /* The ring has wrapped: the copies out of its slots may still be queued on the mover's
-         * stream, and the pread below would overwrite a source they have not read yet. */
-        if (stage_next_ == 0 && stats_.ssd_reads > 0) RAD_TRY(rad_stream_sync(mover_));
-        char* stage = (char*)stage_ + (int64_t)stage_next_ * stage_stride_;
-        stage_next_ = (stage_next_ + 1) % std::max(1, cfg_.stage_slots);
-        /* Weight by weight, each to its own offset in the unit. A container entry holds a
-         * weight's planes at 256-byte alignment while a unit lays weights out at their declared
-         * alignment, so one read of the unit's span would misplace every weight after the first. */
-        const MoveUnit& mu = plan_->units[(size_t)unit];
-        for (size_t k = 0; k < mu.weights.size(); ++k) {
-            const WeightInfo& w = prog_->weights[mu.weights[k]];
-            RAD_TRY(file_.read(w.file_offset, w.stored_bytes, stage + mu.offset[k],
-                               stage_stride_ - mu.offset[k]));
-        }
-        ++stats_.ssd_reads;
-        stats_.ssd_bytes += (uint64_t)us.bytes;
-        src = stage;
-    }
-    if (!src) return RAD_E_STATE;
+    RAD_TRY(resolve_stage_source(unit, &src));
 
-    RAD_TRY(rad_event_wait(mover_, gate_));
-    dev_page_invalidate(dst, us.bytes);
-    RAD_TRY(rad_memcpy_async(dst, src, us.bytes, mover_));
-    RAD_TRY(rad_event_record(moves_[(size_t)rec].ev, mover_));
+    if (mover_dma_ && us.tier == Tier::HostPinned) {
+        /* Now, not at the next flush: the slot is published below, and the run phase waits on
+         * the event from then on. A file-tier source stays on the stream: the ring's reuse
+         * check above syncs the stream, which does not wait for the engine. */
+        note_write(dst, us.bytes);
+        const RadCopySeg seg{ src, dst, us.bytes };
+        RAD_TRY(dma_copy(&seg, &rec, 1));
+    } else {
+        RAD_TRY(rad_event_wait(mover_, gate_));
+        note_write(dst, us.bytes);
+        RAD_TRY(rad_memcpy_async(dst, src, us.bytes, mover_));
+        RAD_TRY(rad_event_record(moves_[(size_t)rec].ev, mover_));
+    }
 
     Move& m = moves_[(size_t)rec];
     m.state = Move::State::Copying;
@@ -643,7 +860,8 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         ++taken;
     }
     if (taken == 0) return RAD_OK;
-    if (after) RAD_TRY(rad_event_wait(mover_, after));
+    const RadStream xs = transfer_stream();
+    if (after) RAD_TRY(rad_event_wait(xs, after));
     stage_segs_.clear();
     for (const StagePick& p : stage_picks_) {
         if (!p.dst) continue;
@@ -657,8 +875,8 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         stats_.staged_bytes += (uint64_t)p.bytes;
     }
     RAD_TRY(rad_memcpy_list_async(stage_segs_.data(), (int)stage_segs_.size(), RAD_COPY_YIELD,
-                                  mover_));
-    RAD_TRY(rad_event_record(done, mover_));
+                                  xs));
+    RAD_TRY(rad_event_record(done, xs));
     for (const StagePick& p : stage_picks_) {
         if (!p.dst) continue;
         const MoveUnit& mu = plan_->units[(size_t)p.u];
@@ -672,6 +890,57 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
 
 void Mover::unstage_units(const std::vector<int32_t>& staged) {
     for (int32_t u : staged) republish(u);
+}
+
+int Mover::reserve_layer_stage(int32_t klass) {
+    if (!plan_ || klass < 0 || (size_t)klass >= pools_.size()) return RAD_E_INVAL;
+    ClassPools& cp = pools_[(size_t)klass];
+    if (!cp.layer_stage_slots.empty()) return RAD_OK;
+    const int64_t n_stage = plan_->classes[(size_t)klass].n_stage;
+    if (n_stage <= 0) return RAD_E_STATE;
+    std::vector<int64_t> taken;
+    taken.reserve((size_t)n_stage);
+    for (int64_t i = 0; i < n_stage; ++i) {
+        const int64_t s = cp.slab.take_where([&](int64_t slot) { return slot < cp.n_fixed; });
+        if (s < 0) {
+            for (int64_t ret : taken) cp.slab.add_free(ret);
+            return RAD_E_FULL;
+        }
+        taken.push_back(s);
+    }
+    cp.layer_stage_slots = std::move(taken);
+    cp.n_work = std::max<int64_t>(0, cp.n_work - n_stage);
+    return RAD_OK;
+}
+
+int Mover::stage_layer_unit(int32_t unit, int64_t slab_slot, RadEvent after, RadEvent done) {
+    if (!plan_ || unit < 0 || (size_t)unit >= unit_.size() || slab_slot < 0 || !done)
+        return RAD_E_INVAL;
+    const UnitState& us = unit_[(size_t)unit];
+    if (us.klass < 0) return RAD_E_INVAL;
+    ClassPools& cp = pools_[(size_t)us.klass];
+    if (cp.layer_stage_slots.empty()) RAD_TRY(reserve_layer_stage(us.klass));
+    const int64_t slot =
+        cp.layer_stage_slots[(size_t)(slab_slot % (int64_t)cp.layer_stage_slots.size())];
+    char* dst = cp.slot_ptr(slot);
+    if (!dst) return RAD_E_STATE;
+
+    const void* src = nullptr;
+    RAD_TRY(resolve_stage_source(unit, &src));
+
+    const RadStream xs = transfer_stream();
+    if (after) RAD_TRY(rad_event_wait(xs, after));
+    note_write(dst, us.bytes);
+    RAD_TRY(rad_memcpy_async(dst, src, us.bytes, xs));
+    RAD_TRY(rad_event_record(done, xs));
+    stats_.h2d_bytes += (uint64_t)us.bytes;
+    stats_.staged_bytes += (uint64_t)us.bytes;
+    ++stats_.staged_units;
+
+    const MoveUnit& mu = plan_->units[(size_t)unit];
+    for (size_t i = 0; i < mu.weights.size(); ++i)
+        res_.publish(mu.weights[i], dst + mu.offset[i]);
+    return RAD_OK;
 }
 
 /* The same choice of units as stage_units, without a cap. */
@@ -796,16 +1065,39 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
     if (!plan_ || !dst || !rd || !done) return RAD_E_INVAL;
     if (!file_.ok() || !windows_ || n_windows_ <= 0) return RAD_E_STATE;
 
+    const RadStream xs = transfer_stream();
+
     /* The layout in `dst`, unit by unit in the order given after what earlier calls for the
      * layer packed, and every weight's extent. */
     fext_.clear();
+    frel_.clear();
     fat_.clear();
     fbase_.clear();
     frec_.clear();
     const size_t staged0 = rd->staged.size(), skipped0 = rd->skipped.size(),
                  promoted0 = rd->promoted.size();
     const int64_t used0 = rd->used;
+    int out_w = -1;
+    int64_t out_used = 0;
+    bool out_dirty = false;
+    auto flush_out = [&]() -> int {
+        if (out_w >= 0 && out_dirty) {
+            RAD_TRY(rad_event_record(win_ev_[(size_t)out_w], xs));
+            win_rec_[(size_t)out_w] = 1;
+        }
+        out_w = -1;
+        out_used = 0;
+        out_dirty = false;
+        return RAD_OK;
+    };
     auto rollback = [&](int rc) -> int {
+        /* Wait for any already-queued DMA copies on the staging stream to land before returning
+         * their destination slab/pool slots to the free lists or tearing down staging windows. */
+        if (xs) (void)rad_stream_sync(xs);
+        out_w = -1;
+        out_used = 0;
+        out_dirty = false;
+        frel_.clear();
         for (int32_t rec : frec_) {
             Move& m = moves_[(size_t)rec];
             if (m.unit >= 0 && (size_t)m.unit < unit_.size()) {
@@ -837,11 +1129,51 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
             m.clear();
         }
         frec_.clear();
+        /* Undo residency publications made for staged/skipped units before truncating rd. */
+        for (size_t k = staged0; k < rd->staged.size(); ++k) republish(rd->staged[k]);
+        for (size_t k = skipped0; k < rd->skipped.size(); ++k) republish(rd->skipped[k]);
         rd->staged.resize(staged0);
         rd->skipped.resize(skipped0);
         rd->promoted.resize(promoted0);
         rd->used = used0;
         return rc;
+    };
+    auto enqueue_unit = [&](const MoveUnit& mu, char* unit_dst, bool hot, bool deposit) -> int {
+        for (size_t k = 0; k < mu.weights.size(); ++k) {
+            const rad_weight wi = mu.weights[k];
+            const WeightInfo& w = prog_->weights[wi];
+            if (w.stored_bytes <= 0) continue;   /* nothing to read, nothing to place */
+            char* const wdst = unit_dst + mu.offset[k];
+            if (weight_file_direct(w, prog_->ctx.world_size)) {
+                fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
+                                         wdst, hot, deposit, -1, -1 });
+                continue;
+            }
+            if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size) ||
+                w.stored_bytes > RAD_PLACE_FILE_WINDOW_BYTES)
+                return RAD_E_STATE;
+            const int32_t j = (int32_t)frel_.size();
+            frel_.emplace_back();
+            RelayoutJob& rj = frel_.back();
+            rj.wi = wi;
+            rj.dst = wdst;
+            rj.stored_bytes = w.stored_bytes;
+            rj.n_sel = w.n_sel;
+            rj.hot = hot;
+            rj.deposit = deposit;
+            int64_t raw = 0;
+            for (int m = 0; m < w.n_sel; ++m) {
+                const int64_t pb = weight_plane_bytes(w, m);
+                if (pb <= 0) return RAD_E_FORMAT;
+                rj.plane_bytes[m] = pb;
+                rj.buf_off[m] = raw;
+                raw += pb;
+                fext_.push_back(FileExt{ (int64_t)w.file_plane_offset[m], pb,
+                                         nullptr, hot, deposit, j, m });
+            }
+            rj.raw_bytes = raw;
+        }
+        return RAD_OK;
     };
     int64_t off = rd->used, hot_bytes = 0;
     for (int32_t u : units) {
@@ -883,15 +1215,11 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 us.hot = true;
                 heat_->set_busy(u, true);
                 ++stats_.ssd_promotions;
-                for (size_t k = 0; k < mu.weights.size(); ++k) {
-                    const WeightInfo& w = prog_->weights[mu.weights[k]];
-                    if (w.stored_bytes <= 0) continue;  /* nothing to read, nothing to place */
-                    fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
-                                             base + mu.offset[k], true, false });
-                }
+                frec_.push_back((int32_t)rec);
+                if (const int rc = enqueue_unit(mu, base, true, false); rc < 0)
+                    return rollback(rc);
                 rd->promoted.push_back(u);
                 fbase_.push_back(base);
-                frec_.push_back((int32_t)rec);
                 hot_bytes += us.bytes;
                 continue;
             }
@@ -934,6 +1262,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                     /* No pool slot to promote from until a read deposits it again, which makes
                      * it movable once more; its layer's trigger reads it meanwhile. */
                     heat_->set_movable(victim, false);
+                    heat_->set_busy(victim, true);
                     ++stats_.pool_evictions;
                 }
             }
@@ -955,16 +1284,12 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 heat_->set_busy(u, true);
                 ++stats_.ssd_deposits;
                 char* const slot = (char*)cp.pool_base + g * cp.stride;
-                for (size_t k = 0; k < mu.weights.size(); ++k) {
-                    const WeightInfo& w = prog_->weights[mu.weights[k]];
-                    if (w.stored_bytes <= 0) continue;   /* nothing to read, nothing to place */
-                    fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
-                                             slot + mu.offset[k], false, true });
-                }
+                frec_.push_back((int32_t)rec);
+                if (const int rc = enqueue_unit(mu, slot, false, true); rc < 0)
+                    return rollback(rc);
                 for (size_t k = 0; k < mu.weights.size(); ++k)
                     res_.publish(mu.weights[k],
                                  (char*)cp.pool_dev + g * cp.stride + mu.offset[k]);
-                frec_.push_back((int32_t)rec);
                 continue;
             }
         }
@@ -974,12 +1299,8 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                     "the plan sized for the largest one", humanb(cap).c_str());
             return rollback(RAD_E_SCRATCH);
         }
-        for (size_t k = 0; k < mu.weights.size(); ++k) {
-            const WeightInfo& w = prog_->weights[mu.weights[k]];
-            if (w.stored_bytes <= 0) continue;          /* nothing to read, and nothing to place */
-            fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
-                                     dst + off + mu.offset[k], false, false });
-        }
+        if (const int rc = enqueue_unit(mu, dst + off, false, false); rc < 0)
+            return rollback(rc);
         rd->staged.push_back(u);
         fat_.push_back(off);
         off += need;
@@ -1016,6 +1337,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         stats_.ssd_read_bytes += (uint64_t)unit_[(size_t)u].bytes;
     }
     if (fext_.empty()) return RAD_OK;
+    if (!frel_.empty() && n_windows_ < 2) return rollback(RAD_E_STATE);
     /* Container order, so a window is one long run of the drive rather than a seek per weight. */
     std::stable_sort(fext_.begin(), fext_.end(),
                      [](const FileExt& a, const FileExt& b) { return a.foff < b.foff; });
@@ -1024,9 +1346,16 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
      * reads are the expert SSD traffic the metric names. The scheduled prefetch path counted
      * its own link reads here; the file stager's were invisible, so the panels showed zero
      * however much the drive streamed. */
-    stats_.ssd_reads += (uint64_t)fext_.size();
+    stats_.ssd_reads += (uint64_t)frel_.size();
+    for (const RelayoutJob& rj : frel_) {
+        if (rj.hot) stats_.ssd_promoted_bytes += (uint64_t)rj.stored_bytes;
+        else if (rj.deposit) stats_.ssd_deposit_bytes += (uint64_t)rj.stored_bytes;
+        else stats_.ssd_staging_bytes += (uint64_t)rj.stored_bytes;
+    }
     for (const FileExt& e : fext_) {
         stats_.ssd_bytes += (uint64_t)e.bytes;
+        if (e.relaid >= 0) continue;
+        ++stats_.ssd_reads;
         /* The copies below move the same bytes from the windows to their destination, which
          * crosses the link either way: into the layer buffer when the unit is discarded at the
          * next layer (ssd_staging_bytes), into a hot-cache or host-pool slot when it stays
@@ -1036,28 +1365,55 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         else       stats_.ssd_staging_bytes += (uint64_t)e.bytes;
     }
 
-    if (after) RAD_TRY(rad_event_wait(mover_, after));
+    if (after) {
+        const int rc = rad_event_wait(xs, after);
+        if (rc < 0) return rollback(rc);
+    }
 
     const int64_t A = DirectFile::alignment();
     const int64_t W = RAD_PLACE_FILE_WINDOW_BYTES;
     struct Seg { int64_t fs = 0, fe = 0, ws = 0; };     /* file [fs, fe) read to window offset ws */
-    struct Cp  { int64_t wo = 0, bytes = 0; char* dst = nullptr; };
+    struct Cp  {
+        int64_t wo = 0, bytes = 0, poff = 0;
+        char*   dst = nullptr;
+        int32_t relaid = -1, plane = -1;
+    };
+    auto acquire_win = [&](int exclude, int* chosen) -> int {
+        for (int k = 0; k < n_windows_; ++k) {
+            const int cand = (win_next_ + k) % n_windows_;
+            if (cand == exclude) continue;
+            win_next_ = (cand + 1) % n_windows_;
+            if (win_rec_[(size_t)cand]) {
+                /* The window's copies from the round before must have left it. */
+                const auto t0 = std::chrono::steady_clock::now();
+                RAD_TRY(rad_event_sync(win_ev_[(size_t)cand]));
+                stats_.ssd_wait_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - t0).count();
+                win_rec_[(size_t)cand] = 0;
+            }
+            *chosen = cand;
+            return RAD_OK;
+        }
+        return RAD_E_STATE;
+    };
+    auto spill_job = [](RelayoutJob& rj) {
+        if (!rj.buf.empty()) return;
+        rj.buf.resize((size_t)rj.raw_bytes);
+        for (int m = 0; m < rj.n_sel; ++m) {
+            if (!rj.win_ptr[m]) continue;
+            std::memcpy(rj.buf.data() + rj.buf_off[m], rj.win_ptr[m], (size_t)rj.plane_bytes[m]);
+            rj.win_ptr[m] = nullptr;
+        }
+    };
     std::vector<Seg> segs;
     std::vector<Cp>  cps;
+    std::vector<int32_t> touched;
     size_t  i = 0;
     int64_t piece = 0;                                  /* bytes of fext_[i] already placed */
     while (i < fext_.size()) {
-        const int w = win_next_;
-        win_next_ = (win_next_ + 1) % n_windows_;
-        char* win = windows_ + (int64_t)w * W;
-        if (win_rec_[(size_t)w]) {
-            /* The window's copies from the round before must have left it. */
-            const auto t0 = std::chrono::steady_clock::now();
-            RAD_TRY(rad_event_sync(win_ev_[(size_t)w]));
-            stats_.ssd_wait_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                       std::chrono::steady_clock::now() - t0).count();
-            win_rec_[(size_t)w] = 0;
-        }
+        int w = -1;
+        if (const int rc = acquire_win(out_w, &w); rc < 0) return rollback(rc);
+        char* const win = windows_ + (int64_t)w * W;
 
         /* Pack the window: extend the current run while the next weight starts within the
          * read-through gap of its end, start another run otherwise, and split a weight the window
@@ -1082,7 +1438,8 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
             if (take <= 0) break;
             Seg& s = segs.back();
             s.fe = std::max(s.fe, fo + take);
-            cps.push_back(Cp{ wo, take, e.dst + piece });
+            cps.push_back(Cp{ wo, take, piece, e.relaid >= 0 ? nullptr : e.dst + piece,
+                              e.relaid, e.plane });
             piece += take;
             if (piece == e.bytes) { ++i; piece = 0; }
             if (take < left) break;                     /* the window is full */
@@ -1097,19 +1454,73 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         }
         stats_.ssd_read_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now() - t0).count();
+
+        bool raw_dma = false;
+        touched.clear();
         for (const Cp& c : cps) {
-            dev_page_invalidate(c.dst, c.bytes);
-            const int rc = rad_memcpy_async(c.dst, win + c.wo, c.bytes, mover_);
-            if (rc < 0) return rollback(rc);
+            if (c.relaid < 0) {
+                note_write(c.dst, c.bytes);
+                const int rc = rad_memcpy_async(c.dst, win + c.wo, c.bytes, xs);
+                if (rc < 0) return rollback(rc);
+                raw_dma = true;
+                continue;
+            }
+            RelayoutJob& rj = frel_[(size_t)c.relaid];
+            const int p = c.plane;
+            const int64_t pbytes = rj.plane_bytes[p];
+            if (!rj.touched) {
+                rj.touched = true;
+                touched.push_back(c.relaid);
+            }
+            if (rj.buf.empty() && c.poff == 0 && c.bytes == pbytes) {
+                rj.win_ptr[p] = (const uint8_t*)(win + c.wo);
+                rj.done_bytes[p] = pbytes;
+                ++rj.done_planes;
+            } else {
+                spill_job(rj);
+                std::memcpy(rj.buf.data() + rj.buf_off[p] + c.poff, win + c.wo, (size_t)c.bytes);
+                rj.done_bytes[p] += c.bytes;
+                if (rj.done_bytes[p] == pbytes) ++rj.done_planes;
+            }
         }
-        if (const int rc = rad_event_record(win_ev_[(size_t)w], mover_); rc < 0) return rollback(rc);
-        win_rec_[(size_t)w] = 1;
+        for (int32_t ji : touched) {
+            RelayoutJob& rj = frel_[(size_t)ji];
+            rj.touched = false;
+            if (rj.done_planes < rj.n_sel) {
+                /* Hold planes across windows without keeping references to this window. */
+                spill_job(rj);
+                continue;
+            }
+            if (out_w < 0 || out_used + rj.stored_bytes > W) {
+                if (const int rc = flush_out(); rc < 0) return rollback(rc);
+                if (const int rc = acquire_win(w, &out_w); rc < 0) return rollback(rc);
+            }
+            char* const out_ptr = windows_ + (int64_t)out_w * W + out_used;
+            const uint8_t* src[RAD_ENC_MAX_PLANES] = {nullptr};
+            for (int m = 0; m < rj.n_sel; ++m)
+                src[m] = rj.buf.empty() ? rj.win_ptr[m] : (rj.buf.data() + rj.buf_off[m]);
+            if (const int rc = relayout_weight(rj.wi, src, out_ptr); rc < 0) return rollback(rc);
+            out_used = std::min(W, align_up(out_used + rj.stored_bytes, (int64_t)64));
+            for (int m = 0; m < rj.n_sel; ++m) rj.win_ptr[m] = nullptr;
+            std::vector<uint8_t>().swap(rj.buf);
+            note_write(rj.dst, rj.stored_bytes);
+            if (const int rc = rad_memcpy_async(rj.dst, out_ptr, rj.stored_bytes, xs); rc < 0)
+                return rollback(rc);
+            out_dirty = true;
+        }
+        if (raw_dma) {
+            if (const int rc = rad_event_record(win_ev_[(size_t)w], xs); rc < 0)
+                return rollback(rc);
+            win_rec_[(size_t)w] = 1;
+        }
     }
-    if (const int rc = rad_event_record(done, mover_); rc < 0) return rollback(rc);
+    if (const int rc = flush_out(); rc < 0) return rollback(rc);
+    frel_.clear();
+    if (const int rc = rad_event_record(done, xs); rc < 0) return rollback(rc);
     /* The hot-cache admissions and deposits are copies like the staged units': their records
      * land behind them, so retire() finishes a move when its bytes are in its slot. */
     for (int32_t rec : frec_) {
-        if (const int rc = rad_event_record(moves_[(size_t)rec].ev, mover_); rc < 0)
+        if (const int rc = rad_event_record(moves_[(size_t)rec].ev, xs); rc < 0)
             return rollback(rc);
     }
     rd->copied = true;
@@ -1196,13 +1607,13 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
         const int rec = free_move_record();
         if (rec < 0) { ++stats_.no_record; return false; }
         if (record_gate() < 0) return false;
+        if (rad_event_wait(mover_, gate_) < 0) return false;
         const int64_t g = pool_slot_for(unit, heat);
         if (g < 0) { ++stats_.starved_pool; return false; }
         /* D2H out of the slab; the slab layout is the pool layout, so a straight copy. It is not
          * free even though zero-copy reads use the other direction: both directions share one
          * budget and a demotion costs about what a promotion does, the exchange rate heat.h's
          * min_gain is tuned against. */
-        if (rad_event_wait(mover_, gate_) < 0) { cp.pool.add_free(g); return false; }
         queue_move_copy((char*)cp.pool_base + g * cp.stride, cp.slot_ptr(us.slab_slot), us.bytes,
                         rec);
         Move& m = moves_[(size_t)rec];
@@ -1318,16 +1729,6 @@ int Mover::lend_from(int lender, const std::vector<LoanStrip>& strips) {
         }
         for (const Cut& k : cuts[c]) { cp.flex_ptr.push_back(k.p); l.need.push_back(k.need); }
         cp.lent.push_back(std::move(l));
-        if (cp.n_turn == 0 && cp.n_work == 0 && cfg_.turnover_slots > 0 && !cp.flex_ptr.empty()) {
-            /* When --expert-pin-top filled all static VRAM (n_shadow == 0), the slab still swaps
-             * through its lent flex slots; grant adaptive turnover slots (capped to 1/8 of flex
-             * capacity) so swaps do not starve on a full loan. */
-            const int64_t cap = std::max<int64_t>((int64_t)cp.flex_ptr.size() / 8, 1);
-            cp.n_turn = std::min<int64_t>(cfg_.turnover_slots, cap);
-            cp.turn_now = cfg_.turnover_adaptive
-                              ? std::min<int64_t>(cp.n_turn, std::max(cfg_.turnover_floor, 0))
-                              : cp.n_turn;
-        }
         n_new += (int64_t)cuts[c].size();
         bytes_new += (int64_t)cuts[c].size() * cp.stride;
     }
@@ -1339,7 +1740,8 @@ int Mover::lend_from(int lender, const std::vector<LoanStrip>& strips) {
      * used. */
     const size_t had = moves_.size();
     moves_.resize(had + (size_t)n_new);
-    for (size_t i = had; i < moves_.size(); ++i) RAD_TRY(rad_event_create_local(&moves_[i].ev));
+    for (size_t i = had; i < moves_.size(); ++i)
+        RAD_TRY(rad_event_create_as(&moves_[i].ev, RAD_EVENT_LOCAL | RAD_EVENT_ACQUIRE_SYSTEM));
 
     RAD_INFO("mover: %lld slots can be lent out of the %s (%s), filled as it lends them",
              (long long)n_new, lender_name(lender),
@@ -1417,6 +1819,33 @@ void Mover::count_flex() {
     flex_offered_.store(offered, std::memory_order_relaxed);
 }
 
+int Mover::seed_host_copies() {
+    if (!cfg_.copyless_residents) return RAD_OK;   /* classic model: nothing to seed */
+    /* After load, every resident movable unit holds its bytes in a slab slot but its host copy
+     * (the pool slot assigned at init) is still empty. Fill it once, so the first demotion is a
+     * copyless drop (drop) rather than a D2H. Copies are host-to-host here (the slab is the load
+     * destination, host memory on the test backend and device memory on a card); on a card the
+     * slab is device memory, so this is a one-time D2H per resident -- the same bytes the old
+     * steady-state demotions copied every swap, paid once instead of forever. */
+    int64_t n = 0, bytes = 0;
+    RadStream s = mover_ ? mover_ : compute_;
+    for (size_t u = 0; u < unit_.size(); ++u) {
+        const UnitState& us = unit_[(size_t)u];
+        if (us.pool_slot < 0 || us.slab_slot < 0 || us.klass < 0) continue;
+        const ClassPools& cp = pools_[(size_t)us.klass];
+        char* dst = (char*)cp.pool_base + us.pool_slot * cp.stride;
+        const char* src = cp.slot_ptr(us.slab_slot);
+        if (rad_memcpy_async(dst, src, us.bytes, s) < 0) return RAD_E_DEVICE;
+        ++n;
+        bytes += us.bytes;
+    }
+    if (n > 0 && s && rad_stream_sync(s) < 0) return RAD_E_DEVICE;
+    if (n > 0)
+        RAD_INFO("mover: seeded %lld resident host copies (%s) for copyless demotion",
+                 (long long)n, humanb(bytes).c_str());
+    return RAD_OK;
+}
+
 int Mover::drop(int32_t unit, HeatEngine* heat) {
     const int rec = free_move_record();
     if (rec < 0) { ++stats_.no_record; return RAD_E_FULL; }
@@ -1454,6 +1883,10 @@ int Mover::drop(int32_t unit, HeatEngine* heat) {
  * a pool slot of its own. Its pool slot has no reader: the unit is resident and the copy into the
  * slot waits on the gate. */
 int64_t Mover::donor_slot(size_t klass, int32_t layer, HeatEngine* heat) {
+    /* Copyless-resident model (--copyless-residents): a funded copy never needs a donor slot (its
+     * demotion is a drop, its recall an address change), so donors are reached only by units that
+     * own no funded copy - the unfunded residents the planner declined to seed and the classic
+     * model's own demotions. Both take a donor exactly as the classic model does. */
     ClassPools& cp = pools_[klass];
     if (cp.n_donated >= cp.n_turn) return -1;
     DonorRank& d = donors_[klass];
@@ -1564,11 +1997,16 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
     queue_move_copy(cp.slot_ptr(slot), src, us.bytes, rec);
     m.kind = Move::Kind::Promote;
     m.slab_slot = slot;
-    /* Into a lent slot the host copy stays: the loan can be recalled at any time, and a unit
-     * that kept its pool slot goes back by a change of address instead of needing a pool slot and
-     * a link copy just as the cache wants its memory. The quarantine then has no pool slot to
-     * free. Every pool unit keeps its slot on promotion: the pool is one cache, so the later demotion is a copyless drop for natives and deposits alike. */
-    m.pool_slot = cp.is_flex(slot) ? -1 : us.pool_slot;
+    /* Copyless-resident model (--copyless-residents): a funded copy (MoveUnit::copy, seeded at
+     * load) and a unit's own placement copy (a unit that came from the pool tier: the slot is
+     * already its budgeted one, keeping it costs nothing) are kept for life, so the later
+     * demotion is a copyless drop -- m.pool_slot = -1 means "keep it" (quarantine and retire only
+     * free/clear when it is >= 0), exactly as the lent-slot case. An UNFUNDED resident recalled
+     * over its host copy is released like the classic model: it stays unfunded, and its next
+     * demotion is a classic D2H. */
+    const bool keep_copy = cfg_.copyless_residents && (plan_->units[(size_t)unit].copy ||
+                                                       plan_->units[(size_t)unit].tier != Tier::VRAM);
+    m.pool_slot = (keep_copy || cp.is_flex(slot)) ? -1 : us.pool_slot;
     m.state = Move::State::Copying;
     m.unit = unit;
     ++copying_[(size_t)unit];
@@ -1578,35 +2016,26 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
 
 int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
     if (room <= 0) return RAD_OK;
-    struct Cand { bool draft; float h; float prof; int32_t layer; int32_t unit; };
+    struct Cand { float h; int32_t layer; int32_t unit; };
     std::vector<Cand> cand;
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         const UnitState& us = unit_[(size_t)u];
         if (us.klass != (int32_t)klass || us.tier != Tier::HostPinned || us.pool_slot < 0) continue;
         if (!plan_->units[(size_t)u].movable) continue;
         if (heat && heat->busy(u)) continue;
-        cand.push_back(Cand{ plan_->units[(size_t)u].draft_head,
-                             heat ? heat->heat(u) : 0.0f,
-                             plan_->units[(size_t)u].profile_share,
-                             plan_->units[(size_t)u].layer, u });
+        cand.push_back(Cand{ heat ? heat->heat(u) : 0.0f, plan_->units[(size_t)u].layer, u });
     }
-    std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
-        if (a.draft != b.draft) return a.draft > b.draft;
-        if (a.h != b.h) return a.h > b.h;
-        return a.prof > b.prof;
-    });
+    std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.h > b.h; });
 
-    /* Hottest first (draft-head, then live heat, then --expert-profile share); on an exact tie, the layer with
-     * the fewest resident units. Every promotion here is issued before any retires, so the heat
-     * engine's resident count does not move during the batch and `added` tracks it instead;
-     * otherwise a fill of a cold slab (all heats zero) would put the whole batch into whichever
-     * layer was thinnest at the start. */
+    /* Hottest first; on an exact tie, the layer with the fewest resident units. Every promotion
+     * here is issued before any retires, so the heat engine's resident count does not move during
+     * the batch and `added` tracks it instead; otherwise a fill of a cold slab (all heats zero)
+     * would put the whole batch into whichever layer was thinnest at the start. */
     std::unordered_map<int32_t, int32_t> added;
     int64_t issued = 0;
     for (size_t i = 0; i < cand.size() && issued < room;) {
         size_t j = i;
-        while (j < cand.size() && cand[j].draft == cand[i].draft &&
-               cand[j].h == cand[i].h && cand[j].prof == cand[i].prof) ++j;
+        while (j < cand.size() && cand[j].h == cand[i].h) ++j;
         std::map<int32_t, std::vector<int32_t>> by_layer;            /* one heat, per layer */
         for (size_t k = j; k-- > i;) by_layer[cand[k].layer].push_back(cand[k].unit);
         using Key = std::pair<int32_t, int32_t>;                      /* (residents, layer) */
@@ -1643,6 +2072,7 @@ int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
 
 int Mover::balance(HeatEngine* heat) {
     if (!plan_ || !plan_->dynamic) return RAD_OK;
+    bool touched = false;
 
     for (size_t c = 0; c < pools_.size(); ++c) {
         ClassPools& cp = pools_[c];
@@ -1682,6 +2112,7 @@ int Mover::balance(HeatEngine* heat) {
                 drained = true;
             }
             cp.strand_check = left;
+            if (drained) touched = true;
         }
 
         /* ---- The working reserve. Shadow and staging slots must stay free whatever the loan,
@@ -1719,19 +2150,12 @@ int Mover::balance(HeatEngine* heat) {
                 const UnitState& us = unit_[(size_t)u];
                 if (us.klass != (int32_t)c || us.slab_slot < 0 || !cp.is_flex(us.slab_slot)) continue;
                 if (us.tier != Tier::VRAM || us.site != Site::Device || us.pool_slot < 0) continue;
-                if (heat && heat->busy(u)) continue;
+                if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
                 drop_cand_.push_back({ heat ? heat->heat(u) : 0.0f, u });
             }
-            /* The coldest first (live heat, then --expert-profile share), and on a tie the lower unit. */
-            auto colder = [this](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-                const bool da = plan_->units[(size_t)a.second].draft_head;
-                const bool db = plan_->units[(size_t)b.second].draft_head;
-                if (da != db) return da < db;
-                if (a.first != b.first) return a.first < b.first;
-                const float pa = plan_->units[(size_t)a.second].profile_share;
-                const float pb = plan_->units[(size_t)b.second].profile_share;
-                if (pa != pb) return pa < pb;
-                return a.second < b.second;
+            /* The coldest first, and on a tie the lower unit, so the choice is the same every run. */
+            auto colder = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                return a.first != b.first ? a.first < b.first : a.second < b.second;
             };
             const size_t k = std::min(drop_cand_.size(), (size_t)short_by);
             std::partial_sort(drop_cand_.begin(), drop_cand_.begin() + (ptrdiff_t)k, drop_cand_.end(),
@@ -1752,10 +2176,9 @@ int Mover::balance(HeatEngine* heat) {
             for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
                 const UnitState& us = unit_[(size_t)u];
                 if (us.klass != (int32_t)c || us.slab_slot < 0 || cp.is_flex(us.slab_slot)) continue;
-                if (us.tier != Tier::VRAM || us.site != Site::Device || us.pool_slot >= 0) continue;
+                if (us.tier != Tier::VRAM || us.site != Site::Device) continue;
                 if (!plan_->units[(size_t)u].movable && !unit_[(size_t)u].hot) continue;
-                if (plan_->units[(size_t)u].draft_head) continue;
-                if (heat && heat->busy(u)) continue;
+                if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
                 const float h = heat ? heat->heat(u) : 0.0f;
                 if (victim < 0 || h < coldest) { victim = u; coldest = h; }
             }
@@ -1768,11 +2191,14 @@ int Mover::balance(HeatEngine* heat) {
         }
         /* A drain and a fill in the same call fight: the fill would take the slots the drain is
          * trying to hand back. */
-        if (drained) continue;
+        if (drained) { touched = true; continue; }
 
         /* ---- Then fill every free slot past the working reserve and the turnover slots. */
-        RAD_TRY(fill(c, cp.slab.n_free() - cp.n_work - turn, heat));
+        const int64_t room = cp.slab.n_free() - cp.n_work - turn;
+        RAD_TRY(fill(c, room, heat));
+        if (room > 0) touched = true;
     }
+    if (!touched) return flush_moves();
     count_flex();
     return flush_moves();
 }
@@ -1800,6 +2226,8 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     /* No copy may still be writing a slot: drain the mover's stream, then retire to publish
      * promotions that landed in slots about to be taken back. */
     RAD_TRY(flush_moves());
+    RAD_TRY(dma_wait_on_stream());
+    if (stage_stream_) RAD_TRY(rad_stream_sync(stage_stream_));
     RAD_TRY(rad_stream_sync(mover_));
     RAD_TRY(retire(heat));
     /* Drain quarantine too: the slots owed to the donors below come back through it (see
@@ -1815,6 +2243,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     std::vector<std::pair<size_t, int64_t>> freed;
     std::vector<int32_t> moved;
     int stuck = 0;
+    int copy_rc = RAD_OK;
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         UnitState& us = unit_[(size_t)u];
         if (us.klass < 0 || us.slab_slot < 0) continue;
@@ -1829,12 +2258,21 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
             }
             const int64_t g = to < 0 ? cp.pool.take() : -1;
             if (to >= 0) {
-                dev_page_invalidate(cp.slot_ptr(to), us.bytes);
-                RAD_TRY(rad_memcpy_async(cp.slot_ptr(to), cp.slot_ptr(from), us.bytes, mover_));
+                note_write(cp.slot_ptr(to), us.bytes);
+                if (const int rc = rad_memcpy_async(cp.slot_ptr(to), cp.slot_ptr(from), us.bytes, mover_);
+                    rc < 0) {
+                    cp.slab.add_free(to);
+                    copy_rc = rc;
+                    break;
+                }
                 us.slab_slot = to;
             } else if (g >= 0) {
-                RAD_TRY(rad_memcpy_async((char*)cp.pool_base + g * cp.stride, cp.slot_ptr(from),
-                                         us.bytes, mover_));
+                if (const int rc = rad_memcpy_async((char*)cp.pool_base + g * cp.stride, cp.slot_ptr(from),
+                                                    us.bytes, mover_); rc < 0) {
+                    cp.pool.add_free(g);
+                    copy_rc = rc;
+                    break;
+                }
                 us.pool_slot = g;
                 us.slab_slot = -1;
                 us.tier = Tier::HostPinned;
@@ -1869,7 +2307,13 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     }
 
     if (!moved.empty()) {
-        RAD_TRY(rad_stream_sync(mover_));
+        if (stage_stream_) {
+            if (const int rc = rad_stream_sync(stage_stream_); rc < 0)
+                fatal("mover: staging copies did not drain during reclaim (%s)", rad_strerror(rc));
+        }
+        if (const int rc = rad_stream_sync(mover_); rc < 0)
+            fatal("mover: reclaim copies did not drain (%s); refusing to free source slots or "
+                  "publish incomplete relocations", rad_strerror(rc));
         for (int32_t u : moved) republish(u);
     }
 
@@ -1894,6 +2338,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         m.clear();
     }
     count_flex();
+    if (copy_rc < 0) return copy_rc;
     if (stuck > 0) {
         stats_.stranded += (uint64_t)stuck;
         RAD_ERR("mover: %d unit(s) that gave their host copy away found no free slot to move to; "
@@ -1915,6 +2360,8 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
     if (pools_.empty()) return RAD_OK;
     if (!compute_ || !mover_) return RAD_OK;   /* nothing ever moved: the slab is as loaded */
     RAD_TRY(flush_moves());
+    RAD_TRY(dma_wait_on_stream());
+    if (stage_stream_) RAD_TRY(rad_stream_sync(stage_stream_));
     RAD_TRY(rad_stream_sync(mover_));
     RAD_TRY(retire(heat));
     RAD_TRY(rad_stream_sync(compute_));
@@ -1988,8 +2435,19 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
     return RAD_OK;
 }
 
+void Mover::note_write(const void* dst, int64_t bytes) {
+    if (!dst || bytes <= 0) return;
+    dev_page_invalidate(dst, bytes);
+    if (pending_inv_.size() < 65536) pending_inv_.emplace_back(dst, bytes);
+}
+
+void Mover::flush_invalidations() {
+    for (const auto& [dst, bytes] : pending_inv_) dev_page_invalidate(dst, bytes);
+    pending_inv_.clear();
+}
+
 void Mover::queue_move_copy(void* dst, const void* src, int64_t bytes, int rec) {
-    dev_page_invalidate(dst, bytes);   /* a parked copy of that slot is stale from here */
+    note_write(dst, bytes);   /* a parked copy of that slot is stale from here */
     move_segs_.push_back(RadCopySeg{ src, dst, bytes });
     move_recs_.push_back((int32_t)rec);
 }
@@ -2000,6 +2458,12 @@ void Mover::queue_move_copy(void* dst, const void* src, int64_t bytes, int rec) 
  * kernels. The list yields to the link's collectives, like the prefill stager's. */
 int Mover::flush_moves() {
     if (move_segs_.empty()) return RAD_OK;
+    if (mover_dma_) {
+        const int dr = dma_copy(move_segs_.data(), move_recs_.data(), (int)move_segs_.size());
+        move_segs_.clear();
+        move_recs_.clear();
+        return dr;
+    }
     int rc = rad_memcpy_list_async(move_segs_.data(), (int)move_segs_.size(), RAD_COPY_YIELD,
                                    mover_);
     for (int32_t rec : move_recs_) {
@@ -2011,13 +2475,166 @@ int Mover::flush_moves() {
     return rc;
 }
 
+/* DMA mover path. Each move's event gets a completion word (rad_event_dma), pending from the
+ * start, that one weight-table patch on the compute stream sets to 1; the patch dispatch also
+ * completes a ride, so it covers every launch before it, as the gate does. Each move is a list on
+ * the card's prefetch DMA queue: wait for the ride, copy, write 0 to the word. The compute stream
+ * waits on the event only where the run phase reads the slot, and no second compute queue sits on
+ * a barrier.
+ *
+ * Batches of at most kWtabPatch, one patch and one ride each: the ride must complete behind the
+ * patch that arms every word its lists will clear, or a list could write its 0 before the 1. A
+ * move the engine does not take (no ride spare, a tape recording, a DMA queue kDmaBehindMax lists
+ * behind, a ring without room for its list) is copied on the compute stream: its event is
+ * recorded there, or, if it was given a word, the word is completed there behind the copy
+ * (rad_event_dma_complete).
+ *
+ * A copy that cannot be queued on the compute stream either leaves a move with no copy and an
+ * event nothing completes: the process exits for a restart rather than run on with an unwritten
+ * slot or free memory a copy may still reach. */
+int Mover::dma_copy(const RadCopySeg* segs, const int32_t* recs, int n) {
+    for (int at = 0; at < n; at += kWtabPatch) {
+        const int k = std::min(n - at, kWtabPatch);
+        int words = 0;
+        const int took = dma_batch(segs + at, recs + at, k, &words);
+        for (int i = took; i < k; ++i) {
+            const RadCopySeg& c = segs[at + i];
+            RadEvent ev = moves_[(size_t)recs[at + i]].ev;
+            /* An event given a word completes it behind the copy, so the word is not left at 1
+             * for good; one never given a word is recorded directly on the compute stream. */
+            if (rad_memcpy_async(c.dst, c.src, c.bytes, compute_) < 0 ||
+                (i < words ? rad_event_dma_complete(ev, compute_) : rad_event_record(ev, compute_)) < 0)
+                fatal("mover: a copy the DMA engine did not take could not go to the compute stream "
+                      "either (%s); exiting for restart", rad_dev_last_error());
+        }
+    }
+    return RAD_OK;
+}
+
+/* How many moves from the front of the batch the engine took; `*words`, how many from the front
+ * were given a completion word, which the compute-stream overflow path must complete
+ * (rad_event_dma_complete). */
+int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* words) {
+    *words = 0;
+    static std::atomic<bool> said{false};
+    auto refuse = [&](const char* why) {
+        if (!said.exchange(true))
+            RAD_INFO("mover: a DMA batch went to the compute stream instead (%s; first of possibly many)", why);
+    };
+    /* Before anything is armed: the soft limit (kDmaBehindMax). */
+    if (rad_xp_behind(device_) + k > kDmaBehindMax) {
+        refuse("the DMA queue is too far behind");
+        return 0;
+    }
+    /* The ride first: with another one pending (the common refusal), no event is given a word. A
+     * ride not handed to a list completes on the next dispatch, the overflow path's first copy. */
+    void* mark = nullptr;
+    if (rad_ride(compute_, &mark) < 0 || !mark) {
+        refuse("another ride is pending on the compute stream");
+        return 0;
+    }
+    uint32_t* word[kWtabPatch];
+    for (int i = 0; i < k; ++i) {
+        if (rad_event_dma(moves_[(size_t)recs[i]].ev, compute_, &word[i]) < 0) {
+            rad_ride_release(mark, compute_, 1);
+            refuse("no completion word");
+            return 0;
+        }
+        *words = i + 1;
+    }
+    /* The engine reads and writes memory past the L2, in both directions: a source on this card
+     * may hold a copy kernel's writes in the L2, and a dirty line of a destination on this card
+     * could be written back over the copied bytes later. A system-scope release ahead of the
+     * patch the ride completes on writes both back first. */
+    if (rad_event_record(wb_, compute_) < 0) {
+        rad_ride_release(mark, compute_, 1);
+        refuse("the L2 write-back failed");
+        return 0;
+    }
+    WtabPatch arm;
+    arm.n = (uint32_t)k;
+    for (int i = 0; i < k; ++i) {
+        arm.dst[i] = (void**)(void*)word[i];
+        arm.val[i] = (void*)(uintptr_t)1;
+    }
+    if (wtab_patch(arm, compute_) < 0) {
+        /* The ride is still pending: it completes on the next dispatch, the overflow copy. */
+        rad_ride_release(mark, compute_, 1);
+        refuse("the arming patch failed");
+        return 0;
+    }
+    int took = 0;
+    for (; took < k; ++took) {
+        const uint64_t src = (uint64_t)(uintptr_t)segs[took].src;
+        const uint64_t dst = (uint64_t)(uintptr_t)segs[took].dst;
+        const uint64_t bytes = (uint64_t)segs[took].bytes;
+        /* No yield: the compute stream waits on this copy, and a link hold's release is behind
+         * that wait. No wait: a ring without room for the list refuses it before writing anything,
+         * and it and the moves after it go to the compute stream. */
+        const int xr = rad_xp_list(device_, mark, 1, &src, &dst, &bytes, word[took], 0,
+                                   RAD_XP_NO_YIELD | RAD_XP_NO_WAIT);
+        if (xr == RAD_E_FULL) {
+            refuse("the DMA ring is full");
+            break;
+        }
+        /* Any other refusal may come after part of the list was written, and that part may still
+         * write the word: it is not the mover's to complete. */
+        if (xr != RAD_OK)
+            fatal("mover: the DMA queue failed a list part way (%s); exiting for restart",
+                  rad_dev_last_error());
+    }
+    /* Handed to a list, the backend holds the mark until the engine is past its poll; never
+     * handed over, it is reusable once the patch it rode on has run. */
+    if (took > 0) rad_ride_release(mark, nullptr, 0);
+    else rad_ride_release(mark, compute_, 0);
+    return took;
+}
+
+/* A copy the engine took is not on the stream: have the stream wait for each one in flight, so a
+ * sync after this covers them too. */
+int Mover::dma_wait_on_stream() {
+    if (!mover_dma_ || !compute_) return RAD_OK;
+    for (const Move& m : moves_)
+        if (m.state == Move::State::Copying && m.ev) RAD_TRY(rad_event_wait(compute_, m.ev));
+    return RAD_OK;
+}
+
+int Mover::drain_dma() {
+    if (!mover_dma_ || !compute_) return RAD_OK;
+    RAD_TRY(flush_moves());
+    return dma_wait_on_stream();
+}
+
+int Mover::detach_compute() {
+    /* Drop copies still queued (never issued): the compute stream is leaving and nothing will
+     * read their results. Wait for any DMA or stream copy already in flight before detaching. */
+    move_segs_.clear();
+    move_recs_.clear();
+    int rc = dma_wait_on_stream();
+    if (stage_stream_)
+        if (const int sr = rad_stream_sync(stage_stream_); rc >= 0) rc = sr;
+    if (mover_)
+        if (const int sr = rad_stream_sync(mover_); rc >= 0) rc = sr;
+    if (mover_shared_) {
+        mover_ = stage_stream_;
+        stage_stream_ = nullptr;
+        mover_shared_ = false;
+    }
+    mover_dma_ = false;
+    compute_ = nullptr;
+    lane1_ = nullptr;
+    return rc;
+}
+
 int Mover::retire(HeatEngine* heat) {
     RAD_TRY(flush_moves());
+    RadEvent landed = nullptr;   /* a copy that landed, for the acquire below */
     for (Move& m : moves_) {
         if (m.state != Move::State::Copying) continue;
         const int q = rad_event_query(m.ev);
         if (q < 0) return RAD_E_DEVICE;
         if (q == 0) continue;
+        landed = m.ev;
 
         --copying_[(size_t)m.unit];
         UnitState& us = unit_[(size_t)m.unit];
@@ -2031,7 +2648,8 @@ int Mover::retire(HeatEngine* heat) {
             case Move::Kind::Promote:
                 us.slab_slot = m.slab_slot;
                 /* The source pool slot is freed after quarantine, unless the destination was
-                 * lent, in which case the unit keeps it (see promote_to). */
+                 * lent, in which case the unit keeps it (see promote_to). Under copyless the
+                 * unit keeps its pool slot for life, so m.pool_slot is -1 and this is a no-op. */
                 if (m.pool_slot >= 0) us.pool_slot = -1;
                 us.tier = Tier::VRAM;
                 us.site = Site::Device;
@@ -2107,6 +2725,21 @@ int Mover::retire(HeatEngine* heat) {
         m.state = Move::State::Published;
     }
 
+    /* Under DMA copies the engine wrote past the L2, which may still hold the bytes the
+     * destination had before. A swap copy is republished above with no wait on the compute
+     * stream, and a Stage, Admit or Deposit has its event cleared, so a reader issued from here
+     * on waits on nothing. One wait on a landed copy's event (RAD_EVENT_ACQUIRE_SYSTEM, already
+     * signalled, so it does not hold the stream) acquires at system scope ahead of every kernel
+     * that reads them, on each compute lane: the second lane is not always ordered behind the
+     * first. */
+    if (mover_dma_ && landed) {
+        /* The moves above are published or settled already: a missing acquire cannot be retried. */
+        if (rad_event_wait(compute_, landed) < 0 ||
+            (lane1_ && *lane1_ && rad_event_wait(*lane1_, landed) < 0))
+            fatal("mover: the acquire after a DMA copy could not be queued (%s); exiting for restart",
+                  rad_dev_last_error());
+    }
+
     /* Quarantine, as a separate pass. Kernels issued in earlier layers may still name the freed
      * slot. Re-recording the move's event on the compute stream is the barrier: when it signals,
      * every launch made before the publish has retired and the slot is safe to write. It must be
@@ -2132,7 +2765,8 @@ int Mover::retire(HeatEngine* heat) {
         /* A Stage record never gets here: it is freed as soon as it lands. */
         ClassPools& cp = pools_[(size_t)unit_[(size_t)m.unit].klass];
         if (m.kind == Move::Kind::Promote) {
-            /* Every promotion keeps its pool slot: pool_slot is -1, nothing to free. */
+            /* Every promotion keeps its pool slot: pool_slot is -1, nothing to free. Under
+             * classic, a budgeted promotion frees its source pool slot after quarantine. */
             if (m.pool_slot >= 0) cp.pool.add_free(m.pool_slot);
         }
         else if (m.kind == Move::Kind::Evict && m.pool_slot >= 0)

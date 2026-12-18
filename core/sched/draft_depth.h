@@ -21,7 +21,7 @@
  * Why this keeps the verify exact. The decision "x_j is drafted" reads Q_1 .. Q_{j-1-lag} and, for
  * `path`, x_1 .. x_{j-1-lag}: draft-side quantities of the chain's ANCESTORS of x_j only, never a
  * target output and never x_j itself. For a row-wise verify any such stopping time is exact (each
- * verified position is exact on its own). For the traversal walk (abi/rad_mtp_traversal.h) the step
+ * verified position is exact on its own). For the traversal walk (abi/rad_spechub.h) the step
  * of its induction at a node v needs v's number of children to be independent of the tokens drawn
  * AT v; the shape of a child's subtree may depend on the child's own token, because the induction
  * hypothesis is applied per child value. Here node v (the prefix x_1 .. x_{j-1}) has a child iff
@@ -54,12 +54,10 @@ enum DraftDepthStat : int32_t {
 struct DraftDepthCfg {
     bool   on      = false;
     int    max     = 0;      /* the deepest chain: rounds 1 .. max (the head's declared depth caps it) */
-    int    max_greedy = 0;   /* deepest chain for greedy (mode 0) rows (0 = same as max) */
     int    min     = 1;      /* rounds that always run */
     int    lag     = 1;      /* rounds the decision trails the chain, 0 or more */
     int    stat    = DRAFT_DEPTH_TOP;
     double stop    = 0.85;   /* the chain goes on while conf >= stop */
-    double stop_greedy = 0.75; /* threshold for greedy rows (mode 0): exact argmax match needs higher conf */
     int    lawless = 3;      /* the depth of a row with no law (a greedy request, a malformed round) */
 
     /* ---- The load-aware rule (--draft-depth-load on), for a step that drafts for `load_from` or
@@ -135,8 +133,7 @@ struct DraftDepthRow {
     int    depth  = 1;       /* rounds decided to run so far (round 1 always does) */
     bool   done   = false;   /* a round was refused: depth is final */
     bool   lawless = false;  /* no law: the fixed fallback depth */
-    bool   greedy  = false;  /* greedy request (mode 0): use stop_greedy threshold */
-    float  s[RAD_MTP_COUPLE_MAX_ROUNDS] = {}; /* each observed round's statistic */
+    float  s[RAD_MTP_COUPLE_MAX_ROUNDS] = {};      /* each observed round's statistic */
     int    rule   = 1;       /* the round the load-aware rule sent the chain to (the late choice may cut it) */
 };
 
@@ -154,31 +151,13 @@ inline double draft_depth_stat(const RadMtpCoupleState& s, int round, int stat) 
     return stat == DRAFT_DEPTH_PATH ? own : top;
 }
 
-/* Like draft_depth_stat, also accepting a greedy row (status 0, mode 0) whose top-8 shortlist
- * law Q was recorded for adaptive depth estimation (verify remains strictly greedy argmax). */
-inline double draft_depth_stat_any(const RadMtpCoupleState& s, int round, int stat) {
-    if ((s.status != 1 && !(s.status == 0 && s.draw.mode == 0)) ||
-        s.round != round || s.count < 1 || s.count > 8)
-        return -1.0;
-    double top = 0.0, own = -1.0;
-    for (int i = 0; i < s.count; ++i) {
-        const double q = s.q[i];
-        if (!(q > 0.0) || q > 1.0) return -1.0;
-        if (q > top) top = q;
-        if (s.ids[i] == s.x) own = q;
-    }
-    return stat == DRAFT_DEPTH_PATH ? own : top;
-}
-
 /* The round whose statistic decides round `j` (>= 2); <= 0 when nothing does (conf = 1). */
 inline int draft_depth_need(const DraftDepthCfg& c, int j) { return j - 1 - (c.lag > 0 ? c.lag : 0); }
 
 /* The start of a step's chain for one row. `lawless`: the row draws nothing (a greedy request). */
-inline void draft_depth_begin(const DraftDepthCfg& c, DraftDepthRow* r, bool lawless,
-                              bool greedy = false) {
+inline void draft_depth_begin(const DraftDepthCfg& c, DraftDepthRow* r, bool lawless) {
     *r = DraftDepthRow{};
     r->lawless = lawless;
-    r->greedy = greedy;
     (void)c;
 }
 
@@ -197,15 +176,14 @@ inline void draft_depth_observe(DraftDepthRow* r, int round, double s) {
 inline bool draft_depth_go(const DraftDepthCfg& c, DraftDepthRow* r, int j) {
     if (r->done || j != r->depth + 1) return false;
     bool go;
-    const int lim = (r->greedy && c.max_greedy > 0) ? c.max_greedy : c.max;
-    if (j > lim) go = false;
+    if (j > c.max) go = false;
     else if (r->lawless) go = j <= (c.lawless > 0 ? c.lawless : 1);
     else if (j <= c.min) go = true;
     else {
         /* conf(need): the row has seen exactly `need` rounds when asked in order with lag >= 0, or
          * more when the caller observed ahead; recompute is not possible, so the caller observes
          * no further than draft_depth_need before asking (the driver does). */
-        go = r->conf >= (r->greedy ? c.stop_greedy : c.stop);
+        go = r->conf >= c.stop;
     }
     if (go) r->depth = j; else r->done = true;
     return go;
@@ -501,7 +479,8 @@ inline void draft_depth_online_chain(const DraftDepthCfg& c, DraftDepthOnline* o
         const double y = verified && accepted >= j ? 1.0 : 0.0;
         for (int t = 0; t < 3; ++t) {
             const int m = j - 2 + t;
-            if (m > n_s || m > 8) continue;                 /* that round's statistic was not kept */
+            /* that round's statistic was not kept */
+            if (m > n_s || m > RAD_MTP_COUPLE_MAX_ROUNDS) continue;
             if (t == 0 && rule_cut ? rule_depth < j : !verified) continue;
             double conf = 1.0;
             for (int i = 0; i < m; ++i) conf *= (double)s[i];
@@ -623,6 +602,42 @@ inline int draft_depth_of(const DraftDepthCfg& c, const double* s, int n) {
         if (!draft_depth_go(c, &r, j)) break;
     }
     return r.depth < 1 ? 1 : r.depth;
+}
+
+/* A coupled block drafter's verify cut for one row under --draft-depth-lawless
+ * (Engine::issue_block_drafter): the block made `mx` drafts in one pass, and the row verifies the
+ * prefix the stop rule keeps -- rounds 1 .. mn always, round r > mn while the product of rounds
+ * 1 .. r - 1's statistic is at least `stop` (draft_depth_of at lag 0). `st` is the row's round-1
+ * state, round r's at st[(r - 1) * pitch].
+ *
+ * A round with no law (draft_depth_stat < 0: a greedy row's every round, or a shortlist the
+ * proposer could not make Q of) ends the walk, and the row verifies max(k, min(lawless, mx)), k the
+ * rounds kept before it (at least mn). For a greedy row the verify emits the target's argmax
+ * whatever the cut. Taking the max keeps a sampled row exact: round r's law is a function of
+ * x_1 .. x_{r-1}, so cutting below r - 1 there would drop x_{r-1} by its own token; keeping r - 1
+ * (or more) decides only x_{r-1}'s children from x_{r-1}'s own path. */
+inline int draft_depth_block_cut(const RadMtpCoupleState* st, int64_t pitch, int mn, int mx,
+                                 int stat, double stop, int lawless) {
+    if (mx < 1) return 0;
+    if (mn > mx) mn = mx;
+    if (mn < 1) mn = 1;
+    const int law = lawless < mx ? lawless : mx;
+    double conf = 1.0;
+    int    k    = mn;
+    for (int r = 1; r <= mx; ++r) {
+        const double q = draft_depth_stat(st[(int64_t)(r - 1) * pitch], r, stat);
+        if (q < 0.0) {
+            const int kept = r - 1 > mn ? r - 1 : mn;   /* == k once r > mn */
+            return kept > law ? kept : law;
+        }
+        if (r <= mn || conf >= stop) {
+            k = r;
+            conf *= q;
+        } else {
+            break;
+        }
+    }
+    return k;
 }
 
 }  /* namespace rad */

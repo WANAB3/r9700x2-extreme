@@ -16,11 +16,18 @@
 
 namespace rad {
 
-/* Bytes the drive has returned through this reader, monotonically. The stall
- * watchdog (aql.cpp) counts this alongside the queues' read indices: a host wait
- * that moves nothing anywhere -- no queue advanced, no read came back -- is the
- * only one that reports a stall. */
+/* Bytes the drive has returned through this reader, monotonically. The stall watchdog (aql.cpp)
+ * counts this alongside an engine's queues' read indices: per-engine buckets keep one model's
+ * file-tier reads from hiding a hung engine, while owner 0 reads the process total. */
+constexpr int kDioOwnerSlots = 64;
 inline std::atomic<uint64_t> dio_progress{0};
+inline std::atomic<uint64_t> dio_progress_owner[kDioOwnerSlots]{};
+
+inline uint64_t dio_progress_for(int owner) {
+    if (owner > 0)
+        return dio_progress_owner[(unsigned)owner % kDioOwnerSlots].load(std::memory_order_relaxed);
+    return dio_progress.load(std::memory_order_relaxed);
+}
 
 enum {
     RAD_DIO_READ   = 1,
@@ -32,6 +39,9 @@ enum {
      * silent buffered fallback makes the weight tier ~3x slower and is invisible in a profile.
      * For tests, which run on whatever /tmp is. */
     RAD_DIO_ALLOW_BUFFERED = 16,
+
+    /* Open directly without O_DIRECT (intentionally using the Linux page cache, no warning). */
+    RAD_DIO_BUFFERED = 32,
 };
 
 class DirectFile {
@@ -43,6 +53,11 @@ public:
 
     /* RAD_OK, or a negative RAD_E_*. `flags` is the RAD_DIO_* set above. */
     int  open(const char* path, int flags);
+    /* Create a new visible named file at `path` (O_CREAT | O_EXCL | O_RDWR, plus O_DIRECT unless
+     * RAD_DIO_BUFFERED is set; falls back to buffered I/O when RAD_DIO_ALLOW_BUFFERED is set and
+     * the filesystem refuses O_DIRECT). On EEXIST, preserves errno == EEXIST and returns RAD_E_IO
+     * without logging an error so callers can retry with a new filename. */
+    int  open_named(const char* path, int flags);
     void close();
 
     bool    is_open() const { return fd_ >= 0; }
@@ -52,7 +67,12 @@ public:
     int64_t size() const;
 
     /* Exact reads and writes: a short transfer is RAD_E_IO, never a partial success, so callers
-     * need no byte-count check. */
+     * need no byte-count check.
+     *
+     * Thread safety: concurrent read_at()/write_at() calls on the same DirectFile are safe ONLY
+     * when every call takes the aligned fast path (off, bytes, and dst/src address are all
+     * multiples of alignment()), where each call issues a stateless pread/pwrite. Misaligned calls
+     * share the unsynchronized internal bounce buffer and are NOT thread-safe. */
     int  read_at(void* dst, int64_t off, int64_t bytes);
     /* An extent rounded out to the alignment, which may end past end of file: the rounding of a
      * range in the file's last, partial block. Reads `bytes` (or to end of file) and succeeds when

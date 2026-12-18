@@ -70,14 +70,19 @@ int         avx_par_force(int threads);
 #define AVX_OP_LIST(X)                                                                            \
     /* ---- elementwise and norms */                                                              \
     X(rmsnorm)              X(rmsnorm_p)            X(rmsnorm_add)          X(hc_enter)           \
-    X(hc_read)              X(hc_write)             X(hc_project)           X(mtp_enter)          \
+    X(hc_read)              X(hc_write)             X(hc_write_read)        X(hc_project)           \
+    X(mtp_enter)                                                                                  \
+    X(hc_cast_route)        X(hc_cast_add)          X(hc_token_gate_eval)   X(hc_token_gate_pid)  \
+    X(hc_token_gate_add)    X(hc_cast_tgate_add)                                                  \
+    X(raon_mhc_route)       X(raon_mhc_agg)         X(raon_mhc_mix)                               \
     X(layernorm)            X(mhc_pre)              X(mhc_post)             X(mhc_contract)       \
     X(kda_update)           X(mhc_pre_partial)      X(mhc_pre_finish)       X(mhc_head)           \
     X(multimax)             X(router_ernie_topk)                                                  \
-    X(vha_postmix)          X(hca_compress)         X(hca_attn)                                   \
+    X(vha_postmix)          X(vha_postmix_partial)  X(vha_postmix_finish)                        \
+    X(hca_compress)         X(hca_attn)                                                           \
     X(dsa_index_store)      X(dsa_token_score)      X(dsa_token_select)     X(mla_attn_sparse)    \
     X(swiglu_clamped)       X(ssd_update)                                                         \
-    X(swiglu_step)                                                                                \
+    X(swiglu_step)          X(swiglu_oss)           X(moe_bias_add)                               \
     X(router_sigmoid_topk)                                                                        \
     X(router_sigmoid_group_topk)                                                                  \
     X(dsa_pool)                                                                                   \
@@ -122,13 +127,17 @@ int         avx_par_force(int threads);
     X(dequant)              X(quant_cols_fp8)       X(had_quant_act_i8g)    X(dequant_w4)         \
     X(rmsnorm_quant_fp8)    X(gated_quant_fp8)      \
     /* ---- gemm and the vocabulary edges */                                                      \
-    X(gemm_nt)              X(gemm_nt_bias)         X(gemm_nt_q)            X(gemm_nt_q_bias)     \
-    X(gemm_nt_q_gated)      X(embed_lookup)         X(embed_lookup_q)       X(logits_gemm)        \
-    X(embed_lookup_planes)                                                                       \
+    X(gemm_nt)              X(gemm_nt_multi)        X(gemm_nt_bias)         X(gemm_nt_q)          \
+    X(gemm_nt_q_bias)       X(gemm_nt_q_gated)      X(embed_lookup)         X(embed_lookup_q)     \
+    X(logits_gemm)          X(embed_lookup_planes)                                                \
     X(lora_shrink)          X(lora_expand)          X(lora_expand_mm)                             \
     /* ---- attention */                                                                          \
-    X(attn_paged)           X(attn_paged_sink)      X(attn_paged_rel)       X(attn_dense)           X(attn_dense_ref) X(attn_cross) X(attn_na3d) X(table_add) X(mix_rows) X(chan_stats) X(kv_store) X(kv_store_streamed) X(kv_resolve)             X(rope)               \
-    X(rope_table)           X(qk_norm_rope)         X(qsa_block_key)        X(attn_local_rel)     \
+    X(attn_paged)           X(attn_paged_sink)       X(attn_paged_rel)      X(attn_dense)          \
+    X(attn_dense_rope)                                                                            \
+    X(attn_dense_ref)       X(attn_cross)            X(attn_na3d)           X(table_add)           \
+    X(mix_rows)             X(chan_stats)            X(kv_store)            X(kv_store_streamed)   \
+    X(kv_resolve)           X(rope)                  X(rmsnorm_kv_store)    X(rope_table)          \
+    X(qk_norm_rope)         X(qsa_block_key)         X(attn_local_rel)       \
     X(qsa_score)            X(qsa_select)           X(qsa_tail_store)       X(qsa_work)           \
     X(sam_attn)             \
     /* ---- mixture of experts */                                                                 \
@@ -140,6 +149,8 @@ int         avx_par_force(int threads);
     X(gdn_conv_prep)        X(gdn_conv_update)      X(gdn_kkt_solve)        X(gdn_chunk_scan)     \
     X(gdn_recurrent_update) X(gdn_conv_recurrent_update)                X(gdn_gated_rmsnorm)  \
     X(gdn_conv_update_tree) X(gdn_recurrent_update_tree) X(gdn_conv_recurrent_update_tree)        \
+    /* ---- Raon Delta Attention (RDA): its recurrence is kda_update's; this is the erase/write V fold */ \
+    X(rda_v_scale)                                                                                       \
     /* ---- collectives */                                                                        \
     X(all_reduce)           X(all_gather)                                                         \
     /* ---- image generation */                                                                   \
@@ -149,8 +160,11 @@ int         avx_par_force(int threads);
     X(d2s_add)              X(s2d_avg_add)          X(to_rgba8)             X(gelu_tanh)          \
     X(scatter_add_rows)     X(attn_prefix_self)     X(kd_input)             X(kd_step)            \
     X(gelu_quick)           X(im2col_nhwc)                                                        \
+    /* ---- the upscalers */                                                                      \
+    X(add_scaled)           X(pixel_unshuffle)      X(pixel_shuffle)        X(conv2d_dw)          \
+    X(attn_swin)            X(attn_xca_map)         X(attn_xca_apply)       X(gate_mix)           \
     /* ---- video generation */                                                                   \
-    X(rms_mod)              X(flow_x0_step)         X(patch_unfold)       \
+    X(rms_mod)              X(rms_mod_had_quant_i8g) X(flow_x0_step)        X(patch_unfold)       \
     X(vtile_gather)         X(vtile_stitch)         X(grid_pos3)            X(vsa_select)         \
     X(attn_vsa)             X(conv3d_ndhwc)         X(group_norm)           X(tconv_dw)           \
     X(resize_bilinear)      X(patch_fold)           X(flow_renoise)         X(flow_res_multistep) \
@@ -171,13 +185,17 @@ int         avx_par_force(int threads);
     X(win_finish)           X(chan_split)           X(interleave2)          X(iota)               \
     X(cu_repeat)            X(snake_aa)             X(int_affine)           X(sub_i32)            \
     X(ras_pick)             X(vq_encode)            X(vq_euclidean)         X(elu)                \
+    X(stop_status)          X(spec_polar)           X(istft_ola)            X(irfft)              \
+    X(kaldi_fbank)          X(gauss_sample)         X(stats_pool)                                 \
     /* ---- sampling, and the drafter's token walk */                                             \
     X(sample_penalties)     X(sample_dry)           X(sample_temp)          X(sample_topk)        \
     X(sample_topp)          X(sample_minp)          X(sample_typical)       X(sample_xtc)         \
-    X(sample_merge_topk)    X(sample_mask)          X(sample_pick)          X(sample_argmax)      \
-    X(sample_ngram_ban)     X(sample_logprobs)      X(dflash_select)        X(dflash_conv)          \
+    X(sample_merge_topk)    X(sample_mask)          X(sample_logit_bias)    X(sample_pick)        \
+    X(sample_argmax)        X(sample_ngram_ban)     X(sample_logprobs)      X(dflash_select)      \
+    X(dflash_conv)                                                                                \
     X(dflash_tree)          X(attn_paged_tree)      X(attn_paged_anchor_window)                   \
-    X(dflash_markov_greedy) X(dflash_markov_greedy_f32)
+    X(dflash_markov_greedy) X(dflash_markov_greedy_f32) \
+    X(attn_kv_sink) X(dfly_sel) X(dsa_query_i8) X(engram_gate) X(engram_gate_ihc_attn) X(engram_ids) X(engram_ids_multi) X(engram_norm) X(gate_mul) X(grid_embed_sf) X(idx_pool_gated) X(idx_pool_gated_fp8) X(idx_pool_gated_i8) X(idx_score) X(ihc_post) X(ihc_pre) X(mla_attn_paged_sink) X(mla_attn_sel_sink) X(mla_expand_gate) X(mla_expand_gate_had_quant_i8g) X(mla_kv_split) X(mla_project_kv) X(rmsnorm_ihc_junction) X(swiglu_clamped_had_quant_i8g)
 
 /* One ISA level's table: one member per op, in AVX_OP_LIST order. A missing definition is a link
  * error from that level's avx_table.cpp object. */

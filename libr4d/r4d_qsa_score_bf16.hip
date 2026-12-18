@@ -76,15 +76,18 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
     const int m0 = (int)blockIdx.y * kQT;
 
     /* The tile walks its queries one sequence at a time (block table row, complete-block count
-     * and block bound are per sequence). Usually one iteration. */
-    for (int m = m0; m < m0 + kQT; ) {
+     * and block bound are per sequence). Usually one iteration. Start at cu[0] when a tile
+     * straddles a non-zero cu[0] so valid rows after cu[0] are not skipped. */
+    if (nseq <= 0) return;
+    const int cu0 = cu[0];
+    for (int m = m0 < cu0 ? cu0 : m0; m < m0 + kQT; ) {
         /* The sequence of query `m`. Exactly one i matches, so the store is deterministic. A query
          * past the batch matches nothing and ends the tile. */
         if (threadIdx.x == 0) sh_seq = -1;
-        lds_barrier();
+        __syncthreads();
         for (int i = (int)threadIdx.x; i < nseq; i += kThreads)
             if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-        lds_barrier();
+        __syncthreads();
         const int seq = sh_seq;
         if (seq < 0) return;
         const int mend = cu[seq + 1] < m0 + kQT ? cu[seq + 1] : m0 + kQT;
@@ -101,7 +104,7 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
         const int b0 = (int)blockIdx.x * (kWaves * kBPW);
         if (nbs <= 0 || b0 >= nbs) {
             m = mend;
-            if (m < m0 + kQT) lds_barrier();
+            if (m < m0 + kQT) __syncthreads();
             continue;
         }
         const int b1 = (b0 + kWaves * kBPW) < nbs ? (b0 + kWaves * kBPW) : nbs;
@@ -208,7 +211,7 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
         }
         m = mend;
         /* The next part resets sh_seq, so all reads of it must be done. */
-        lds_barrier();
+        __syncthreads();
     }
 }
 
@@ -269,9 +272,11 @@ __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
             for (int ks = 0; ks < kMxKS; ++ks) qf[h][ks] = fragP(qp + h * kMxKS * 16 + ks * 16);
     }
 
+    if (nseq <= 0) return;
     const int mlim = m0 + kMxQ < M ? m0 + kMxQ : M;
     const int row = m0 + col;
-    for (int m = m0; m < mlim; ) {
+    const int cu0 = cu[0];
+    for (int m = m0 < cu0 ? cu0 : m0; m < mlim; ) {
         /* The sequence of query `m`: exactly one entry of `cu` brackets it. */
         int seq = -1;
         for (int i0 = 0; i0 < nseq; i0 += kWave) {

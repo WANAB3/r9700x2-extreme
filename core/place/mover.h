@@ -270,11 +270,7 @@ public:
      * skipped (residency_iface.h). */
     void publish(rad_weight w, void* ptr) { begin_transfer(w, ptr, nullptr); }
     void begin_transfer(rad_weight w, void* ptr, RadEvent ready);
-    void settle(rad_weight w) {
-        if ((size_t)w >= slot_.size()) return;
-        slot_[w].ready = nullptr;
-        ++epoch_;
-    }
+    void settle(rad_weight w);
 
 private:
     void note(rad_weight w) {
@@ -287,6 +283,8 @@ private:
     uint64_t                epoch_ = 1;
     std::vector<rad_weight> changed_;
     std::vector<uint8_t>    noted_;
+    std::vector<std::vector<rad_weight>> aliases_;
+    std::vector<int64_t>                 alias_off_;
 };
 
 /* ------------------------------------------------------------------ configuration */
@@ -323,6 +321,11 @@ struct MoverConfig {
      * that sizes the turnover itself gets what it set. */
     bool turnover_adaptive = false;
     int  turnover_floor = RAD_PLACE_SHADOW_SLOTS;
+
+    /* Copyless-resident experts: every movable expert keeps a host copy (a pool slot) for life,
+     * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
+     * planner charges both the slab and the host copy. Off by default (classic overflow pool). */
+    bool copyless_residents = false;
 
     /* The container, for the file tier. Empty means no file tier; a unit planned there is then
      * an error. */
@@ -459,8 +462,31 @@ public:
     int init(const Program& prog, const Plan& plan, const MoverConfig& cfg, Pools* budget = nullptr);
 
     /* The compute stream this rank issues on. Transfers are ordered against it and the
-     * quarantine barrier is recorded on it; without one the mover refuses to move. */
-    int bind_compute_stream(RadStream s);
+     * quarantine barrier is recorded on it; without one the mover refuses to move. When `device`
+     * has a prefetch DMA queue (rad_xp_supported), the mover shares the compute stream and sends
+     * stage and swap copies to the DMA engine, eliminating the idle second compute queue. */
+    int bind_compute_stream(RadStream s, int device = -1);
+    /* The compute context's second lane, by address, since the context makes it on first use.
+     * When DMA copies are active, the system-scope acquire after a landed copy goes on it too. */
+    void bind_lane1(RadStream const* lane1) { lane1_ = lane1; }
+    /* When DMA copies are active: sends any queued copies and makes the compute stream wait for
+     * every DMA copy in flight, so a sync of the compute stream after this covers them. A no-op
+     * otherwise. Every drain before memory leaves the card calls it first. */
+    int drain_dma();
+    /* Drops unissued queued copies, drains any DMA or stream copy already in flight, and forgets
+     * the compute stream before its owner destroys it. An error means a copy may still be in
+     * flight: the caller must not free memory it could reach. */
+    int detach_compute();
+    /* Whether copies go to the DMA engine (bound device supports a prefetch DMA queue). */
+    bool dma_active() const { return mover_dma_; }
+    /* Whether transfer_stream() is currently sharing the compute stream. */
+    bool shares_compute_stream() const { return mover_shared_; }
+
+    /* One-time fill of every resident movable unit's host copy from its slab slot, run after the
+     * load phase has written the slabs and the compute stream is bound. Makes the resident's later
+     * demotion a copyless drop (drop) instead of a D2H: all movable experts are one category, each
+     * with a pool slot; residency is just whether they also hold a slab slot. */
+    int seed_host_copies();
 
     /* The mover's stream, to be shared by any subsystem moving bytes off the critical path. Each
      * HIP stream costs a hardware queue, and on RDNA4 a fourth one is expensive: on two R9700s
@@ -470,8 +496,13 @@ public:
      *
      * Null before init() and on a rank with nothing to move; the caller then uses its own stream.
      * The run phase issues here too, so a sharer's large copy delays transfers the compute stream
-     * waits on; gate the two rather than add a queue. */
-    RadStream transfer_stream() const { return mover_; }
+     * waits on; gate the two rather than add a queue.
+     *
+     * Under the DMA mover this is `stage_stream_` (adopted from the mover's initial stream rather
+     * than creating a fourth hardware queue) so the bulk staging paths (`stage_units`,
+     * `stage_file_units`, `stage_layer_unit`) keep overlapping compute while swaps and prefetches
+     * stay on the DMA ring. */
+    RadStream transfer_stream() const { return stage_stream_ ? stage_stream_ : mover_; }
 
     ResidencyTable* residency() { return &res_; }
     /* For Tier::Mapped weights, which live in the container mapping the load phase holds: the
@@ -593,11 +624,13 @@ public:
     /* retire() then balance() for an idle rank, so a loan made while idle is filled before the
      * next request. Call only while the rank thread is parked. */
     int idle_tick(HeatEngine* heat);
-    int retire_completed(HeatEngine* heat) { return retire(heat); }
     /* The swaps the heat engine proposed this step (all classes), once a step before they are
      * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as a
      * running mean over about kTurnMean steps. */
     void swap_demand(int64_t proposed);
+    /* Re-invalidate every range written by async mover copies since the last quiet drain, so a
+     * concurrent dev_page_promote() that snapshotted gen mid-copy sees the post-drain write. */
+    void flush_invalidations();
     /* The turnover slots kept free now, summed over the slab classes: turnover_slots(), or under
      * MoverConfig::turnover_adaptive what the demand asks for. */
     int64_t turnover_now() const {
@@ -708,6 +741,18 @@ public:
      * would ever read it again. Called once, at the stager's bring-up. */
     void  cover_file_units(const std::vector<int32_t>& more);
 
+    /* ---- dense layers staged into the two-slot slab ring: LayerStager (core/place/stager.h) --
+     *
+     * Reserves `sc.n_stage` fixed slab slots out of `cp.slab` for exclusive LayerStager use so
+     * dynamic placement can never hand them out to another unit, then copies a dense
+     * Site::DeviceStaged unit from HostPinned, HostPageable, or Tier::SSD into the reserved ring
+     * slot (`slab_slot` modulo `layer_stage_slots.size()`) behind `after`, records `done`, and
+     * publishes settled. `republish(unit)` restores the unit's home address (pool_dev, pageable_,
+     * or null for SSD) without Move::Kind::Release quarantine polling. */
+    int   reserve_layer_stage(int32_t klass);
+    int   stage_layer_unit(int32_t unit, int64_t slab_slot, RadEvent after, RadEvent done);
+    void  republish(int32_t unit);
+
     /* A snapshot by value: the counters are atomics read while the rank thread writes them. */
     MoverStats stats() const { return stats_.snapshot(); }
     std::string report() const;
@@ -779,6 +824,8 @@ private:
         int64_t  n_donated = 0;        /* units in lent slots that gave their host copy away
                                         * (Mover::donor_slot); at most n_turn of them */
         std::vector<char*>   flex_ptr;
+        /* Fixed slab slots reserved exclusively for LayerStager (never in `slab`'s free list). */
+        std::vector<int64_t> layer_stage_slots;
         /* One slab segment per lender that carved slots for this class. `need[i]` is the loan,
          * in the lender's measure, that covers the segment's i-th slot; ascending. */
         struct Lent { int lender = 0; int seg = -1; int64_t first = 0; std::vector<int64_t> need; };
@@ -810,17 +857,34 @@ private:
 
     RadStream mover_ = nullptr;
     RadStream compute_ = nullptr;
+    /* Dedicated bulk staging stream under the DMA mover so prefill/file staging overlaps compute
+     * instead of serializing on compute_. Null when DMA mode is off or RADIANCE_NO_STAGER_STREAM=1. */
+    RadStream stage_stream_ = nullptr;
+    bool      mover_shared_ = false;   /* mover_ is compute_ (DMA mover shares compute stream) */
+    /* Copies out of pinned host memory and swap copies go to the card's prefetch DMA queue
+     * (dma_copy), which waits for the compute stream via a ride, overlapping compute without a
+     * second compute queue parked on an unmet barrier. */
+    bool      mover_dma_ = false;
+    int       device_ = -1;
+    RadEvent  wb_ = nullptr;           /* recorded at system scope: writes the L2 back for the engine */
+    RadStream const* lane1_ = nullptr; /* the compute context's second lane, null until it has one */
+    int  dma_copy(const RadCopySeg* segs, const int32_t* recs, int n);
+    int  dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* words);
+    int  dma_wait_on_stream();
     RadEvent  gate_ = nullptr;          /* recorded on compute, waited on by the mover stream */
     std::vector<RadCopySeg> stage_segs_;   /* stage_units' list, kept so a layer allocates nothing */
     struct StagePick { const char* src; int32_t u; int64_t bytes, need; char* dst; };
     std::vector<StagePick>  stage_picks_;  /* the units stage_units may take, in pool order */
     int       gate_dispatch_ = -1;
 
-    /* A dispatch's swap copies (demotions, promotions, migrations) go to the card's DMA engine as
-     * one list (flush_moves), sent at the end of balance() and before anything reads their
-     * events. Each move's event is recorded after the list. */
+    /* A dispatch's swap copies (demotions, promotions, migrations) go to the card's DMA engine
+     * (flush_moves), sent at the end of balance() and before anything reads their events: as one
+     * list per move completing the move's event itself on the DMA queue (dma_batch), or on a
+     * backend without a DMA queue as one list with each move's event recorded after it. */
     std::vector<RadCopySeg> move_segs_;
     std::vector<int32_t>    move_recs_;
+    std::vector<std::pair<const void*, int64_t>> pending_inv_;
+    void note_write(const void* dst, int64_t bytes);
     void queue_move_copy(void* dst, const void* src, int64_t bytes, int rec);
     int  flush_moves();
     std::vector<ClassPools> pools_;
@@ -880,11 +944,31 @@ private:
         char*   dst = nullptr;
         bool    hot = false;
         bool    deposit = false;
+        int32_t relaid = -1;
+        int32_t plane = -1;
     };
-    std::vector<FileExt>    fext_;
+    struct RelayoutJob {
+        rad_weight wi = 0;
+        char*   dst = nullptr;
+        int64_t stored_bytes = 0;
+        int64_t raw_bytes = 0;
+        int32_t n_sel = 0;
+        bool    hot = false;
+        bool    deposit = false;
+        bool    touched = false;
+        int32_t done_planes = 0;
+        int64_t plane_bytes[RAD_ENC_MAX_PLANES] = {0};
+        int64_t buf_off[RAD_ENC_MAX_PLANES] = {0};
+        int64_t done_bytes[RAD_ENC_MAX_PLANES] = {0};
+        const uint8_t* win_ptr[RAD_ENC_MAX_PLANES] = {nullptr};
+        std::vector<uint8_t> buf;
+    };
+    std::vector<FileExt>     fext_;
+    std::vector<RelayoutJob> frel_;
     std::vector<int64_t>    fat_;          /* the staged units' buffer offsets */
     std::vector<char*>      fbase_;        /* the hot-cache units' slot bases */
     std::vector<int32_t>    frec_;         /* move records whose copies this read issues */
+    std::vector<uint8_t>    fraw_;         /* reusable scratch buffer for relayout_weight() */
     /* The file tier's cache cycle. `file_ok_`: by unit, the file stager reads it back when it is
      * on the file tier (cover_file_units). `layer_file_`: by plan layer, the bytes of its units
      * that are on the file tier or in the hot VRAM cache (which hands them back to the file tier
@@ -918,10 +1002,11 @@ private:
 
     int  retire(HeatEngine* heat);
     int  record_gate();
-    void republish(int32_t unit);
     void* reserve(const char* what, int64_t bytes, int kind);
     int  free_move_record() const;
+    int  relayout_weight(rad_weight wi, const uint8_t* const* planes, void* out) const;
     int  start_stage(int32_t unit, int64_t slab_slot);
+    int  resolve_stage_source(int32_t unit, const void** src_out);
     void release_slot(int32_t unit);
     bool unit_in_flight(int32_t unit) const;
     /* Whether stage_units would copy `unit`: pooled, with no slab slot and no copy in flight. */

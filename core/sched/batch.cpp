@@ -107,8 +107,10 @@ void BatchBuilder::carve(Set& s, char* h) {
         *ph = ::rad::carve<int32_t>(h, oh, n);
         *pd = ::rad::carve<int32_t>(d, od, n);
     };
-    /* Small sequence-sized arrays first so decode and draft passes can upload only [0, small_end)
-     * plus the live slices of the token-sized arrays instead of the full max_tok prefix (~240 KiB). */
+    /* The step's tokens, then k_ahead_chunks steps of the following prompt (RadBatch::n_ahead). */
+    pair(&s.h_tok,    &s.d_tok,    (1 + k_ahead_chunks) * T);
+    pair(&s.h_pos,    &s.d_pos,    T);
+    pair(&s.h_parent, &s.d_parent, T);
     pair(&s.h_cu,     &s.d_cu,     S + 1);
     pair(&s.h_sid,    &s.d_sid,    S);
     pair(&s.h_q,      &s.d_q,      S);
@@ -117,6 +119,7 @@ void BatchBuilder::carve(Set& s, char* h) {
     pair(&s.h_cktok,  &s.d_cktok,  S);
     pair(&s.h_ckslot, &s.d_ckslot, S);
     pair(&s.h_ckcu,   &s.d_ckcu,   4);
+    pair(&s.h_out,    &s.d_out,    O);
     pair(&s.h_dout,   &s.d_dout,   S);
     pair(&s.h_rows,   &s.d_rows,   4 * S);
     pair(&s.h_first,  &s.d_first,  S * (int64_t)s.groups.size());
@@ -128,24 +131,9 @@ void BatchBuilder::carve(Set& s, char* h) {
     s.d_grp = ::rad::carve<AdvGroup>(d, od, (int64_t)s.groups.size());
     for (size_t gi = 0; gi < s.groups.size(); ++gi) {
         Group& g = s.groups[gi];
+        pair(&g.h_slot, &g.d_slot, T);
         pair(&g.h_used, &g.d_used, S);
         pair(&g.h_sidx, &g.d_sidx, S * g.sidx_pitch);
-    }
-    /* Each sequence's words for the plugin, carved only when the program declared a bound. */
-    pair(&s.h_pw,    &s.d_pw,    pw_cap_ ? S * pw_cap_ : 0);
-    pair(&s.h_pwcu,  &s.d_pwcu,  pw_cap_ ? S + 1 : 0);
-    s.small_end = od;
-
-    /* Token-sized arrays: on small decode/MTP steps only their live [0, n_tok) / [0, n_out) slices
-     * are uploaded as ranges; large steps upload the full prefix [0, bt_base). */
-    /* The step's tokens, then k_ahead_chunks steps of the following prompt (RadBatch::n_ahead). */
-    pair(&s.h_tok,    &s.d_tok,    (1 + k_ahead_chunks) * T);
-    pair(&s.h_pos,    &s.d_pos,    T);
-    pair(&s.h_parent, &s.d_parent, T);
-    pair(&s.h_out,    &s.d_out,    O);
-    for (size_t gi = 0; gi < s.groups.size(); ++gi) {
-        Group& g = s.groups[gi];
-        pair(&g.h_slot, &g.d_slot, T);
     }
     /* Rotary planes and encoder-row targets, only for a program with an encoder; nothing else
      * moves a rotary position off the token index. */
@@ -156,6 +144,13 @@ void BatchBuilder::carve(Set& s, char* h) {
     /* Each row's adapter slot, carved only when the engine serves adapters, so an engine without
      * them lays the slab out as if the array did not exist. */
     pair(&s.h_lora,  &s.d_lora,  lora_on_ ? T : 0);
+    /* Each sequence's words for the plugin, carved only when the program declared a bound. */
+    pair(&s.h_pw,    &s.d_pw,    pw_cap_ ? S * pw_cap_ : 0);
+    pair(&s.h_pwcu,  &s.d_pwcu,  pw_cap_ ? S + 1 : 0);
+    static_assert(sizeof(AdvCvecInit) % sizeof(int32_t) == 0, "AdvCvecInit must be int32-aligned");
+    pair(&s.h_cvec_init, &s.d_cvec_init,
+         proj_on_handle_ != RAD_NULL_HANDLE
+             ? S * (int64_t)(sizeof(AdvCvecInit) / sizeof(int32_t)) : 0);
     /* Host-only (derived metadata is copied into the planned arena), but carved on both sides to
      * keep device offsets equal to host offsets. */
     {
@@ -233,8 +228,7 @@ int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
      * one build. */
     int64_t worst_pay = 0;
     for (const Group& g : s.groups) worst_pay += max_seqs_ * g.max_blocks * (int64_t)sizeof(int32_t);
-    const int64_t sparse_t_ranges = 4 + (int64_t)s.groups.size();
-    const int64_t worst_ranges = worst_pay / k_range_max + max_seqs_ * (int64_t)s.groups.size() + sparse_t_ranges + 1;
+    const int64_t worst_ranges = worst_pay / k_range_max + max_seqs_ * (int64_t)s.groups.size() + 1;
     ranges_.reserve((size_t)worst_ranges);
     ring_.bytes = kRingBuilds * (s.host_bytes + worst_ranges * (int64_t)sizeof(RadCopyRange) + k_carve_align);
     ring_.host = static_cast<char*>(rad_dev_alloc(ring_.bytes, RAD_MEM_HOST_PINNED));
@@ -429,6 +423,7 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
     /* ------------------------------------------------------------ derived buffers */
     derived_.clear();
     derived_bytes_ = 0;
+    proj_on_handle_ = RAD_NULL_HANDLE;
     for (size_t bi = 1; bi < prog.buffers.size(); ++bi) {
         BufferInfo& b = prog.buffers[bi];
         if (b.decl.kind != RAD_BUF_DERIVED) continue;
@@ -465,6 +460,8 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
         d.capacity = n;
         d.buf = &b;
         d.off = derived_bytes_;
+        if (std::strcmp(d.name, "projection_on_rows") == 0 && proj_on_handle_ == RAD_NULL_HANDLE)
+            proj_on_handle_ = d.handle;
 
         /* `conv_state_index` reads a rolling window, and conv groups may differ in depth, so the
          * buffer names its group; 0 means the only conv group. With several conv groups and no
@@ -703,16 +700,23 @@ void BatchBuilder::fini() {
 }
 
 /* ------------------------------------------------------------------ derivations */
-int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
+int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
+                                  int32_t ckpt_cut) {
     if (derived_.empty()) return RAD_OK;
 
     DeriveInput in;
     in.plan = &plan;
     in.cu_seqlens = s.h_cu;
     in.positions = s.h_pos;
+    in.out_ids = s.h_out;
+    in.rope_pos = mm_on_ ? s.h_rope : nullptr;
     in.n_tok = plan.n_tok;
     in.n_seq = (int64_t)plan.e.size();
+    in.n_out = n_out;
     in.state_chunk = geo_.state_chunk;
+    in.ckpt_cut = ckpt_cut;
+    in.cvec_cast = cvec_cast_;
+    in.step = step;
 
     /* derived_ is sorted by (derivation, group), so an entry matching the previous one on both
      * reuses its result. Different groups never share. */
@@ -744,6 +748,10 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
             last_fn = d.fn_index;
             last_grp = d.conv_grp;
             last = &d;
+        }
+
+        if (!std::strcmp(d.name, "prefill_tail") || !std::strcmp(d.name, "prefill_tail_anchors")) {
+            if (d.produced <= 1) continue;  /* empty/full decision is host-only */
         }
 
         /* Copy into every rank's arena on that rank's stream; each rank has its own slot. */
@@ -1056,8 +1064,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     /* The span: fixed prefix, payload and range list, each at its bound (one range per row or
      * state group plus one per k_range_max of payload). Only what the build uses is held once
      * known. */
-    const int64_t sparse_t_ranges = 4 + (int64_t)s.groups.size();
-    const int64_t max_ranges = pay_need / k_range_max + n_seq * (int64_t)s.groups.size() + sparse_t_ranges + 1;
+    const int64_t max_ranges = pay_need / k_range_max + n_seq * (int64_t)s.groups.size() + 1;
     int64_t off = 0;
     const int64_t need = align_up(s.bt_base + align_up(pay_need, 16) +
                                   max_ranges * (int64_t)sizeof(RadCopyRange), k_carve_align);
@@ -1111,36 +1118,30 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
          * plugin carries it; token_at() reaches earlier draft rounds through `draft`. DFlash2
          * passes use 0. */
         const int64_t shift = plan.tok_shift;
-        if (e.tree_toks && e.tree_pos && e.tree_par) {
-            for (int32_t j = 0; j < e.n_tokens; ++j) {
-                s.h_tok[k + j] = e.tree_toks[j];
-                s.h_pos[k + j] = e.tree_pos[j];
-                if (plan.spec_is_tree) s.h_parent[k + j] = e.tree_par[j];
-            }
-        } else {
-            for (int32_t j = 0; j < e.n_tokens; ++j) {
-                s.h_tok[k + j] = token_at(e, (int64_t)e.ctx_len + j + shift);
-                s.h_pos[k + j] = e.ctx_len + j;
-            }
-            /* A tree verify (RadBatch::spec_parent): a row with a tree proposal (`draft_parent`)
-             * is staged with its parents (-1 for root, 0..j-1 for drafts) and rotated at depth;
-             * a plain chain proposal (`draft_parent == nullptr`) keeps -2 so QSA sparse steps
-             * above qsa_exact_to run as ordinary causal chains. */
-            if (plan.spec_is_tree) {
-                for (int32_t j = 0; j < e.n_tokens; ++j) s.h_parent[k + j] = -2;
-                if (e.draft_parent && e.produces_token && !e.is_prefill && e.n_spec > 0 &&
-                    e.n_spec < e.n_tokens && e.n_spec <= RAD_SCHED_MAX_SPEC) {
-                    const int32_t a0 = e.n_tokens - 1 - e.n_spec;   /* the anchor's row */
-                    int32_t dep[1 + RAD_SCHED_MAX_SPEC];
-                    dep[0] = 0;
-                    s.h_parent[k + a0] = -1;
-                    for (int32_t j = 1; j <= e.n_spec; ++j) {
-                        int32_t p = e.draft_parent[j - 1];
-                        if (p < 0 || p >= j) p = j - 1;
-                        dep[j] = dep[p] + 1;
-                        s.h_parent[k + a0 + j] = a0 + p;
-                        s.h_pos[k + a0 + j] = e.ctx_len + a0 + dep[j];
-                    }
+        for (int32_t j = 0; j < e.n_tokens; ++j) {
+            s.h_tok[k + j] = token_at(e, (int64_t)e.ctx_len + j + shift);
+            s.h_pos[k + j] = e.ctx_len + j;
+        }
+        /* A tree verify (RadBatch::spec_parent): every verify block of a tree step is staged as
+         * a tree, a chain proposal (prompt lookup) as the tree whose node j hangs off j - 1, so
+         * the card's acceptance and the host's agree on every row. Node j stores its K and V at
+         * its row's position (the slots below are unchanged) and rotates at the anchor + its
+         * depth. A parent is named by its row within the sequence's rows (from cu_seqlens), the
+         * index an attention kernel has. A card row is restaged by ADV_TRUNK from its StepSlot. */
+        if (plan.spec_is_tree) {
+            for (int32_t j = 0; j < e.n_tokens; ++j) s.h_parent[k + j] = -2;
+            if (e.produces_token && !e.is_prefill && e.n_spec > 0 &&
+                e.n_spec < e.n_tokens && e.n_spec <= RAD_SCHED_MAX_SPEC) {
+                const int32_t a0 = e.n_tokens - 1 - e.n_spec;   /* the anchor's row */
+                int32_t dep[1 + RAD_SCHED_MAX_SPEC];
+                dep[0] = 0;
+                s.h_parent[k + a0] = -1;
+                for (int32_t j = 1; j <= e.n_spec; ++j) {
+                    int32_t p = e.draft_parent ? e.draft_parent[j - 1] : j - 1;
+                    if (p < 0 || p >= j) p = j - 1;
+                    dep[j] = dep[p] + 1;
+                    s.h_parent[k + a0 + j] = a0 + p;
+                    s.h_pos[k + a0 + j] = e.ctx_len + a0 + dep[j];
                 }
             }
         }
@@ -1153,7 +1154,16 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         }
         /* The same rows derive.cpp's projection_on_rows sets (RadBatch::control_vector):
          * bit 0 is pass 1 (row 0), bit 1 is pass 2 (row 1, stacked second slot). */
-        if (e.req && e.req->sp.use_control_vector && e.n_tokens > 0) {
+        if (cvec_cast_ && cvec_cast_->enabled) {
+            if (cvec_cast_entry_active(e, *cvec_cast_)) cvec_rows |= 1;
+            if (s.h_cvec_init) {
+                AdvCvecInit* ci = reinterpret_cast<AdvCvecInit*>(s.h_cvec_init);
+                if (plan.draft_pass == 0 && !e.dev && e.produces_token)
+                    cvec_fill_init(e, *cvec_cast_, &ci[i]);
+                else
+                    ci[i] = AdvCvecInit{};
+            }
+        } else if (e.req && e.req->sp.use_control_vector && e.n_tokens > 0) {
             cvec_rows |= 1;
             if (e.req->cvec_on2) cvec_rows |= 2;
         }
@@ -1259,9 +1269,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
          * (StepEntry::hidden_row), consecutive from it. Otherwise a `produces_token` entry gives
          * 1 + n_spec rows (every drafted position needs a distribution), and a mid-prefill chunk
          * gives none. */
-        if (e.tree_carry) {
-            for (int32_t j = 0; j < e.n_tokens; ++j) s.h_out[n_out++] = e.tree_carry[j];
-        } else if (e.hidden_row >= 0) {
+        if (e.hidden_row >= 0) {
             const int32_t nr = e.hidden_n > 0 ? e.hidden_n : e.n_tokens;
             for (int32_t j = 0; j < nr; ++j) s.h_out[n_out++] = e.hidden_row + j;
         } else if (e.produces_token) {
@@ -1365,25 +1373,6 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         RAD_ERR("step batch: build_groups -> %s", rad_strerror(st));
         return fail(st, bad_seq, "kv group staging failed");
     }
-    /* Compact decode/draft upload: when no multimodal/LoRA/lookahead arrays are active and live
-     * token counts are small, copy only [0, s.small_end) as prefix and push the live slices of the
-     * token-sized arrays as ranges instead of transferring the full ~240 KiB max_tok slab tail. */
-    const bool compact_upload = !mm_on_ && !bidi_on_ && !lora_on_ && n_ahead == 0 &&
-                                n_tok <= 256 && n_out <= 256 && s.small_end < s.bt_base;
-    if (compact_upload) {
-        auto push_live = [&](const int32_t* hptr, int64_t count) {
-            if (count <= 0 || !hptr) return;
-            const int64_t boff = reinterpret_cast<const char*>(hptr) - (ring_.host + off);
-            ranges_.push_back(RadCopyRange{ boff, boff, count * (int64_t)sizeof(int32_t) });
-        };
-        push_live(s.h_tok,    n_tok);
-        push_live(s.h_pos,    n_tok);
-        push_live(s.h_parent, n_tok);
-        push_live(s.h_out,    n_out);
-        for (const Group& g : s.groups) push_live(g.h_slot, n_tok);
-    }
-    const int64_t upload_prefix = compact_upload ? s.small_end : s.bt_base;
-
     const int64_t rng_at = s.bt_base + align_up(pay_words_ * (int64_t)sizeof(int32_t), 16);
     const int n_rng = (int)ranges_.size();
     if (n_rng > max_ranges) {
@@ -1400,16 +1389,27 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      *
      * Below bt_base the device slab mirrors the host span byte for byte (carve() aligns offsets,
      * not pointers), so a step's whole staging crosses in one transfer, with changed block-table
-     * entries (and on compact decode/draft steps, the live token-array slices) as ranges in the
-     * same dispatch.
+     * entries as ranges in the same dispatch. Copying per array would move fewer bytes, but a
+     * decode step has about 2 KB live across dozens of arrays, where per-transfer dispatch cost
+     * dominates; the unused tail costs a few microseconds of DMA. Since everything crosses every
+     * step, `num_accepted` needs no gate.
      *
      * The copy stays on the compute stream. A separate staging stream is slower at every
      * concurrency: the copy must wait on an event for the step that last read the slab, adding
      * cross-stream round-trips, while on the compute stream it issues in line. Do not move it. */
+    auto drain_staged_ranks = [&](size_t upto) {
+        int sync_err = RAD_OK;
+        for (size_t i = 0; i < upto; ++i) {
+            const int st = rad_stream_sync(ranks_[i].stream);
+            if (st < 0 && sync_err == RAD_OK) sync_err = st;
+        }
+        if (sync_err < 0) fatal("step staging failed without proven completion");
+    };
     for (size_t r = 0; r < ranks_.size(); ++r) {
-        const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, upload_prefix, rng, n_rng,
+        const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, s.bt_base, rng, n_rng,
                                                ranks_[r].stream);
         if (st < 0) {
+            if (r > 0) drain_staged_ranks(r);
             forget_tables();
             RAD_ERR("step batch: rank %zu's upload -> %s", r, rad_strerror(st));
             return fail(st, 0, "step slab upload failed");
@@ -1417,7 +1417,8 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     }
 
     /* Derivations read the host staging: after the fills, before the event. */
-    if (const int st = run_derivations(plan, s); st < 0) {
+    if (const int st = run_derivations(plan, s, step, n_out, ck_cut); st < 0) {
+        drain_staged_ranks(ranks_.size());
         RAD_ERR("step batch: run_derivations -> %s", rad_strerror(st));
         return fail(st, 0, "step derivations failed");
     }
@@ -1567,6 +1568,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         if (const int st = rad_event_record(ev_[(size_t)ev][r], ranks_[r].stream); st < 0) {
             RAD_ERR("step batch: could not record rank %zu's staging event", r);
             ev_free_.push_back(ev);
+            drain_staged_ranks(ranks_.size());
             return fail(st, 0, "staging event record failed");
         }
     }
@@ -1621,6 +1623,14 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
     if (mm_on_) {
         a.rope_off   = off(s.d_rope);
         a.rope_pitch = (int32_t)last_n_tok_;
+    }
+    if (cvec_cast_ && cvec_cast_->enabled) {
+        if (s.d_cvec_init) a.cvec_init_off = off(s.d_cvec_init);
+        if (proj_on_handle_ != RAD_NULL_HANDLE && ranks_[(size_t)rank].prog &&
+            (size_t)proj_on_handle_ < ranks_[(size_t)rank].prog->buffers.size()) {
+            a.proj_on = static_cast<int32_t*>(
+                ranks_[(size_t)rank].prog->buffers[proj_on_handle_].ptr);
+        }
     }
     return a;
 }

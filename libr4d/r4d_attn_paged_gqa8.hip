@@ -149,7 +149,7 @@ static int g8_prefill_launch(const R4DArgs* a, hipStream_t s) {
 
 // ---- decode ------------------------------------------------------------------------------------
 // The h256/gqa6 split law (r4d_decode_splits).
-extern "C" long GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(const R4DArgs* a) {
+static long g8_decode_scratch_bytes(const R4DArgs* a) {
     return r4d_decode_scratch(a, r4d_decode_splits(a, G8_D_TILE), G8_D_OPT);
 }
 
@@ -269,336 +269,6 @@ static int g8_usel_emit(const R4DArgs* a, RadStream stream) {
 }
 #endif
 
-#if G8_BLOCK_SIZE == 4 && R4D_ATTN_H256 && R4D_ATTN_GQA == 12
-/* High-occupancy, 100% bit-identical fused-GHQ sparse prefill kernel for QSA (q_len=1, splits=1,
- * head_dim=256, gqa=12, bs=4, bf16 KV, GQ=3 rotated int8).
- * - Packs W consecutive query rows as W independent waves in one WG (L0/L1 KV sharing across
- *   adjacent queries with 53-73% page overlap; zero key reordering -> 0 ULP diff).
- * - Stages V in 4 chunks of 64 dims (3 KiB LDS/wave instead of 12 KiB/wave) overlapped with PV
- *   WMMAs, eliminating cross-wave s_barrier inside the tile loop.
- * - Fuses the splits==1 splitkv_combine_vec_gq (GQ=3) epilogue via LDS union, eliminating
- *   51.1 MB/layer scratch round-trip and combine kernel launch. */
-template <int W, int GQA, int BS, int KPF>
-__device__ __forceinline__
-void r4d_attn_sparse_prefill_ghq_body(const R4DArgs& a, const R4DGateQuant& gq) {
-    constexpr int HEAD_DIM = 256, TILE = 16, NKS = 16, ROWB = 512, NB = 4, VSTR = 24;
-    constexpr int W_EPI = (W >= 2) ? 2 : 1;
-    typedef DT16<1> D;
-    typedef D::frag frag16;
-    constexpr float PSHIFT = D::SHIFT;
-    constexpr float PGROW  = D::GROW;
-
-    __shared__ union {
-        uint16_t sV[W][2][32 * VSTR];
-        uint16_t sEpi[W_EPI][GQA * HEAD_DIM];
-    } smem;
-
-    const int tid  = threadIdx.x;
-    const int lane = tid & 31;
-    const int w    = tid >> 5;
-    const int c    = lane & 15;
-    const int h    = lane >> 4;
-    const int vg   = lane >> 3;
-    const int vj   = lane & 7;
-
-    const int seq = (int)blockIdx.x * W + w;
-    const int kvh = (int)blockIdx.y;
-    const int kvc = (a.kv_rep > 1) ? (kvh / a.kv_rep) : kvh;
-    const bool in_seq = (seq < a.num_seqs);
-    const int ctx = in_seq ? a.seqused_k[seq] : 0;
-    const bool live_seq = in_seq && (ctx > 0);
-
-    float m_ref = -3.0e38f;
-    float l_i   = 0.0f;
-    v8f acc[NKS];
-    #pragma unroll
-    for (int t = 0; t < NKS; ++t) acc[t] = (v8f){0,0,0,0,0,0,0,0};
-
-    if (live_seq) {
-        const int ntl = r4d_attn_tiles(ctx, TILE);
-        const int qi = c / GQA, hi = c - qi * GQA;
-        const int qhead = kvh * GQA + hi;
-        const int* __restrict__ bt = a.block_table + (size_t)seq * a.max_blocks;
-        const float kdesc = a.k_descale
-                          ? a.k_descale[seq * (a.kv_rep > 1 ? a.kv_heads / a.kv_rep : a.kv_heads) + kvc]
-                          : 1.0f;
-        const float mul = a.scale * kdesc * 1.44269504089f;
-
-        frag16 qf[NKS];
-        {
-            const uint16_t* qp = (const uint16_t*)a.q + ((size_t)seq * a.q_heads + qhead) * HEAD_DIM;
-            #pragma unroll
-            for (int t = 0; t < NKS; ++t) {
-                const uint2 l0 = *(const uint2*)(qp + 16 * t + 8 * h);
-                const uint2 h0 = *(const uint2*)(qp + 16 * t + 8 * h + 4);
-                qf[t] = D::mk(make_uint2(r4d_qcvt<D, 1, 1>(l0.x, mul),
-                                         r4d_qcvt<D, 1, 1>(l0.y, mul)),
-                              make_uint2(r4d_qcvt<D, 1, 1>(h0.x, mul),
-                                         r4d_qcvt<D, 1, 1>(h0.y, mul)));
-            }
-        }
-
-        const int klimit = ctx - 1;
-        float off = PSHIFT + 3.0e38f;
-        const int lastb = (ctx - 1) / BS;
-        auto load_bt = [&](int t0, int* out) {
-            if (t0 + NB - 1 > lastb) {
-                #pragma unroll
-                for (int i = 0; i < NB; ++i) out[i] = bt[min(t0 + i, lastb)];
-            } else {
-                #pragma unroll
-                for (int i = 0; i < NB; ++i) out[i] = bt[t0 + i];
-            }
-        };
-        auto loadV_chunk = [&](int ch, int k0, const int* blks, uint4 out[2]) {
-            const int d0 = ch * 32 + vg * 8;
-            #pragma unroll
-            for (int kg = 0; kg < 2; ++kg) {
-                const int kk = min(k0 + kg * 8 + vj, ctx - 1);
-                const int kb = blks[(kk - k0) >> 2];
-                const size_t o = (size_t)kb * a.kv_block_stride
-                               + (size_t)kvc * a.kv_head_stride
-                               + (size_t)(kk & 3) * ROWB + HEAD_DIM + d0;
-                out[kg] = __builtin_bit_cast(
-                    uint4, load_tr_b128((const uint16_t*)a.kv + o));
-            }
-        };
-
-        int blk[NB];
-        load_bt(0, blk);
-
-        for (int ti = 0; ti < ntl; ++ti) {
-            const int k0 = ti * TILE;
-            int blkn[NB];
-            if (ti + 1 < ntl) load_bt((ti + 1) * NB, blkn);
-
-            const int kk_k = min(k0 + c, ctx - 1);
-            const int kb_k = blk[(kk_k - k0) >> 2];
-            const uint16_t* grow = (const uint16_t*)a.kv
-                                 + (size_t)kb_k * a.kv_block_stride
-                                 + (size_t)kvc * a.kv_head_stride
-                                 + (size_t)(kk_k & 3) * ROWB;
-
-            v8f s = (v8f){0,0,0,0,0,0,0,0};
-            if constexpr (KPF == 16) {
-                uint4 kraw[NKS];
-                #pragma unroll
-                for (int t = 0; t < NKS; ++t)
-                    kraw[t] = *(const uint4*)(grow + 16 * t + 8 * h);
-                #pragma unroll
-                for (int g = 0; g < NKS; g += 2) {
-                    frag16 kb[2];
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        const uint4 u = kraw[g + j];
-                        kb[j] = D::mk(make_uint2(D::from_bf16w(u.x), D::from_bf16w(u.y)),
-                                      make_uint2(D::from_bf16w(u.z), D::from_bf16w(u.w)));
-                    }
-                    sched_barrier();
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) s = D::wmma(kb[j], qf[g + j], s);
-                }
-            } else {
-                uint4 kraw_cur[KPF];
-                #pragma unroll
-                for (int j = 0; j < KPF; ++j)
-                    kraw_cur[j] = *(const uint4*)(grow + 16 * j + 8 * h);
-                #pragma unroll
-                for (int g = 0; g < NKS; g += KPF) {
-                    uint4 kraw_nxt[KPF];
-                    const int gn = (g + KPF < NKS) ? (g + KPF) : g;
-                    #pragma unroll
-                    for (int j = 0; j < KPF; ++j)
-                        kraw_nxt[j] = *(const uint4*)(grow + 16 * (gn + j) + 8 * h);
-                    frag16 kb[KPF];
-                    #pragma unroll
-                    for (int j = 0; j < KPF; ++j) {
-                        const uint4 u = kraw_cur[j];
-                        kb[j] = D::mk(make_uint2(D::from_bf16w(u.x), D::from_bf16w(u.y)),
-                                      make_uint2(D::from_bf16w(u.z), D::from_bf16w(u.w)));
-                    }
-                    sched_barrier();
-                    #pragma unroll
-                    for (int j = 0; j < KPF; ++j) s = D::wmma(kb[j], qf[g + j], s);
-                    #pragma unroll
-                    for (int j = 0; j < KPF; ++j) kraw_cur[j] = kraw_nxt[j];
-                }
-            }
-
-            // Issue first 32-dim V chunk load concurrently with softmax + rescale.
-            uint4 vv[2];
-            loadV_chunk(0, k0, blk, vv);
-
-            float sc[8];
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) sc[e] = s[e];
-
-            const int kbase = k0 + 8 * h;
-            if (wave_any(kbase + 7 > klimit)) {
-                #pragma unroll
-                for (int e = 0; e < 8; ++e)
-                    sc[e] = (kbase + e <= klimit) ? sc[e] : -INFINITY;
-            }
-            float smax = sc[0];
-            #pragma unroll
-            for (int e = 1; e < 8; ++e) smax = fmaxf(smax, sc[e]);
-
-            if (wave_any(smax > m_ref + PGROW)) {
-                const float rmax  = fmaxf(smax, swap16(smax));
-                const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
-                const float alpha = ex2(m_ref - mnew);
-                #pragma unroll
-                for (int dt = 0; dt < NKS; ++dt)
-                    #pragma unroll
-                    for (int e = 0; e < 8; ++e) acc[dt][e] *= alpha;
-                l_i *= alpha;
-                m_ref = mnew;
-                off   = PSHIFT - mnew;
-            }
-
-            uint32_t pw[4];
-            {
-                float pf[8];
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) pf[e] = ex2(sc[e] + off);
-                #pragma unroll
-                for (int e = 0; e < 8; e += 2) pw[e >> 1] = D::pk(pf[e], pf[e + 1]);
-                const v2hf one = {(__fp16)1.0f, (__fp16)1.0f};
-                #pragma unroll
-                for (int e = 0; e < 4; ++e)
-                    l_i = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf, pw[e]), one, l_i, false);
-            }
-            const frag16 p16 = D::mk(make_uint2(pw[0], pw[1]), make_uint2(pw[2], pw[3]));
-
-            #pragma unroll
-            for (int ch = 0; ch < 8; ++ch) {
-                uint16_t* const sv_cur = smem.sV[w][ch & 1];
-                #pragma unroll
-                for (int kg = 0; kg < 2; ++kg) {
-                    const uint4 v = vv[kg];
-                    uint16_t* dst = &sv_cur[(vg * 8 + vj) * VSTR + kg * 8];
-                    *(uint2*)(dst)     = make_uint2(D::from_bf16w(v.x), D::from_bf16w(v.y));
-                    *(uint2*)(dst + 4) = make_uint2(D::from_bf16w(v.z), D::from_bf16w(v.w));
-                }
-                if (ch + 1 < 8) loadV_chunk(ch + 1, k0, blk, vv);
-                asm volatile("s_wait_dscnt 0x0" ::: "memory");
-
-                const uint16_t* vbase = &sv_cur[c * VSTR + 8 * h];
-                frag16 vb[2];
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const uint4 u = *(const uint4*)(vbase + j * 16 * VSTR);
-                    vb[j] = D::mk(make_uint2(u.x, u.y), make_uint2(u.z, u.w));
-                }
-                sched_barrier();
-                #pragma unroll
-                for (int j = 0; j < 2; ++j)
-                    acc[ch * 2 + j] = D::wmma(vb[j], p16, acc[ch * 2 + j]);
-            }
-
-            #pragma unroll
-            for (int i = 0; i < NB; ++i) blk[i] = blkn[i];
-        }
-    }
-
-    // Fused splits==1 splitkv_combine_vec_gq (GQ=3) epilogue over LDS union.
-    auto emit_epi = [&]() {
-        if (!in_seq) return;
-        const int es = w % W_EPI;
-        uint16_t* const se = smem.sEpi[es];
-        const float lrow = live_seq ? (l_i + swap16_fi(l_i)) : 0.0f;
-        if (live_seq && c < GQA) {
-            const float inv = (lrow > 0.0f) ? (1.0f / lrow) : 0.0f;
-            uint16_t* dst_h = se + c * HEAD_DIM + 8 * h;
-            #pragma unroll
-            for (int dt = 0; dt < NKS; ++dt) {
-                uint32_t tw[4];
-                #pragma unroll
-                for (int e = 0; e < 8; e += 2)
-                    tw[e >> 1] = DT16<1>::pk(acc[dt][e] * inv, acc[dt][e + 1] * inv);
-                *(uint4*)(dst_h + dt * 16) = make_uint4(tw[0], tw[1], tw[2], tw[3]);
-            }
-        }
-        asm volatile("s_wait_dscnt 0x0" ::: "memory");
-
-        constexpr int DPL = HEAD_DIM / 32;   // 8
-        constexpr int LPG = kGqGroup / DPL;  // 16
-        for (int hi = 0; hi < GQA; ++hi) {
-            const int job = seq * a.q_heads + kvh * GQA + hi;
-            uint16_t ob[DPL];
-            if (!live_seq) {
-                #pragma unroll
-                for (int j = 0; j < DPL; ++j) ob[j] = 0;
-            } else {
-                const float mm = __builtin_bit_cast(
-                    float, __builtin_amdgcn_ds_bpermute(hi << 2, __builtin_bit_cast(int, m_ref)));
-                const float ll = __builtin_bit_cast(
-                    float, __builtin_amdgcn_ds_bpermute(hi << 2, __builtin_bit_cast(int, lrow)));
-                const float w_s = (mm <= -3.0e38f) ? 0.0f : 1.0f;
-                const float wl  = w_s * ll;
-                union { uint4 u4; __fp16 h[DPL]; } r;
-                r.u4 = *(const uint4*)(se + hi * HEAD_DIM + lane * DPL);
-                #pragma unroll
-                for (int j = 0; j < DPL; ++j) {
-                    const float of_j = wl > 0.0f ? fmaf(wl, (float)r.h[j], 0.0f) / wl : 0.0f;
-                    ob[j] = f32_to_bf16(of_j);
-                }
-            }
-            const uint16_t* gp = gq.g + (size_t)job * gq.g_ld + lane * DPL;
-            union { uint4 u4; uint16_t w[DPL]; } gi, o_;
-            gi.u4 = *(const uint4*)gp;
-            float v[DPL];
-            #pragma unroll
-            for (int j = 0; j < DPL; ++j) {
-                o_.w[j] = r4d_gq_gate(gi.w[j], ob[j]);
-                v[j] = bf16_to_f32(o_.w[j]);
-            }
-            *(uint4*)((uint16_t*)a.out + (size_t)job * HEAD_DIM + lane * DPL) = o_.u4;
-            r4d_fwht_part<DPL, LPG>(v, lane);
-            float m = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < DPL; ++j) m = fmaxf(m, fabsf(v[j]));
-            m = fmaxf(m, r4d_xor_lane<8>(m));
-            m = fmaxf(m, r4d_xor_lane<4>(m));
-            m = fmaxf(m, r4d_xor_lane<2>(m));
-            m = fmaxf(m, r4d_xor_lane<1>(m));
-            const float sc  = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
-            const float inv_s = 1.0f / sc;
-            if ((lane % LPG) == 0) gq.s[(size_t)job * gq.s_ld + (lane * DPL) / kGqGroup] = sc;
-            uint32_t pk0 = q8_pack4<true>(v[0], v[1], v[2], v[3], inv_s);
-            uint32_t pk1 = q8_pack4<true>(v[4], v[5], v[6], v[7], inv_s);
-            *(uint2*)(gq.q + (size_t)job * gq.q_ld + lane * DPL) = make_uint2(pk0, pk1);
-        }
-    };
-
-    if constexpr (W == 1) {
-        emit_epi();
-    } else if constexpr (W <= W_EPI) {
-        lds_barrier();
-        emit_epi();
-    } else {
-        lds_barrier();
-        if (w < W_EPI) emit_epi();
-        lds_barrier();
-        if (w >= W_EPI) emit_epi();
-    }
-}
-
-template <int W, int GQA, int BS, int KPF>
-__global__ __launch_bounds__(W * 32)
-void r4d_attn_sparse_prefill_ghq_kernel(const R4DArgs a, const R4DGateQuant gq) {
-    r4d_attn_sparse_prefill_ghq_body<W, GQA, BS, KPF>(a, gq);
-}
-
-template <int W, int GQA, int BS, int KPF>
-__global__ __launch_bounds__(W * 32)
-void r4dchain_attn_sparse_prefill_ghq(const R4DArgs a, const R4DGateQuant gq) {
-    r4d_chain_wait_vec();
-    r4d_attn_sparse_prefill_ghq_body<W, GQA, BS, KPF>(a, gq);
-    r4d_chain_done();
-}
-#endif
-
 template <int HEAD_DIM, int KVP, int XOPT = 0>
 /* Two dispatches: the attention kernel and the split-KV combine. R4DArgs is passed by value (184
  * bytes) like any other kernel argument. Non-null `gq` adds the output gate and quantiser to the
@@ -634,37 +304,18 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     }
 #endif
 
-#if G8_BLOCK_SIZE == 4 && R4D_ATTN_H256 && R4D_ATTN_GQA == 12
-    if constexpr (HEAD_DIM == 256 && KVP == 1 && XOPT == 0) {
-        static const int qsa_fast = [] {
-            const char* e = std::getenv("RADIANCE_QSA_FAST");
-            return (!e || e[0] != '0') ? 1 : 0;
-        }();
-        if (qsa_fast && !usel && splits == 1 && a->q_len == 1 && a->num_seqs >= 32 &&
-            !a->cu_q && !a->spec_parent && !a->v_descale && !a->window &&
-            gq && gq->i8 && gq->rot) {
-#define G8_QSA_E(K_)                                                                           \
-            emit_rc = R4D_EMIT(stream, (K_<1, G8_GQA, G8_BLOCK_SIZE, 1>),                      \
-                               dim3(a->num_seqs, a->kv_heads, 1),                              \
-                               dim3(32), 0, *a, *gq)
-            if (a->chain) G8_QSA_E(r4dchain_attn_sparse_prefill_ghq);
-            else          G8_QSA_E(r4d_attn_sparse_prefill_ghq_kernel);
-#undef G8_QSA_E
-            if (emit_rc != RAD_OK) return -5;
-            CHK8();
-            return 0;
-        }
-    }
-#endif
-
-    /* `a->chain`: the chained forms (r4d_chain.h) of the attention kernel and of the merge,
-     * including the gated merge under R4D_ATTN_GQ_CHAIN=1. */
+    /* `chain`: the chained forms (r4d_chain.h) of the attention kernel and of the merge, including
+     * the gated merge under R4D_ATTN_GQ_CHAIN=1. The two-rank gated row
+     * (attn_decode_ghq_h256_gqa12_i8) also carries the sparse prefill's launches of up to max_tok
+     * rows, so it chains at decode heights only (r4d_chain_rows_ok); the four-rank gqa6 rows and
+     * the rows without a gate chain wherever they are asked to. */
+    const bool chain = a->chain && (!gq || G8_GQA != 12 || r4d_chain_rows_ok(r4d_q_total(*a)));
 #define G8_LAUNCH_K(K_, NW, OPT_)                                                              \
     emit_rc = R4D_EMIT(stream, (K_<NW, G8_D_TILE, HEAD_DIM, G8_GQA, G8_BLOCK_SIZE, KVP,        \
                                    G8_D_OPT | OPT_ | XOPT>),                                   \
                        dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, *a, splits)
 #define G8_LAUNCH(NW, OPT_)                                                                    \
-    do { if (a->chain) G8_LAUNCH_K(r4dchain_attn_decode, NW, OPT_);                            \
+    do { if (chain) G8_LAUNCH_K(r4dchain_attn_decode, NW, OPT_);                            \
          else          G8_LAUNCH_K(r4d_attn_decode_kernel, NW, OPT_); } while (0)
     /* One-wave workgroups stage V as codes (O_V8): same conversion count, half the LDS. The int8
      * cache stages V widened (the kernel drops O_V8 under it). */
@@ -672,9 +323,6 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     else if (nw == 1) G8_LAUNCH(1, O_V8);
     else if (nw == 2) G8_LAUNCH(2, 0);
     else if (nw == 3) G8_LAUNCH(3, 0);
-#if G8_MAX_DECODE_ROWS > 128
-    else if (nw > 8)  G8_LAUNCH(12, 0);
-#endif
 #if G8_MAX_DECODE_ROWS > 64
     /* Five to eight waves take eight; a wave past the last query row computes a copy of it and
      * stores nothing. */
@@ -693,11 +341,11 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     // segment count fits a wave, else the general LDS-tree form. Both give identical bytes.
     const int jobs3 = r4d_q_total(*a) * a->q_heads;
     if (gq) {
-        /* GQ 3: rotated int8 codes, GQ 2: int8 codes, GQ 1: E4M3; see R4DGateQuant. `a->chain`
+        /* GQ 3: rotated int8 codes, GQ 2: int8 codes, GQ 1: E4M3; see R4DGateQuant. `chain`
          * (the gated rows chain only under R4D_ATTN_GQ_CHAIN=1, r4d_rows.cpp): the chained forms
          * over the same bodies. */
 #define G8_GQ_VEC(PF, GQV)                                                                     \
-        (a->chain                                                                              \
+        (chain                                                                                 \
          ? R4D_EMIT(stream,                                                                    \
                     (r4dchain_attn_splitkv_combine_vec_gq<HEAD_DIM, 4, PF, G8_D_JPB, 0, GQV, ROT>), \
                     dim3((jobs3 + G8_D_JPB - 1) / G8_D_JPB), dim3(32 * G8_D_JPB), 0, *a, splits, \
@@ -707,7 +355,7 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                     dim3((jobs3 + G8_D_JPB - 1) / G8_D_JPB), dim3(32 * G8_D_JPB), 0, *a, splits, \
                     G8_D_TILE, *gq))
 #define G8_GQ_GEN(PF, GQV)                                                                     \
-        (a->chain                                                                              \
+        (chain                                                                                 \
          ? R4D_EMIT(stream, (r4dchain_attn_splitkv_combine_gq<HEAD_DIM, 4, PF, 0, GQV, ROT>),   \
                     dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE, \
                     *gq)                                                                       \
@@ -868,7 +516,7 @@ static int64_t g8_decode_scratch(const RadArgs* a, int head_dim, long long row =
             for (long long n = 1; n <= max_seqs; ++n) {
                 r.q_len    = (int)q;
                 r.num_seqs = (int)n;
-                int64_t need = GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(&r);
+                int64_t need = g8_decode_scratch_bytes(&r);
 #if G8_USEL
                 /* The bf16 cache's rows (row 0) may take the prefill form, whose scratch lies
                  * behind the partials. */
@@ -883,9 +531,9 @@ static int64_t g8_decode_scratch(const RadArgs* a, int head_dim, long long row =
     r.splits = sp;
 #if G8_USEL
     if (row == 0 && head_dim == 256)
-        return g8_usel_need(&r, GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(&r));
+        return g8_usel_need(&r, g8_decode_scratch_bytes(&r));
 #endif
-    return GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(&r);
+    return g8_decode_scratch_bytes(&r);
 }
 
 #if R4D_ATTN_H256
@@ -905,7 +553,7 @@ static int g8_decode_common(const RadArgs* a, R4DArgs* r, int head_dim, long lon
     const int rc = fill_paged_row(a, r, head_dim, row > 0 ? row : 2LL * head_dim);
     if (rc != RAD_OK) return rc;
     r->splits = sp;
-    int64_t need = GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(r);
+    int64_t need = g8_decode_scratch_bytes(r);
 #if G8_USEL
     if (row == 0 && head_dim == 256) need = g8_usel_need(r, need);
 #endif
@@ -993,34 +641,6 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _bf16)(const RadArgs* a,
     if (gc != RAD_OK) return gc;
     return g8_decode_launch<256, 1>(&r, stream, &gq);
 }
-#if defined(G8_TREE) && G8_TREE
-static int g8_tree_operand(const RadArgs* a, R4DArgs* r, int opd_idx) {
-    const RadTensor* tp = a->n_t > opd_idx ? r4d_opt(a, opd_idx) : nullptr;
-    if (!tp || !tp->data) return R4D_NO(RAD_E_INVAL);
-    if (tp->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
-    if (r4d_numel(tp) < r4d_q_total(*r)) return R4D_NO(RAD_E_SHAPE);
-    if (r->causal != 1 || r->causal_seq) return R4D_NO(RAD_E_UNSUPPORTED);
-    r->spec_parent = (const int*)tp->data;
-    return RAD_OK;
-}
-extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_h256_gqa, _bf16)(const RadArgs* a, RadStream stream) {
-    R4DArgs r;
-    int rc = g8_decode_common(a, &r, 256);
-    if (rc == RAD_OK) rc = g8_tree_operand(a, &r, 8);
-    if (rc != RAD_OK) return rc;
-    return g8_decode_launch<256, 1, O_TREE>(&r, stream);
-}
-extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_ghq_h256_gqa, _bf16)(const RadArgs* a, RadStream stream) {
-    R4DArgs r;
-    int rc = g8_decode_common(a, &r, 256);
-    if (rc == RAD_OK) rc = g8_tree_operand(a, &r, 11);
-    if (rc != RAD_OK) return rc;
-    R4DGateQuant gq{};
-    const int gc = g8_gate_quant_args(a, r, &gq, true);
-    if (gc != RAD_OK) return gc;
-    return g8_decode_launch<256, 1, O_TREE>(&r, stream, &gq);
-}
-#endif
 #endif
 #if R4D_ATTN_H128
 extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _bf16)(const RadArgs* a, RadStream s) {
@@ -1105,25 +725,6 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _##TAG)(const RadArgs* a
     return g8_decode_launch<256, 0, (XOPT)>(&r, stream, &gq);                                  \
 }
 G8_I8_ENTRIES(i8, 516, O_KVI8)
-#if defined(G8_TREE) && G8_TREE
-extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_h256_gqa, _i8)(const RadArgs* a, RadStream stream) {
-    R4DArgs r;
-    int rc = g8_decode_common(a, &r, 256, 516);
-    if (rc == RAD_OK) rc = g8_tree_operand(a, &r, 8);
-    if (rc != RAD_OK) return rc;
-    return g8_decode_launch<256, 0, O_KVI8 | O_TREE>(&r, stream);
-}
-extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_ghq_h256_gqa, _i8)(const RadArgs* a, RadStream stream) {
-    R4DArgs r;
-    int rc = g8_decode_common(a, &r, 256, 516);
-    if (rc == RAD_OK) rc = g8_tree_operand(a, &r, 11);
-    if (rc != RAD_OK) return rc;
-    R4DGateQuant gq{};
-    const int gc = g8_gate_quant_args(a, r, &gq, true);
-    if (gc != RAD_OK) return gc;
-    return g8_decode_launch<256, 0, O_KVI8 | O_TREE>(&r, stream, &gq);
-}
-#endif
 /* The rotated int4 and int6 caches (kv-cache-dtype i4r, i6r): a token's row 256 + 4 = 260 bytes and
  * 384 + 4 = 388. Only at the 4-token page, Qwen3.8-Flash-Next's (gqa 6 at four ranks, 12 at one or
  * two). */

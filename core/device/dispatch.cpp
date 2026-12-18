@@ -7,6 +7,7 @@
  * with ROCm headers and no /dev/kfd); the chosen backend is logged at Info.
  */
 #include "device.h"
+#include "aql.h"
 #include "directio.h"
 #include "../rad_internal.h"
 
@@ -304,6 +305,12 @@ static int vmem_owner_of(const VMem* v) {
 
 int64_t rad_dev_vmem_committed(void) { return g_vmem_committed.load(std::memory_order_relaxed); }
 
+void rad_dev_flush_stamps(void) {
+    /* Stamping (RADIANCE_AQL_STAMP) is the AQL backend's debug instrument; the other backend
+     * never fills a row, and the stamp state for an unstamped run is an empty no-op. */
+    aql::stamps_at_exit();
+}
+
 /* Both checks: a backend may have the entries on a driver with no virtual memory manager
  * (granularity 0). Checking only the pointers would reserve a range that can never be backed. */
 bool    VMem::supported()   { return dev()->vmem_reserve != nullptr && VMem::granularity() > 0; }
@@ -346,6 +353,30 @@ void VMem::rekey(VMem* from, VMem* to) {
     const int owner = it->second;
     g_vmem_owner.erase(it);
     if (to) g_vmem_owner[to] = owner;
+}
+
+void VMem::move_from(VMem& o) noexcept {
+    std::lock_guard<std::mutex> lk(g_page_mu);
+    base_ = o.base_;
+    size_ = o.size_;
+    committed_ = o.committed_;
+    ext_ = std::move(o.ext_);
+    device_ = o.device_;
+    copy_ = std::move(o.copy_);
+    parked_ = std::move(o.parked_);
+    discarded_ = o.discarded_;
+    auto it = g_vmem_owner.find(&o);
+    if (it != g_vmem_owner.end()) {
+        const int owner = it->second;
+        g_vmem_owner.erase(it);
+        g_vmem_owner[this] = owner;
+    }
+    o.base_ = nullptr;
+    o.size_ = o.committed_ = 0;
+    o.ext_.clear();
+    o.copy_ = HostCopy{};
+    o.parked_.clear();
+    o.discarded_ = false;
 }
 
 void VMem::release() {
@@ -518,6 +549,7 @@ void VMem::add_extent(int64_t off, int64_t bytes) {
     owner_add(vmem_owner_of(this), device_, bytes);
     committed_ += bytes;
     g_vmem_committed.fetch_add(bytes, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_page_mu);
     /* Insert in order, then merge touching neighbours, so is_committed() stays a short scan
      * although pools grow one granule at a time. */
     size_t i = 0;
@@ -551,11 +583,17 @@ int64_t VMem::page_out(RadStream s, bool discard) {
     if (const int rc = copy_.alloc(total); rc < 0) return rc;
     int64_t at = 0;
     for (const auto& e : ext_) {
-        if (const int rc = rad_memcpy_async((char*)copy_.host + at, (char*)base_ + e.first, e.second, s); rc < 0)
+        if (const int rc = rad_memcpy_async((char*)copy_.host + at, (char*)base_ + e.first, e.second, s); rc < 0) {
+            if (at > 0 && rad_stream_sync(s) < 0)
+                fatal("vmem: page-out copy stream did not drain; refusing to free its host buffer");
+            copy_.release();
             return rc;
+        }
         at += e.second;
     }
-    if (const int rc = rad_stream_sync(s); rc < 0) return rc;
+    if (const int rc = rad_stream_sync(s); rc < 0)
+        fatal("vmem: page-out copy stream did not drain (%s); refusing to free its host buffer",
+              rad_strerror(rc));
     parked_ = ext_;
     for (const auto& e : parked_)
         if (const int rc = decommit(e.first, e.second); rc < 0) return rc;
@@ -609,26 +647,37 @@ int dev_settle_maps() {
 
 int VMem::page_in(RadStream s) {
     if (parked_.empty()) return RAD_OK;
+    auto rollback = [&]() {
+        const auto cur = ext_;
+        for (const auto& e : cur) (void)decommit(e.first, e.second);
+        if (!discarded_ && copy_.on_disk) copy_.drop_host();
+    };
     MapBatch maps;
     if (discarded_) {
         for (const auto& e : parked_)
-            if (const int rc = commit(e.first, e.second); rc < 0) return rc;
-        if (const int rc = maps.end(); rc < 0) return rc;
+            if (const int rc = commit(e.first, e.second); rc < 0) { rollback(); return rc; }
+        if (const int rc = maps.end(); rc < 0) { rollback(); return rc; }
         parked_.clear();
         discarded_ = false;
         return RAD_OK;
     }
     if (const int rc = copy_.load(); rc < 0) return rc;
     for (const auto& e : parked_)
-        if (const int rc = commit(e.first, e.second); rc < 0) return rc;
-    if (const int rc = maps.end(); rc < 0) return rc;
+        if (const int rc = commit(e.first, e.second); rc < 0) { rollback(); return rc; }
+    if (const int rc = maps.end(); rc < 0) { rollback(); return rc; }
     int64_t at = 0;
     for (const auto& e : parked_) {
-        if (const int rc = rad_memcpy_async((char*)base_ + e.first, (char*)copy_.host + at, e.second, s); rc < 0)
+        if (const int rc = rad_memcpy_async((char*)base_ + e.first, (char*)copy_.host + at, e.second, s); rc < 0) {
+            if (at > 0 && rad_stream_sync(s) < 0)
+                fatal("vmem: page-in copy stream did not drain; refusing to unmap active targets");
+            rollback();
             return rc;
+        }
         at += e.second;
     }
-    if (const int rc = rad_stream_sync(s); rc < 0) return rc;
+    if (const int rc = rad_stream_sync(s); rc < 0)
+        fatal("vmem: page-in copy stream did not drain (%s); refusing to unmap active targets",
+              rad_strerror(rc));
     parked_.clear();
     copy_.release();
     return RAD_OK;
@@ -746,6 +795,7 @@ void VMem::drop_extent(int64_t off, int64_t bytes) {
     owner_add(vmem_owner_of(this), device_, -bytes);
     committed_ -= bytes;
     g_vmem_committed.fetch_sub(bytes, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_page_mu);
     for (size_t i = 0; i < ext_.size(); ++i) {
         const int64_t es = ext_[i].first, ee = es + ext_[i].second;
         if (off < es || off + bytes > ee) continue;
@@ -825,12 +875,13 @@ void* rad_dev_alloc(int64_t bytes, int kind) {
 }
 void  rad_dev_free(void* p, int kind) {
     const int64_t bytes = rad::ledger_drop(p);
-    if (!(p && kind == RAD_MEM_DEVICE && rad::page_free(p))) dev()->free(p, kind);
-    /* Kernel libraries drop state they keep for addresses in the freed range (rad_plugin_freed). */
+    /* Run rad_plugin_freed hooks BEFORE returning the device VA to the allocator, so another
+     * thread cannot reuse `p` and populate fresh plugin state before our eviction hook runs. */
     if (p && bytes > 0 && kind == RAD_MEM_DEVICE) {
         std::shared_lock<std::shared_mutex> lk(rad::g_free_hooks_mu);
         for (const auto& h : rad::g_free_hooks) h.first(p, bytes);
     }
+    if (!(p && kind == RAD_MEM_DEVICE && rad::page_free(p))) dev()->free(p, kind);
 }
 void* rad_dev_host_ptr(void* p)                   { return dev()->host_ptr(p); }
 void* rad_dev_device_ptr(void* p)                 { return dev()->device_ptr(p); }
@@ -943,6 +994,11 @@ int  rad_event_dma(RadEvent e, RadStream s, uint32_t** w) {
     rad::device_set_error("rad_event_dma: the device backend has no DMA queue to complete an event");
     return RAD_E_UNSUPPORTED;
 }
+int  rad_event_dma_complete(RadEvent e, RadStream s) {
+    if (const auto f = dev()->event_dma_complete) return f(e, s);
+    rad::device_set_error("rad_event_dma_complete: the device backend has no DMA queue");
+    return RAD_E_UNSUPPORTED;
+}
 int  rad_event_wait(RadStream s, RadEvent e)      { return dev()->event_wait(s, e); }
 int  rad_event_query(RadEvent e)                  { return dev()->event_query(e); }
 int  rad_event_sync(RadEvent e) {
@@ -951,19 +1007,15 @@ int  rad_event_sync(RadEvent e) {
 }
 void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
 
-/* The VRAM the runtime keeps as queue scratch / first-use runtime reserve on `p`'s card.
- * step_advance no longer uses a private-segment local array (0 B private segment across all gfx12
- * kernels), so runtime growth on R9700 is ~105 MiB total (including budgeted step staging).
- * 3 MiB a CU (the R9700 reports 32), 96 MiB, keeps ~124 MiB peak free VRAM on card 0 while
- * reclaiming +64 MiB/card (+128 MiB across TP=2) for resident experts. */
+/* The VRAM the runtime keeps as queue scratch on `p`'s card once kernels with a private segment
+ * (spill, or a local array: step_advance's) have been dispatched: the runtime hands a queue
+ * scratch memory at the first such dispatch, and the card showed +114 MiB after the first
+ * speculative step and kept it, 150 MiB with a larger segment. Left out of the budget, it is
+ * taken from the margin: serving ran with 27-65 MiB of a card free. 5 MiB a CU (the R9700 reports
+ * 32), 160 MiB, over the measured. */
 extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
     if (!p || p->is_host_backend || p->unified) return 0;
-    if (const char* e = std::getenv("RADIANCE_SCRATCH_RESERVE_MIB"); e && *e) {
-        char* end = nullptr;
-        const long long mib = std::strtoll(e, &end, 10);
-        if (end != e && mib >= 0 && mib <= 4096) return (int64_t)mib * 1024LL * 1024LL;
-    }
-    return (int64_t)p->n_cu * (3LL * 1024 * 1024);
+    return (int64_t)p->n_cu * (5LL * 1024 * 1024);
 }
 
 /* Whether launches chain, by engine: rad_dev_chain_infer on a thread of an engine (EngineScope)
@@ -1024,6 +1076,24 @@ int rad_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spit
 }
 int rad_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
     return dev()->memset_async(dst, value, bytes, s);
+}
+int rad_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                            int64_t spitch, int src_dtype, int64_t n, int64_t height,
+                            RadStream s) {
+    if (dst_dtype == src_dtype) {
+        const int64_t w = rad_dtype_bytes((uint32_t)src_dtype, n);
+        if (w <= 0 && n > 0) {
+            rad::device_set_error("rad_memcpy_2d_cvt_async: dtype %d has no element size",
+                                  src_dtype);
+            return RAD_E_INVAL;
+        }
+        return rad_memcpy_2d_async(dst, dpitch, src, spitch, w, height, s);
+    }
+    if (const auto f = dev()->memcpy_2d_cvt_async)
+        return f(dst, dpitch, dst_dtype, src, spitch, src_dtype, n, height, s);
+    rad::device_set_error("rad_memcpy_2d_cvt_async: the %s backend does not convert on a copy",
+                          dev()->name);
+    return RAD_E_UNSUPPORTED;
 }
 int rad_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                             const RadCopyRange* ranges, int n, RadStream s) {

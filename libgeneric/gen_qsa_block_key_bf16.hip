@@ -79,7 +79,7 @@ __device__ __forceinline__ void qsa_block_key_body(QSA_BLOCK_KEY_PARAMS) {
     float ss = t < n ? acc * acc : 0.0f;
     ss = gen_wave_sum32(ss);
     if ((t & 31) == 0) red[t >> 5] = ss;
-    gen_lds_barrier();
+    __syncthreads();
     float sum = 0.0f;
     const int nw = (blockDim.x + 31) / 32;
     for (int i = 0; i < nw; ++i) sum += red[i];
@@ -88,7 +88,7 @@ __device__ __forceinline__ void qsa_block_key_body(QSA_BLOCK_KEY_PARAMS) {
     /* f32 through the norm and rotation, rounded once at the store, matching
      * r4d_qk_norm_rope_gate for the model's own K. */
     if (t < n) sh[t] = acc * inv * (wadd + w[t]);
-    gen_lds_barrier();
+    __syncthreads();
 
     if (t >= n) return;
     float res = sh[t];

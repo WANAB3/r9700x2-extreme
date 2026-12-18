@@ -2,8 +2,8 @@
 #include "arch_fakes.h"
 #include "plugin_loader.h"
 
-#include "../arch/common/rad_block_ernie_dsa.h"
-#include "../arch/common/rad_block_ernie_hca.h"
+#include "../arch/ernie55/rad_block_ernie_dsa.h"
+#include "../arch/ernie55/rad_block_ernie_hca.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -157,13 +157,13 @@ TEST(ernie_hca_declares_yarn_caches_grouped_wo_and_raw_used) {
         CHECK_EQ(m->src_index[0], (int)i * 1024);
     }
 
-    /* o_mix_act holds 8 * max_tok rows of 4096 i8 codes for per-group wo_a. */
+    /* o_mix_act holds max_tok rows of 8 * 4096 i8 codes so wo_a quantizes once per step. */
     const RecBuf* omq = find_b(b, "hca.o_mix.q8");
     const RecBuf* oms = find_b(b, "hca.o_mix.s8");
     REQUIRE(omq && oms);
-    CHECK_EQ(omq->d.shape[0], 256 * 8);
-    CHECK_EQ(omq->d.shape[1], 4096);
-    CHECK_EQ(oms->d.shape[1], 16);
+    CHECK_EQ(omq->d.shape[0], 256);
+    CHECK_EQ(omq->d.shape[1], 4096 * 8);
+    CHECK_EQ(oms->d.shape[1], 16 * 8);
 
     const RecOp* q_rope = find_op(b, "rope", 0);
     const RecOp* k_rope = find_op(b, "rope", 1);
@@ -211,6 +211,17 @@ TEST(ernie_hca_declares_yarn_caches_grouped_wo_and_raw_used) {
     const RecIssue& attn_issue = ctx.issues[(size_t)ia];
     REQUIRE_EQ(attn_issue.opd.size(), (size_t)10);
     CHECK_EQ(attn_issue.opd[5].kind, RAD_OPK_RAW);
+    int n_wo_q = 0, n_gate_hq = 0;
+    for (size_t i = (size_t)ia + 1; i < ops.size() && ops[i] != "swiglu_clamped"; ++i) {
+        n_wo_q += (ops[i] == "had_quant_act_i8g");
+        n_gate_hq += (ops[i] == "gate_had_quant_i8g");
+    }
+    CHECK_EQ(n_wo_q, 1);
+    CHECK_EQ(n_gate_hq, 1);
+    CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 1);
+    const RecOp* ghq = find_op(b, "gate_had_quant_i8g");
+    REQUIRE(ghq != nullptr);
+    CHECK_EQ(pint(ghq, "x_groups"), 8);
 }
 
 TEST(ernie_hca_supports_ratio_zero_swa_fallback_and_refuses_bad_config) {
@@ -230,7 +241,10 @@ TEST(ernie_hca_supports_ratio_zero_swa_fallback_and_refuses_bad_config) {
     ErnieHca::Caches caches{};
     REQUIRE_EQ(hca.declare(&b, nm, g, 0, cfg, w, "model.layers.0.self_attn", &caches), RAD_OK);
     CHECK(caches.raw && !caches.comp && !caches.state);
-    CHECK(find_op(b, "attn_paged_sink") != nullptr);
+    const RecOp* attn = find_op(b, "hca_attn");
+    REQUIRE(attn != nullptr);
+    CHECK_EQ(pint(attn, "ratio"), 0);
+    CHECK_EQ(pint(attn, "anchor"), 0);
     CHECK(find_op(b, "hca_compress") == nullptr);
 
     ErnieHca::Config bad_cfg{};
@@ -321,6 +335,9 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
     }
     CHECK_EQ(n_score, 2);
     CHECK_EQ(n_select, 2);
+    int n_cast = 0;
+    for (const auto& op : ops) n_cast += (op == "cast");
+    CHECK_EQ(n_cast, 0);
     CHECK(q_rope_idx >= 0 && q_wht_idx > q_rope_idx);
     CHECK(k_rope_idx >= 0 && k_wht_idx > k_rope_idx);
 
@@ -328,8 +345,39 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
     RadCtx c2;
     c2.b = &b;
     c2.batch = &k2->b;
+    ti.issue(&c2, 768);
+    const size_t base2 = c2.issues.size();
     dsa.step(&c2, &k2->b);
-    CHECK(!c2.step_fail.empty());
+    CHECK(c2.step_fail.empty());
+    CHECK_LINT(b, &c2);
+    check_schemas(b, c2);
+    const auto ops2 = issued_ops(b, c2);
+    int n_score2 = 0, n_select2 = 0, n_fill2 = 0, n_add2 = 0;
+    for (size_t i = base2; i < ops2.size(); ++i) {
+        n_score2 += (ops2[i] == "dsa_token_score");
+        n_select2 += (ops2[i] == "dsa_token_select");
+        n_fill2 += (ops2[i] == "fill");
+        n_add2 += (ops2[i] == "add");
+    }
+    CHECK_EQ(n_score2, 2);
+    CHECK_EQ(n_select2, 2);
+    CHECK_EQ(n_fill2, 1);
+    CHECK_EQ(n_add2, 1);
+
+    /* A sizing declare at a smaller max_tok, given the real one, declares the same graph. */
+    RadBuilder bs;
+    ernie_attn_encs(bs);
+    const Geom gs = attn_geom(2, 0, 256, 131072);
+    TestInput tis = make_in(bs, nm, gs, 4096);
+    ErnieDsa::Wire ws{};
+    ws.in = tis.in;
+    ws.out = decl_b(&bs, "out", RAD_BF16, { gs.max_tok, 4096 });
+    REQUIRE_EQ(ErnieDsa::declare_wire(&bs, nm, gs, &ws, g.max_tok), RAD_OK);
+    ErnieDsa dsas{};
+    ErnieDsa::Caches cs{};
+    REQUIRE_EQ(dsas.declare(&bs, nm, gs, 7, ws, "model.layers.7.self_attn", &cs, false, g.max_tok),
+               RAD_OK);
+    CHECK(op_names(bs) == op_names(b));
 }
 
 RAD_TEST_MAIN()
