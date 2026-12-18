@@ -13,7 +13,7 @@
  * sources (R4D_HAVE_GGML), which the layout needs. */
 #if defined(R4D_DS41_SPECS)
 
-#define R4D_DS41_GG_T256 "q5_K q6_K iq2_xxs iq1_s iq3_xxs"
+#define R4D_DS41_GG_T256 "q5_K q6_K iq2_xxs iq2_xs iq2_s iq1_s iq3_xxs"
 #define R4D_DS41_GG_T32  "q8_0 iq4_nl"
 /* The decode band: up to 16 activation rows (two passes of eight over the streamed weight). */
 static const RadConstraint cDs41GgGemv256[] = {

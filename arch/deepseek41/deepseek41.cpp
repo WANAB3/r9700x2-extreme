@@ -3883,7 +3883,19 @@ static const RadChatFormat* chat_format(const RadModelMeta*) { return rad::arch:
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(deepseek41)
 RAD_ARCH_CHAT_FORMAT(deepseek41)
-RAD_ARCH_PLUGIN(deepseek41, "deepseek41", "", "0.1.0",
-                "DeepSeek-V4.1: hyper-connection streams, window + sparse compressed latent "
-                "attention, sqrt(softplus) MoE, Engram")
+RAD_ARCH_PLUGIN_CLAIMS(deepseek41, "0.1.0",
+                       "DeepSeek-V4.1: hyper-connection streams, window + sparse compressed latent "
+                       "attention, sqrt(softplus) MoE, Engram",
+                       { "deepseek41", "",              0,                         0 },
+                       { "deepseek41", "gguf_ftype_7",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "deepseek41", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "deepseek41", "gguf_ftype_17", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "deepseek41", "gguf_ftype_18", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "deepseek41", "gguf_ftype_25", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "deepseek41", "gguf_ftype_26", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "deepseek41", "gguf_ftype_27", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "deepseek41", "gguf_ftype_28", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "deepseek41", "gguf_ftype_31", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "deepseek41", "gguf_ftype_36", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "deepseek41", "gguf_ftype_37", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
 #endif

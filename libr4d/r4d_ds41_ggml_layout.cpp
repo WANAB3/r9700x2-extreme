@@ -74,8 +74,8 @@ int64_t gg_row_len(const RadParam* p, int n_p) {
 const char* gg_tag(const lq::ggml::PlaneKind* k) {
     static const char* const kTags[][2] = {
         { "q8_0", "ggml_q8_0" },     { "q5_K", "ggml_q5_K" },       { "q6_K", "ggml_q6_K" },
-        { "iq4_nl", "ggml_iq4_nl" }, { "iq2_xxs", "ggml_iq2_xxs" }, { "iq1_s", "ggml_iq1_s" },
-        { "iq3_xxs", "ggml_iq3_xxs" },
+        { "iq4_nl", "ggml_iq4_nl" }, { "iq2_xxs", "ggml_iq2_xxs" }, { "iq2_xs", "ggml_iq2_xs" },
+        { "iq2_s", "ggml_iq2_s" },   { "iq1_s", "ggml_iq1_s" },     { "iq3_xxs", "ggml_iq3_xxs" },
     };
     for (const auto& t : kTags)
         if (!std::strcmp(t[0], k->name)) return t[1];

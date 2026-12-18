@@ -614,6 +614,46 @@ void pack_iq2_xxs(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+void pack_iq2_xs(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq2_xs* b = (block_iq2_xs*)v;
+    BitsIn c(row[0]), s(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t code = c.get(9);
+                const uint32_t sx = (uint32_t)(row[2][32 * i + 4 * ib32 + l] & 127u);
+                b[i].qs[4 * ib32 + l] = (uint16_t)(code | (sx << 9));
+            }
+            const uint32_t s0 = (s.get(5) - 1u) / 2u;
+            const uint32_t s1 = (s.get(5) - 1u) / 2u;
+            b[i].scales[ib32] = (uint8_t)((s0 & 0xfu) | ((s1 & 0xfu) << 4));
+        }
+        b[i].d = get16(row[4], i);
+    }
+}
+
+void pack_iq2_s(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq2_s* b = (block_iq2_s*)v;
+    BitsIn c(row[0]), s(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_iq2_s& x = b[i];
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            uint8_t qh = 0;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t code = c.get(10);
+                x.qs[4 * ib32 + l] = (uint8_t)(code & 0xffu);
+                qh |= (uint8_t)(((code >> 8) & 3u) << (2 * l));
+                x.qs[QK_K / 8 + 4 * ib32 + l] = row[2][32 * i + 4 * ib32 + l];
+            }
+            x.qh[ib32] = qh;
+            const uint32_t s0 = (s.get(5) - 1u) / 2u;
+            const uint32_t s1 = (s.get(5) - 1u) / 2u;
+            x.scales[ib32] = (uint8_t)((s0 & 0xfu) | ((s1 & 0xfu) << 4));
+        }
+        x.d = get16(row[4], i);
+    }
+}
+
 void pack_iq3_xxs(const uint8_t* const* row, int64_t nb, void* v) {
     block_iq3_xxs* b = (block_iq3_xxs*)v;
     BitsIn s(row[3]);
@@ -656,6 +696,8 @@ const PackEntry kPacks[] = {
     { GGML_TYPE_Q6_K,    pack_q6_K },
     { GGML_TYPE_IQ4_NL,  pack_iq4_nl },
     { GGML_TYPE_IQ2_XXS, pack_iq2_xxs },
+    { GGML_TYPE_IQ2_XS,  pack_iq2_xs },
+    { GGML_TYPE_IQ2_S,   pack_iq2_s },
     { GGML_TYPE_IQ3_XXS, pack_iq3_xxs },
     { GGML_TYPE_IQ1_S,   pack_iq1_s },
 };

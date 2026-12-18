@@ -222,6 +222,51 @@ void dq_iq2_xxs(const void* v, float* y, int64_t k) {
     }
 }
 
+void dq_iq2_xs(const void* v, float* y, int64_t k) {
+    const block_iq2_xs* x = (const block_iq2_xs*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = f16_to_f32(x[i].d);
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const float db[2] = {
+                d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f,
+                d * (0.5f + (x[i].scales[ib32] >> 4))  * 0.25f,
+            };
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t q = x[i].qs[4 * ib32 + l];
+                const uint8_t* grid = (const uint8_t*)(iq2xs_grid + (q & 511));
+                const uint8_t signs = ksigns_iq2xs[q >> 9];
+                const float dl = db[l / 2];
+                for (int j = 0; j < 8; ++j) y[j] = dl * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+                y += 8;
+            }
+        }
+    }
+}
+
+void dq_iq2_s(const void* v, float* y, int64_t k) {
+    const block_iq2_s* x = (const block_iq2_s*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = f16_to_f32(x[i].d);
+        const uint8_t* qs = x[i].qs;
+        const uint8_t* qh = x[i].qh;
+        const uint8_t* signs = qs + QK_K / 8;
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const float db[2] = {
+                d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f,
+                d * (0.5f + (x[i].scales[ib32] >> 4))  * 0.25f,
+            };
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t* grid = (const uint8_t*)(iq2s_grid + (qs[4 * ib32 + l] | ((qh[ib32] << (8 - 2 * l)) & 0x300)));
+                const float dl = db[l / 2];
+                for (int j = 0; j < 8; ++j) y[j] = dl * grid[j] * (signs[4 * ib32 + l] & kmask_iq2xs[j] ? -1.f : 1.f);
+                y += 8;
+            }
+        }
+    }
+}
+
 void dq_iq3_xxs(const void* v, float* y, int64_t k) {
     const block_iq3_xxs* x = (const block_iq3_xxs*)v;
     const int64_t nb = k / QK_K;
@@ -280,6 +325,8 @@ const Entry kDequant[] = {
     { GGML_TYPE_Q6_K,    dq_q6_K },
     { GGML_TYPE_IQ4_NL,  dq_iq4_nl },
     { GGML_TYPE_IQ2_XXS, dq_iq2_xxs },
+    { GGML_TYPE_IQ2_XS,  dq_iq2_xs },
+    { GGML_TYPE_IQ2_S,   dq_iq2_s },
     { GGML_TYPE_IQ3_XXS, dq_iq3_xxs },
     { GGML_TYPE_IQ1_S,   dq_iq1_s },
 };

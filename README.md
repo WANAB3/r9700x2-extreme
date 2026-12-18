@@ -32,7 +32,9 @@ Full round-by-round logs and tested rejections: [`docs/R9700_BENCHMARKS.md`](doc
 | W5 Prod20 mean (`T=0.6, p=0.95`, 5 tasks × 4 seeds) | — | **`120.77 tok/s`** (`E2E 106.85`, median **`115.05`**, `seed=101` avg **`125.07`**; edit `149.72`, math `131.38`, jp `116.50`, code `107.34`, prose `98.92`) | **`+14.66 tok/s` vs Wave 5 (`106.11`)** |
 | W5 Greedy (`T=0.0`, 256 tok, 5 tasks) | `67.29 tok/s` (`42.8 ms/step`) | **`110.04 tok/s`** (`E2E 96.65`; math `114.42` / edit `112.22` / jp `110.86` / code `110.19` / prose `102.49`) | **`+42.75 tok/s` (+63.5%)** |
 | 16K Unique Prefill (`15,998 tok`, cold, exact `EV-100000`) | — | **`5,739.9 tok/s`** (`TTFT 2.79 s`; `18K-rep` `20,620 tok` at **`3,770.8 tok/s`**, `5.47 s`, exact `OK`) | **Unified single config** |
-| Quality / Numerical Integrity | baseline | **Exact-integer BF16 WMMA** (`742,590/742,590` PASS) · **`10/10` bit-identical SHA-256** (`5/5` W5 + `5/5` W6) · **`4/4` `DET4` bit-identical 16K** (`0.000000` logprob diff) · `3.83 GiB/card` static VRAM | 100% Lossless |
+| Quality / Numerical Integrity | baseline | **Exact-integer BF16 WMMA** (`1,039,170/1,039,170` PASS incl. `IQ2_XS`/`IQ2_S`) · **`10/10` bit-identical SHA-256** (`5/5` W5 + `5/5` W6) · **`4/4` `DET4` bit-identical 16K** (`0.000000` logprob diff) · `3.83 GiB/card` static VRAM | 100% Lossless |
+
+> **`UD-IQ1_M` (`IQ2_XS` / `IQ2_S` lossless RDNA4 WMMA, zero disk spill)** (`+15.8 GiB` MoE weights vs `UD-IQ1_S`, `host-pool-mib=96000`, `copyless-residents=false`, NVMe Engram): W5 Prod20 **`99.15 tok/s`** (`seed=303` `103.50`, `math 117.1` / `edit 113.4` / `jp 95.2`), W5 Greedy **`87.63 tok/s`**, Unseen 6-task warm Greedy **`89.19 tok/s`** (`6/6` cold↔warm SHA-256 match), W6 Chat **`84.40 / 88.18 tok/s`**, 16K Unique Prefill **`2,856.0 tok/s`** (`5.60 s`, without prefill staging ring); `6,773` VRAM slots/card (`43.0%` resident, `83.2%` routed hits).
 
 ### Single-GPU (1× R9700, TP=1) Strictly-Lossless AVX-512 Hybrid MoE
 
