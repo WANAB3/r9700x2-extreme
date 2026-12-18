@@ -4988,7 +4988,9 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
         if (may_draft && have_tok && reach && ok_kv) {
             if (probe_due) { s.probing = true; s.probe_at = (int64_t)r.output.size() + s.probe_gap; }
             d.can_draft = true;
-            emit_draft_row(out[n_draft_rows++], d.seq, d.slot, d.card);
+            BlockRow& br = out[n_draft_rows++];
+            emit_draft_row(br, d.seq, d.slot, d.card);
+            br.temp = r.sp.temp;
         }
         block_.push_back(d);
     }

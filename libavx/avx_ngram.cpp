@@ -298,12 +298,14 @@ const TableFile* table_file(const uint8_t* p, long long n, int* err) {
  * committed only as slots fill. */
 struct RowCache {
     static constexpr int      kWays = 8;
-    static constexpr uint64_t kRows = 1ull << 19;
+    static constexpr uint64_t kDefaultBits = 23; /* 8,388,608 rows (~5.8 GiB lazy MAP_NORESERVE) */
     enum : uint64_t { EMPTY = 0, LOADING = 1, READY = 2 };
 
-    const TableFile*       tf       = nullptr;
-    long long              n        = 0;
-    uint64_t               set_mask = 0;
+    const TableFile*       tf         = nullptr;
+    long long              n          = 0;
+    uint64_t               n_rows     = 1ull << kDefaultBits;
+    long long              ahead_rows = (long long)((1ull << kDefaultBits) / 4);
+    uint64_t               set_mask   = 0;
     std::atomic<uint64_t>* word     = nullptr;
     std::atomic<uint8_t>*  ref      = nullptr;
     std::atomic<uint8_t>*  hand     = nullptr;
@@ -425,14 +427,23 @@ RowCache* row_cache(const TableFile* tf, long long n) {
             return c.get();
         }
     }
+    static const uint64_t nr = []() -> uint64_t {
+        if (const char* e = std::getenv("RADIANCE_ENGRAM_CACHE_BITS"); e && *e) {
+            int b = std::atoi(e);
+            if (b >= 18 && b <= 26) return 1ull << b;
+        }
+        return 1ull << RowCache::kDefaultBits;
+    }();
     auto c = std::make_unique<RowCache>();
-    c->tf       = tf;
-    c->n        = n;
-    c->set_mask = RowCache::kRows / RowCache::kWays - 1;
-    c->word     = anon_array<std::atomic<uint64_t>>(RowCache::kRows);
-    c->ref      = anon_array<std::atomic<uint8_t>>(RowCache::kRows);
-    c->hand     = anon_array<std::atomic<uint8_t>>(RowCache::kRows / RowCache::kWays);
-    c->data     = anon_array<uint8_t>(RowCache::kRows * (size_t)n);
+    c->tf         = tf;
+    c->n          = n;
+    c->n_rows     = nr;
+    c->ahead_rows = (long long)(nr / 4);
+    c->set_mask   = nr / RowCache::kWays - 1;
+    c->word       = anon_array<std::atomic<uint64_t>>(nr);
+    c->ref        = anon_array<std::atomic<uint8_t>>(nr);
+    c->hand       = anon_array<std::atomic<uint8_t>>(nr / RowCache::kWays);
+    c->data       = anon_array<uint8_t>(nr * (size_t)n);
     if (!c->word || !c->ref || !c->hand || !c->data) return nullptr;
     caches.push_back(std::move(c));
     RowCache* res = caches.back().get();
@@ -990,8 +1001,7 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
  * not queue in the drive behind a prefetch's thousands. A failed read releases its claims and
  * the next call reads those rows itself. The reader is detached and never destroyed. */
 
-/* Ids of the following prompt a call hands over, at most: a quarter of the cache. */
-constexpr long long kAheadRows = (long long)(RowCache::kRows / 4);
+/* Ids of the following prompt a call hands over, at most: a quarter of the cache (rc.ahead_rows). */
 
 /* Keys per reader job, about two ring batches: a job's claims are promises a consuming gather may
  * wait on, so it stays short. */
@@ -1242,7 +1252,7 @@ AheadReader* ahead_reader() {
  * reader, as kJobRows-key jobs in list order, so the nearest chunk's rows come first. */
 void read_ahead(const TableFile& tf, RowCache& rc, const avx::RowGather& q) {
     const long long base = tf.off + (long long)(q.tab - tf.lo);
-    const long long na   = q.n_ahead < kAheadRows ? q.n_ahead : kAheadRows;
+    const long long na   = q.n_ahead < rc.ahead_rows ? q.n_ahead : rc.ahead_rows;
     const int32_t*  w    = q.ahead;
     /* Keys before the lock; a padding id has none. */
     constexpr uint64_t kPad = ~0ull;

@@ -428,3 +428,9 @@ export RADIANCE_MTP_TREE="rheo:w=2,b=8,d=2,bq=0.20,fq=0.55"
 # export RADIANCE_DRAFT_HEAD_VOCAB="102400,16384"
 ./build/bin/radiance --config configs/r9700-x2-flashnext-lossless.yaml
 ```
+
+
+### Wave 7 DeepSeek-V4.1-Flash-1214 Unbound (v2) Upgrade (`mod/r9700-extreme-v29`)
+- **In-place GPU Dual-RTN Unbound v2 Applier (`tools/patch_unbound_ds41.hip`)**: Restores all 62 Piecrust-modified tensors to pure Unsloth stock and bakes all 1,941 `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound` (v2) edits (`gbias=29`, `attn=27`, `shared=29`, `routed=1,856`, Stage-1 norm-preserving Rank-3 + Stage-2 Rank-32 distillation) onto native GGML block grids (`Q8_0/Q6_K/Q5_K/IQ2_*/IQ1_S`) in `.gguf` and `.rad` with 0 extra NVMe space and strict `.rad memcmp == 0` / GPU round-trip self-tests.
+- **Engine Speedups**: Per-request temperature-calibrated DSpark adaptive cutoff (`RADIANCE_DSPARK_AUTO_TEMP=1`: `tau=0.66` Greedy / `0.67` Prod / `0.74` `T>=1.0`), 16x larger `5.8 GiB` lazy-paged DDR5 Engram `RowCache` (`RADIANCE_ENGRAM_CACHE_BITS=23`), and 0ms post-prefill arena re-loan.
+- **Verified 2x R9700 (`TP=2`, `UD-IQ1_S`)**: W5 Greedy **`113.42 tok/s`** (`math 126.89 / edit 114.40 / prose 112.74 / jp 108.73 / code 104.35`, **`5/5` bit-identical SHA-256 vs `spec=0`**), W5 Prod20 **`120.38 tok/s`** (`seed=303 122.74`, `math 148.16` [peak **`159.5`**]), Unseen 6-task Warm Greedy **`100.64 tok/s`**, Unbound official `T=1.0` **`75.67 tok/s`** (`0/10` refusals, `0/10` lectures, `0/10` loops), 16K Warm Engram RAM Prefill **`5,685.3 tok/s`**.

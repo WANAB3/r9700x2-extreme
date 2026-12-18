@@ -581,9 +581,10 @@ public:
      * scheduler's tests hold the card's staging to.
      */
     struct BlockRow {
-        uint64_t seq = 0;
+        uint64_t seq  = 0;
         int32_t  slot = -1;
         int32_t  card = -1;
+        float    temp = 0.0f;
     };
     /* `block` is the drafter's trained block in rows, `depth` how many tokens it proposes (the
      * last `depth` rows), `window` its attention window (0 for none) and `mask` the token id its

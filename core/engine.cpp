@@ -3761,12 +3761,12 @@ void Engine::arena_tick(uint64_t now_ns) {
     static const uint64_t idle_hold_ns = [] {
         if (const char* e = std::getenv("RADIANCE_ARENA_HOLD_MS"); e && *e) {
             long long ms = std::strtoll(e, nullptr, 10);
-            if (ms > 0) return (uint64_t)ms * 1000000ull;
+            if (ms >= 0) return (uint64_t)ms * 1000000ull;
         }
-        return 250000000ull;
+        return 0ull; /* immediate re-loan once prefill_continues() is false */
     }();
     const uint64_t hold_ns = sched_.prefill_continues() ? 2000000000ull : idle_hold_ns;
-    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > hold_ns) {
+    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ >= hold_ns) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }

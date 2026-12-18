@@ -1,33 +1,35 @@
 # Radiance 2.9.0 (mod/r9700-extreme) — Strictly-Lossless 2x Radeon AI PRO R9700 Config
 # Target hardware: 2x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM x 2, TP=2)
 #                  + 128 GiB DDR5-5600 + PCIe Gen5 NVMe (for 103 GiB disk Engram table)
-# Target model:    DeepSeek-V4.1-Flash-1214 Uncensored (Unsloth UD-IQ1_S + Piecrust rank-2
+# Target model:    DeepSeek-V4.1-Flash-1214 Unbound v2 (Unsloth UD-IQ1_S + nokeepai Unbound v2 Dual-RTN
 #                  + compact IQ3_XXS/Q5_K DSpark, ~233 GB total)
 #
 # Lossless invariants:
 #   - tp-wire: exact            (exact FP32-accumulated 2-rank all-reduce, no wire quantization)
 #   - kv-cache-dtype: bf16      (unquantized BF16 KV cache)
-#   - exact-integer BF16 WMMA   (0.5 BF16 ULP, 742,590/742,590 PASS in r4d_ggml_wmma_device_test)
-#   - RADIANCE_DS41_CHAIN=1     (default ON; 10/10 bit-identical Greedy SHA-256 across W5+W6)
+#   - exact-integer BF16 WMMA   (0.5 BF16 ULP, 1,039,170/1,039,170 PASS in r4d_ggml_wmma_device_test)
+#   - RADIANCE_DS41_CHAIN=1     (default ON; 5/5 bit-identical Greedy SHA-256 vs spec=0)
 #   - RADIANCE_DS41_TAIL_CONE=1 (default ON, CONE_MIN_OUT=768; 0.000000 logprob diff, 4/4 DET4)
-#   - dspark-walk: on           (exact speculative verification + adaptive K=1..5 cutoff tau=0.680 min=1;
-#                                set RADIANCE_DSPARK_CUTOFF=0 to disable adaptive cutoff)
+#   - dspark-walk: on           (exact speculative verification + per-request temperature-aware cutoff
+#                                RADIANCE_DSPARK_AUTO_TEMP=1: tau=0.66 Greedy / 0.67 Prod / 0.74 T>=1.0)
+#   - 5.8 GiB Engram RowCache   (RADIANCE_ENGRAM_CACHE_BITS=23: 8.39M rows lazy-paged DDR5 cache)
 #
-# Verified B=1 unified throughput (2x R9700, TP=2, Wave 6 Final, single 16K config):
-#   - W5 Prod20 mean (T=0.6, top_p=0.95, 5 tasks x 4 seeds): 120.77 tok/s DEC (E2E 106.85, median 115.05, seed=101 avg 125.07;
-#                                                             edit 149.72 / math 131.38 / jp 116.50 / code 107.34 / prose 98.92)
-#   - W5 Greedy (T=0.0, 256 tok, 5 tasks, 5/5 SHA-256):      110.04 tok/s DEC (E2E 96.65, +63.5% vs v2.9.0 baseline 67.29;
-#                                                             math 114.42 / edit 112.22 / jp 110.86 / code 110.19 / prose 102.49)
-#   - W6 Chat Greedy (T=0.0, 256 tok, 5 tasks, 5/5 SHA-256):  98.27 tok/s DEC (E2E 84.35); W6 Prod: 103.83 tok/s (E2E 90.02)
-#   - 16K Unique Prefill (15,998 tok, cold, exact EV-100000): 5,739.9 tok/s end-to-end TTFT (2.79s; 4/4 DET4 bit-identical)
-#   - 18K Repeated Prefill (20,620 tok, cold, exact OK):      3,770.8 tok/s end-to-end TTFT (5.47s)
-#   - Static VRAM / scratch / resident slots:                 3.83 GiB/card static, 40 MiB main scratch, ~7,750 slots/card (w/ arena+KV loans)
+# Verified B=1 unified throughput (2x R9700, TP=2, Wave 7 Unbound-Extreme, single 16K config):
+#   - W5 Greedy (T=0.0, 256 tok, 5 tasks, 5/5 SHA-256 vs spec=0): 113.42 tok/s DEC (E2E 98.66, +68.6% vs v2.9.0 baseline 67.29;
+#                                                                 math 126.89 / edit 114.40 / prose 112.74 / jp 108.73 / code 104.35)
+#   - W5 Prod20 mean (T=0.6, top_p=0.95, 5 tasks x 4 seeds):      120.38 tok/s DEC (E2E 106.69, seed=303 122.74 / seed=404 122.14;
+#                                                                 math 148.16 [peak 159.5] / edit 145.17 / jp 108.99 / code 103.33 / prose 96.27)
+#   - Unseen 6-task Greedy Warm (ab_profile_bench, 0 overlap):    100.64 tok/s DEC (rust 112.01 / math 110.88 / jp_tech 103.35 / sql 101.00)
+#   - Unbound Official T=1.0 (top_p=0.95, 5 non-lecturing tasks):  75.67 tok/s DEC (up to 86.28 tok/s; 0% refusal, 0% lecturing, 0% loops)
+#   - 16K Single-Chunk Prefill (cold NVMe / warm 5.8G RAM cache): 5,739.9 tok/s cold boot / 5,685.3 tok/s warm Engram RAM post-decode
 #
 # Usage:
 #   export RADIANCE_API_KEY="your-secret-key"
 #   export HIP_VISIBLE_DEVICES=0,1
 #   export RADIANCE_HOME="$PWD/build/radiance_home"
-#   # Wave 6 unified decode + prefill tuning (default kernels/tape/cutoff already enabled in binary):
+#   export RADIANCE_DSPARK_AUTO_TEMP=1
+#   export RADIANCE_DSPARK_CUTOFF_MIN=1
+#   export RADIANCE_DSPARK_WALK_FORM=1
 #   export RADIANCE_DS41_STEP_TRIM=6
 #   export RADIANCE_PLACE_SHADOW=1
 #   export RADIANCE_TURNOVER_SLOTS=1
@@ -42,10 +44,7 @@
 #   export RADIANCE_HEAT_CREDIT_CAP=2048
 #   export RADIANCE_LEND_PROFILE=0
 #   export RADIANCE_LEND_SKIP_DRAFT=1
-#   export RADIANCE_DSPARK_CUTOFF=0.68
-#   export RADIANCE_DSPARK_CUTOFF_TEMP=1.0
-#   export RADIANCE_DSPARK_CUTOFF_MIN=1
-#   export RADIANCE_DSPARK_WALK_FORM=1
+#   export RADIANCE_ENGRAM_CACHE_BITS=23
 #   ./build/bin/radiance --config configs/r9700-x2-ds41-uncensored-lossless.yaml
 
 server:
@@ -60,6 +59,8 @@ memory:
 models:
   ds41-1214-uncensored:
     aliases:
+      - ds41-1214-unbound
+      - deepseek-v4.1-flash-1214-unbound
       - deepseek-v4.1-flash-1214-uncensored
       - deepseek-v4.1-flash
     model: /path/to/ds41-1214-iq1s-uncensored-dspark-iq3.rad
@@ -67,16 +68,12 @@ models:
     tp-wire: exact
     kv-cache-dtype: bf16
     placement: expert_tiered
-    # Replicate token_embd.weight in pinned host RAM (0 extra VRAM, eliminates op_embed_ar)
     embedding-placement: ram
-    # Keep the 103 GiB IQ4_NL Engram table on NVMe (read via O_DIRECT + io_uring + AVX-512 parallel gather)
     ngram-placement: disk
-    # Size host-pool-mib to fit non-resident routed experts + copyless resident mirrors in 128 GiB DDR5
     host-pool-mib: 98000
     copyless-residents: true
-    # Optional: pass a TP=2 hot-expert profile generated from your workload for faster warmup
-    # expert-profile: /path/to/ds41-profile-tp2.json
-    # Unified B=1 peak decode + 16K single-chunk prefill (arena loans back ~10.7 GiB to experts during decode):
+    # Optional: pass a TP=2 Unbound v2 hot-expert profile for optimal residency
+    # expert-profile: /path/to/ds41-1214-unbound-merged-profile.json
     max-num-seqs: 1
     max-model-len: 32768
     max-num-batched-tokens: 16384

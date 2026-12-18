@@ -2194,6 +2194,14 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                 std::memcpy(&f, &b, sizeof f);
                 return f;
             };
+            static const bool auto_temp = [] {
+                const char* e = std::getenv("RADIANCE_DSPARK_AUTO_TEMP");
+                if (e && *e) return std::atoi(e) != 0;
+                const char* c = std::getenv("RADIANCE_DSPARK_CUTOFF");
+                const char* cr = std::getenv("RADIANCE_DSPARK_COST_RATIO");
+                const char* ct = std::getenv("RADIANCE_DSPARK_COST_TABLE");
+                return (!c || !*c) && (!cr || !*cr) && (!ct || !*ct);
+            }();
             static const bool sm_mode = [] {
                 const char* e = std::getenv("RADIANCE_DSPARK_SOFTMAX");
                 return e && *e && std::atoi(e) != 0;
@@ -2231,6 +2239,15 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                     depth_of_[(size_t)i] = steps;
                     continue;
                 }
+                const float req_temp = (size_t)i < block_row_.size() ? block_row_[(size_t)i].temp : 0.6f;
+                /* Per-request temperature-calibrated cutoff for Unbound v2 + DSpark margin sigmoid:
+                 *  - T<=0.05 (Greedy): tau=0.66, min_k=1
+                 *  - T<=0.80 (Prod T=0.6): tau=0.67, min_k=1
+                 *  - T> 0.80 (Unbound T=1.0+): tau=0.74, min_k=1 */
+                const double row_tau = !auto_temp ? dspark_cutoff_
+                                     : (req_temp <= 0.05f) ? 0.66
+                                     : (req_temp <= 0.80f) ? 0.67
+                                                           : 0.74;
                 double ps[16];
                 for (int l = 0; l < steps && l < 16; ++l) {
                     const uint64_t* row = dspark_keys_host_ +
@@ -2321,7 +2338,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                     double cum = 1.0;
                     for (int l = 0; l < steps && l < 16; ++l) {
                         cum *= ps[l];
-                        if (cum >= dspark_cutoff_) k_eff = l + 1;
+                        if (cum >= row_tau) k_eff = l + 1;
                         else break;
                     }
                 }

@@ -38,6 +38,8 @@
 | 16K ユニークプレフィル（`15,998 tok`, コールド, `EV-100000` 正答） | — | **`5,739.9 tok/s`**（`TTFT 2.79 秒`；`18K-rep` `20,620 tok` も **`3,770.8 tok/s`**, `5.47 秒`, `OK` 正答） | **単一設定で両立** |
 | 品質・数値整合性 | 基準 | **厳密整数 BF16 WMMA**（`IQ2_XS`/`IQ2_S` 含め `1,039,170/1,039,170` PASS）· **`10/10` SHA-256 ビット完全一致**（W5 `5/5` + W6 `5/5`）· **`4/4` `DET4` 16K 完全決定性**（対数確率差 `0.000000`）· 静的 VRAM `3.83 GiB/card` | 100% 完全無劣化 |
 
+> **Wave 7 `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound` (v2) アップグレード**（`tools/patch_unbound_ds41.hip` による容量追加ゼロのインプレース GPU Dual-RTN 適用［`UD-IQ1_S` / `UD-IQ1_M` 両対応］＋リクエスト温度別 DSpark 最適打ち切り `RADIANCE_DSPARK_AUTO_TEMP=1` ＋ `5.8 GiB` DDR5 Engram `RowCache` `RADIANCE_ENGRAM_CACHE_BITS=23` ＋ Prefill 直後の 0ms 即時 VRAM アリーナ再貸出）: W5 Greedy 平均 **`113.42 tok/s`**（`E2E 98.66`；`math` **`126.89`** / `edit` **`114.40`** / `prose` **`112.74`** / `jp` `108.73` / `code` `104.35`、**`spec=0` と `5/5` SHA-256 ビット完全一致**）、W5 Prod20 平均 **`120.38 tok/s`**（`seed=303` **`122.74`**、`math` 平均 **`148.16`**［ピーク **`159.5 tok/s`**］/ `edit` `145.17`）、未学習 6タスク Warm Greedy **`100.64 tok/s`**（`rust 112.01 / math 110.88`）、Unbound 公式 `T=1.0` 平均 **`75.67 tok/s`**（最大 `86.28`、拒否 `0%`・説教注釈 `0%`・ループ `0%`）、16K Warm Engram RAM プレフィル **`5,685.3 tok/s`**（デコード後 `+536 tok/s`）。
+
 > **`UD-IQ1_M`（`IQ2_XS` / `IQ2_S` 完全無劣化 RDNA4 WMMA・ディスクスピル 0）**（MoE 重み `+15.8 GiB`, `host-pool-mib=96000`, `copyless-residents=false`, NVMe Engram）: W5 Prod20 **`99.15 tok/s`**（`seed=303` `103.50`, `math 117.1` / `edit 113.4` / `jp 95.2`）、W5 Greedy **`87.63 tok/s`**、Unseen 6 タスク warm Greedy **`89.19 tok/s`**（`6/6` cold↔warm SHA-256 一致）、W6 Chat **`84.40 / 88.18 tok/s`**、16K ユニークプレフィル **`2,856.0 tok/s`**（`5.60 秒`、prefill staging ring なし）；`6,773` VRAM スロット/カード（常駐率 `43.0%`、routed hit `83.2%`）。
 
 ### 1× R9700（TP=1）完全無劣化 AVX-512 ハイブリッド MoE

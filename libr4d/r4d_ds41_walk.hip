@@ -450,6 +450,14 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
             return R4D_NO(RAD_E_SHAPE);
     }
     /* A rank whose shard is empty still merges and writes the tokens: one block. */
+    static const int auto_temp = [] {
+        const char* e = std::getenv("RADIANCE_DSPARK_AUTO_TEMP");
+        if (e && *e) return std::atoi(e) != 0 ? 1 : 0;
+        const char* c = std::getenv("RADIANCE_DSPARK_CUTOFF");
+        const char* cr = std::getenv("RADIANCE_DSPARK_COST_RATIO");
+        const char* ct = std::getenv("RADIANCE_DSPARK_COST_TABLE");
+        return (!c || !*c) && (!cr || !*cr) && (!ct || !*ct) ? 1 : 0;
+    }();
     static const int softmax_stats = [] {
         const char* e = std::getenv("RADIANCE_DSPARK_SOFTMAX");
         return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 0;
@@ -461,6 +469,7 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
         if (cr && *cr && std::atof(cr) > 0.0) return 0.0f;
         const char* ct = std::getenv("RADIANCE_DSPARK_COST_TABLE");
         if (ct && *ct) return 0.0f;
+        if (auto_temp) return 0.66f; /* floor across T=0.0 (0.66), T=0.6 (0.67), T=1.0 (0.74) */
         const char* e = std::getenv("RADIANCE_DSPARK_CUTOFF");
         if (!e || !*e) return 0.0f;
         const double v = std::atof(e);
