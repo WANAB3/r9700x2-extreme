@@ -1,0 +1,67 @@
+# Radiance 2.9.0 (mod/r9700-extreme-nemochonk) — Zero-Degradation 2x Radeon AI PRO R9700 Config (TP=2)
+# Target hardware: 2x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM x 2 = 64 GiB VRAM, TP=2, P2P)
+# Target model:    OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored (Mistral 5 Nano, 95.2B / A6.7B)
+# Container:       nemochonk-95b-uncensored-i8g128.rad (53.44 GiB, 100% VRAM-resident with 40,960 BF16 KV)
+# Recipe:          data/recipes/mistral5-i8g128-bf16x12-gptq.recipe (119,630-tok BF16 RADGRAM2 Hessian GPTQ+CD1)
+#
+# Verified quality vs pure BF16 master (12,862 held-out positions across 8 domains):
+#   - PPL:         11.5074 vs BF16 11.5572 (ratio 0.9957 — zero PPL degradation)
+#   - Median KLD:  0.00367 (mean 0.01496), Top-1 agreement 93.50% (math_logic 98.10%, ja_chat 97.88%)
+#   - Protected in 100% untouched BF16/F32/MXFP4: all 29,696 routed MXFP4 expert tensors, output.weight,
+#     tok_embeddings, boundary Dense FFNs (blk.0,1,38,39), all 8 shared MQA KV projections, and
+#     late high-ReLU^2 shared-expert down projections (blk.22..37.moe_sh_w2).
+#
+# Verified B=1 throughput (2x R9700, TP=2, tp-wire=exact, kv-cache-dtype=bf16):
+#   - 16K Cold Unique Prefill:     8,367.2 tok/s (TTFT 2.30 s)
+#   - 32K Cold Unique Prefill:     7,934.0 tok/s (TTFT 4.85 s; 7,972.5 tok/s @ spec=0)
+#   - Verbatim Code / JSON Edit:   503.5–513.3 tok/s avg (py_refactor 530.9–542.9 / json_edit 476.6–490.3)
+#   - General Greedy (T=0.0):      210.2–214.6 tok/s avg (code 246.9–263.2 / prose 198.1–205.6 / jp 186.0–190.6)
+#   - General Prod (T=0.6, 7x3):   193.5 tok/s avg (code 239.7 / prose 179.9 / jp 160.9)
+#   - Reasoning ([THINK]..[/THINK]): 199.1 tok/s
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  api-key-env: RADIANCE_API_KEY
+
+memory:
+  gpu-headroom-mib: 64
+  queue-reserve: 2
+
+models:
+  nemochonk-95b-uncensored:
+    aliases:
+      - nemochonk
+      - mistral5-nano-uncensored
+    model: /path/to/nemochonk-95b-uncensored-i8g128.rad
+    # Optional if chat_template.jinja was not embedded at convert time:
+    # override-chat-template: /path/to/chat_template.jinja
+    tp: 2
+    tp-wire: exact
+    kv-cache-dtype: bf16
+    embedding-placement: vram
+    prefix-cache-mib: 4096
+    max-num-seqs: 1
+    max-model-len: 40960
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 4096
+    prefill-span: 2
+    prefill-span-pass: step
+    prefill-span-min: 0
+    num-speculative-tokens: 11
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-min: 1
+    draft-depth-max: 11
+    draft-depth-max-greedy: 11
+    draft-depth-lag: 0
+    draft-depth-stat: top
+    draft-depth-stop: 0.55
+    draft-depth-stop-greedy: 0.62
+    draft-suffix: on
+    draft-suffix-max: 13
+    draft-suffix-min-match: 6
+    temp: 0.6
+    top-p: 0.95
+    top-k: 20

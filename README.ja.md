@@ -5,6 +5,7 @@
 **2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** および **1× R9700（`TP=1`）AVX-512 ハイブリッド MoE** 上で、**DeepSeek-V4.1-Flash-1214（`UD-IQ1_S` 233 GB / `UD-IQ1_M` 250 GB + DSpark）** および **Qwen3.8-Flash-Next IQR-V4（113.32 GiB）** のシングルストリーム投機的デコードを**完全無劣化**のまま極限まで高速化する最適化フォークです。Flash-Next 向けにはデフォルト（`Lv 0`）を 100% 完全無劣化に維持しつつ、軽微な品質緩和を許容できる用途向けの任意スピードプリセット（`Lv 1` / `Lv 2`）も備えています。
 
 > **ブランチ構成**:
+> - `mod/r9700-extreme-nemochonk`（Radiance `v2.9.0` ベース）：**Mistral 5 Nano（`OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`, 95.2B / A6.7B）** ネイティブ `mistral5` プラグイン＋RDNA4（`gfx1201`）専用 HIP カーネル群（`53.44 GiB` BF16 ヘシアン `GPTQ+CD1` 無劣化コンテナ、100% VRAM 常駐、16K/32K プレフィル `8,367 / 7,934 tok/s`、編集 `503–513 tok/s`、Greedy `210–215 tok/s`）。
 > - `mod/r9700-extreme-v29`（タグ `v2.9-ds41-freeze`、Radiance `v2.9.0` ベース）：**DeepSeek-V4.1-Flash-1214** Wave 1–6 完全無劣化デコード＆16K プレフィル最適化（`UD-IQ1_S` および完全無劣化 `IQ2_XS`/`IQ2_S` RDNA4 BF16 WMMA 対応の `UD-IQ1_M`）＋ Flash-Next 向け GPU 側 `advance.hip` 高速化。
 > - `mod/r9700-extreme`（Radiance `v2.4.0` ベース）：2×/1× R9700 向け Qwen3.8-Flash-Next・Qwen4-35B-A3B-FP8 安定版ブランチ（そのまま保持）。
 
@@ -26,6 +27,18 @@
 ラウンド別の検証ログ・Roofline 物理限界解析・却下した実験の一覧は [`docs/R9700_BENCHMARKS.md`](docs/R9700_BENCHMARKS.md) を参照してください。
 
 > **`v2.9.0` + `advance.hip` Flash-Next 検証結果**（`v2.9.0` ベースライン `343.96 / 338.98 / 576.61 tok/s` に対し **`9/9` SHA-256 ビット完全一致**）: 標準有効の Greedy シリアル MTP H2D スキップにより Greedy **`344.28 tok/s`**（`489.35 / 287.34 / 256.15`）、Prod 6-seed **`339.56 tok/s`**（`477.95 / 276.32 / 264.41`）、Edit **`577.25 tok/s`**（`590.23 / 564.26`）を達成。オプトインの `RADIANCE_AHEAD_SAMPLE=1` では GPU 側 `ADV_SAMPLE_PREP` + `StepBurstRec` チェーニングが `1,117` ステップ実動し、`9/9` SHA-256 完全一致を確認済みです。
+
+### Mistral 5 Nano / NemoChonk-95B-A7B-Uncensored（2× R9700, TP=2, 100% VRAM 常駐, 無劣化 GPTQ+CD1）
+
+2× Radeon AI PRO R9700（計 `64 GiB` VRAM、重み `27.59 GiB/枚` ＋ 40,960 コンテキスト BF16 KV `483 MiB/枚`、ホストオフロード `0 B`） · `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`（総パラメータ `95.2B` / 活性 `A6.7B`: 3 ストリーム Wide Residual、GDP `r=3` × 32 層、NoPE Sparse MQA + Lightning Indexer DSA × 8 層、OCP MXFP4 512 エキスパート top-10 Latent Shortcut MoE × 28 層、同梱 MoE-MTP ドラフター） · [`data/recipes/mistral5-i8g128-bf16x12-gptq.recipe`](data/recipes/mistral5-i8g128-bf16x12-gptq.recipe)。
+
+| ワークロード / 指標 | `spec=0` / 純粋 BF16 基準 | `mod/r9700-extreme-nemochonk`（TP=2, 無劣化） | 向上幅 / 検証結果 |
+|---|---:|---:|---:|
+| 16K / 32K Cold Unique Prefill | `4,200 tok/s`（初期） | **`8,367.2 / 7,934.0 tok/s`**（TTFT `2.30 s / 4.85 s`、`spec=0` 時 `7,972.5`） | **`約 1.99 倍`高速化**（FN 16K `8,105.6` 超え） |
+| コード / JSON 編集（`T=0.0`, 420 tok） | `128.20 tok/s`（`spec=0`） | **`503.5–513.3 tok/s`**（`py_refactor 530.9–542.9` / `json_edit 476.6–490.3`） | **`4.00 倍`高速化**（`2/2` SHA-256 完全一致） |
+| Greedy 生成平均（`T=0.0`, code / prose / jp） | `125.11 tok/s`（`spec=0`） | **`210.2–214.6 tok/s`**（`code 246.9–263.2` / `prose 198.1–205.6` / `jp 186.0–190.6`） | **`+71.5%` 高速化**（`[THINK]` 推論 `199.1 tok/s`） |
+| 実用サンプリング平均（`T=0.6, p=0.95, k=20`, 7×3） | — | **`193.50 tok/s`**（`code 239.72` / `prose 179.89` / `jp 160.87`） | 厳密最大結合トラバーサル検証 |
+| ホールドアウト品質検証（純粋 BF16 対比 `12,862` tok） | BF16 PPL `11.5572` | **PPL `11.5074`（比 `0.9957`）** · 中央値 KLD **`0.00367`** · Top-1 一致 **`93.50%`**（数学 `98.10%` / 日本語 `97.88%`） | **PPL 劣化ゼロ** · GPU 単体テスト `26/26 PASS` |
 
 ### DeepSeek-V4.1-Flash-1214（2× R9700, TP=2, 完全無劣化）
 
@@ -217,3 +230,25 @@ export RADIANCE_DSPARK_WALK_FORM=1
 ## ライセンスと謝辞
 
 **Apache License 2.0** の下でライセンスされています — 詳細は [`LICENSE`](LICENSE) および [`NOTICE`](NOTICE)（Copyright 2026 Deadcode and the radiance contributors、上流リポジトリ：[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)）を参照してください。
+
+### 2× R9700 での Mistral 5 Nano（`NemoChonk-95B-A7B-Uncensored`）
+
+```bash
+git checkout mod/r9700-extreme-nemochonk
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=gfx1201
+cmake --build build -j $(nproc)
+
+# 1. HF チェックポイント（BF16 トランク＋OCP MXFP4 エキスパート）を master .rad に変換
+./build/bin/rad-convert \
+  --input /path/to/NemoChonk-Nano-95B-A7B-Uncensored \
+  --output /path/to/nemochonk-95b-uncensored-bf16-master.rad
+
+# 2. 119K トークンの純粋 BF16 RADGRAM2 ヘシアンから 53.44 GiB 無劣化 GPTQ+CD1 コンテナを生成
+CALIB=/path/to/radgram2_dir ./build/bin/rad-convert \
+  --input /path/to/nemochonk-95b-uncensored-bf16-master.rad \
+  --recipe data/recipes/mistral5-i8g128-bf16x12-gptq.recipe \
+  --output /path/to/nemochonk-95b-uncensored-i8g128.rad
+
+# 3. 起動（2× R9700 に 100% VRAM 常駐、40,960 BF16 コンテキスト）
+NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.sh
+```

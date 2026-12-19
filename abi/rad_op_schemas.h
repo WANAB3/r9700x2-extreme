@@ -696,6 +696,108 @@ static const RadOperandSpec kRadSo_336[] = { RAD_SO_IN("x"), RAD_SO_IN("seed"), 
 static const RadOperandSpec kRadSo_338[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_337[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_OUT("out") };
 
+
+/* Mistral 5 Nano (NemoChonk) ops */
+static const RadParamSpec kRadSp_m5_wide_read[] = {
+    RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_IO("n_stream"), RAD_SP_FO("eps"),
+    RAD_SP_IO("dual"), RAD_SP_IO("rot_i8"), RAD_SP_IO("group"), RAD_SP_S("dtype")
+};
+static const RadOperandSpec kRadSo_m5_wide_read[] = {
+    RAD_SO_IN("streams"), RAD_SO_WGT("w_read1"), RAD_SO_WGT("w_norm1"),
+    RAD_SO_WGTO("w_read2"), RAD_SO_WGTO("w_norm2"),
+    RAD_SO_OUT("out1"), RAD_SO_OUTO("out1_q"), RAD_SO_OUTO("out1_s"),
+    RAD_SO_OUTO("out2"), RAD_SO_OUTO("out2_q"), RAD_SO_OUTO("out2_s")
+};
+static const RadParamSpec kRadSp_m5_wide_write[] = {
+    RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_IO("n_stream"), RAD_SP_IO("init"),
+    RAD_SP_FO("max_forget"), RAD_SP_S("dtype")
+};
+static const RadOperandSpec kRadSo_m5_wide_write[] = {
+    RAD_SO_IO("streams"), RAD_SO_IN("update"), RAD_SO_WGTO("w_write"), RAD_SO_WGTO("w_ret")
+};
+static const RadParamSpec kRadSp_m5_relu[] = {
+    RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_FO("clamp"), RAD_SP_SO("out_mode"),
+    RAD_SP_S("dtype")
+};
+static const RadOperandSpec kRadSo_m5_relu[] = {
+    RAD_SO_IN("x"), RAD_SO_OUTO("y_bf16"), RAD_SO_OUTO("y_q"), RAD_SO_OUTO("y_s")
+};
+static const RadParamSpec kRadSp_m5_ar_wwrn[] = {
+    RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("world_size"), RAD_SP_IO("n_stream"),
+    RAD_SP_FO("max_forget"), RAD_SP_FO("eps"), RAD_SP_IO("dual"),
+    RAD_SP_IO("rot_i8"), RAD_SP_IO("group"), RAD_SP_S("dtype")
+};
+static const RadParamSpec kRadSp_m5_wwrn[] = {
+    RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_IO("n_stream"),
+    RAD_SP_FO("max_forget"), RAD_SP_FO("eps"), RAD_SP_IO("dual"),
+    RAD_SP_IO("rot_i8"), RAD_SP_IO("group"), RAD_SP_S("dtype")
+};
+static const RadOperandSpec kRadSo_m5_wwrn[] = {
+    RAD_SO_IO("streams"), RAD_SO_IO("update"), RAD_SO_INO("update2"),
+    RAD_SO_WGT("w_write"), RAD_SO_WGT("w_ret"),
+    RAD_SO_WGT("w_read1"), RAD_SO_WGT("w_norm1"),
+    RAD_SO_WGTO("w_read2"), RAD_SO_WGTO("w_norm2"),
+    RAD_SO_OUT("out1"), RAD_SO_OUTO("out1_q"), RAD_SO_OUTO("out1_s"),
+    RAD_SO_OUTO("out2"), RAD_SO_OUTO("out2_q"), RAD_SO_OUTO("out2_s")
+};
+static const RadParamSpec kRadSp_m5_gdp_dec[] = {
+    RAD_SP_I("q_len"), RAD_SP_I("n_head"), RAD_SP_I("head_k"), RAD_SP_I("head_v"),
+    RAD_SP_I("r"), RAD_SP_I("conv_width"), RAD_SP_FO("eps"), RAD_SP_FO("l2_eps"),
+    RAD_SP_IO("rot_i8"), RAD_SP_IO("group"), RAD_SP_S("dtype")
+};
+static const RadOperandSpec kRadSo_m5_gdp_dec[] = {
+    RAD_SO_IN("qkvz"), RAD_SO_IN("ab"), RAD_SO_WGT("w_conv"), RAD_SO_WGT("a_log"),
+    RAD_SO_WGT("dt_bias"), RAD_SO_WGT("o_norm"), RAD_SO_IO("conv_state"), RAD_SO_IN("conv_idx"),
+    RAD_SO_IO("state"), RAD_SO_IN("state_idx"), RAD_SO_INO("num_accepted"),
+    RAD_SO_IN("cu_seqlens"), RAD_SO_INO("spec_parent"),
+    RAD_SO_OUT("out"), RAD_SO_OUTO("out_q"), RAD_SO_OUTO("out_s")
+};
+static const RadParamSpec kRadSp_m5_gdp_pf[] = {
+    RAD_SP_I("M"), RAD_SP_I("n_head"), RAD_SP_I("head_k"), RAD_SP_I("head_v"),
+    RAD_SP_I("r"), RAD_SP_I("conv_width"), RAD_SP_FO("eps"), RAD_SP_FO("l2_eps"),
+    RAD_SP_IO("rot_i8"), RAD_SP_IO("group"), RAD_SP_S("dtype")
+};
+static const RadOperandSpec kRadSo_m5_gdp_pf[] = {
+    RAD_SO_IN("qkvz"), RAD_SO_IN("ab"), RAD_SO_WGT("w_conv"), RAD_SO_WGT("a_log"),
+    RAD_SO_WGT("dt_bias"), RAD_SO_WGT("o_norm"), RAD_SO_IO("conv_state"), RAD_SO_IN("conv_idx"),
+    RAD_SO_IO("state"), RAD_SO_IN("state_idx"), RAD_SO_IN("ctx_lens"),
+    RAD_SO_IN("cu_seqlens"), RAD_SO_OUT("out"), RAD_SO_OUTO("out_q"), RAD_SO_OUTO("out_s")
+};
+static const RadParamSpec kRadSp_m5_kv_store[] = {
+    RAD_SP_I("M"), RAD_SP_I("n_head_kv"), RAD_SP_I("head_dim"), RAD_SP_I("block_size"),
+    RAD_SP_S("dtype")
+};
+static const RadOperandSpec kRadSo_m5_kv_store[] = {
+    RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache")
+};
+static const RadParamSpec kRadSp_m5_idx_store[] = {
+    RAD_SP_I("M"), RAD_SP_I("dim"), RAD_SP_I("block_size"), RAD_SP_FO("eps"),
+    RAD_SP_S("dtype")
+};
+static const RadOperandSpec kRadSo_m5_idx_store[] = {
+    RAD_SO_IN("k_raw"), RAD_SO_WGT("w_norm"), RAD_SO_WGT("b_norm"),
+    RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_idx")
+};
+static const RadParamSpec kRadSp_m5_idx_topk[] = {
+    RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("dim"), RAD_SP_I("topk"),
+    RAD_SP_I("block_size"), RAD_SP_I("max_ctx"), RAD_SP_S("dtype")
+};
+static const RadOperandSpec kRadSo_m5_idx_topk[] = {
+    RAD_SO_IN("q_idx"), RAD_SO_IN("w_idx"), RAD_SO_IN("kv_idx"), RAD_SO_IN("block_table"),
+    RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_INO("spec_parent"),
+    RAD_SO_OUT("sel"), RAD_SO_OUT("n_sel")
+};
+static const RadParamSpec kRadSp_m5_mqa[] = {
+    RAD_SP_I("M"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_I("block_size"),
+    RAD_SP_I("topk"), RAD_SP_FO("scale"), RAD_SP_IO("rot_i8"), RAD_SP_IO("group"),
+    RAD_SP_S("dtype")
+};
+static const RadOperandSpec kRadSo_m5_mqa[] = {
+    RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("positions"),
+    RAD_SO_IN("cu_seqlens"), RAD_SO_INO("sel"), RAD_SO_INO("n_sel"), RAD_SO_INO("spec_parent"),
+    RAD_SO_OUT("out"), RAD_SO_OUTO("out_q"), RAD_SO_OUTO("out_s")
+};
+
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
     { "add", RAD_SCH_ARR(kRadSp_1), RAD_SCH_ARR(kRadSo_0), "y = a + b. An operand carrying exactly n elements against a taller output broadcasts along rows; nothing else broadcasts. With `div`, y = rd(rd(a + b) / div), rd y's dtype: the last sum of a mean taken pairwise." },
@@ -949,6 +1051,17 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "mhc_pre_partial", RAD_SCH_ARR(kRadSp_140), RAD_SCH_ARR(kRadSo_158), "mhc_pre's projection split by residual columns. Chunk c covers columns [c*chunk, (c+1)*chunk) of the hc*n row; for chunks [first, first+chunks) part[m, (c-first)*S + j] is the sum over the chunk of h*fn[j] for j < hc*(hc+2) and of h*h for j = hc*(hc+2), with S = hc*(hc+2)+1 rounded up to a multiple of 4 and the slots past the last zero. chunk divides hc*n. Tensor-parallel ranks each compute their chunks and an all_gather (row = chunks*S) joins them." },
     { "mhc_pre_rmsnorm_had_quant_i8g", RAD_SCH_ARR(kRadSp_258), RAD_SCH_ARR(kRadSo_290), "Fused mhc_pre + rmsnorm_had_quant_i8g at GLM/ERNIE-5.5's shape (n = 4096, hc = 4): collapses h in LDS (using x as projection-partial scratch; x is not populated with collapsed output), runs RMSNorm, writes optional out_bf16, applies FWHT128 and quantises to int8 codes + scales." },
     { "ministral_rope", RAD_SCH_ARR(kRadSp_141), RAD_SCH_ARR(kRadSo_159), "Ministral NeoX rotary with BF16 cos/sin and separately rounded products; V is unchanged." },
+    { "mistral5_ar_wide_write_read_norm", RAD_SCH_ARR(kRadSp_m5_ar_wwrn), RAD_SCH_ARR(kRadSo_m5_wwrn), "Mistral 5 fused 2-rank exact all-reduce (+ optional add) + 3-stream wide write + next wide read + RMSNorm (+ optional dual & FWHT128 i8g)." },
+    { "mistral5_dsa_index_store", RAD_SCH_ARR(kRadSp_m5_idx_store), RAD_SCH_ARR(kRadSo_m5_idx_store), "Mistral 5 DSA Lightning Indexer LayerNorm + paged BF16 key scatter." },
+    { "mistral5_dsa_score_topk", RAD_SCH_ARR(kRadSp_m5_idx_topk), RAD_SCH_ARR(kRadSo_m5_idx_topk), "Mistral 5 DSA Lightning Indexer 4-head ReLU score + deterministic radix top-k." },
+    { "mistral5_gdp_decode", RAD_SCH_ARR(kRadSp_m5_gdp_dec), RAD_SCH_ARR(kRadSo_m5_gdp_dec), "Mistral 5 fused Gated DeltaProduct decode/verify (chain and tree)." },
+    { "mistral5_gdp_prefill", RAD_SCH_ARR(kRadSp_m5_gdp_pf), RAD_SCH_ARR(kRadSo_m5_gdp_pf), "Mistral 5 fused Gated DeltaProduct varlen prefill." },
+    { "mistral5_kv_store", RAD_SCH_ARR(kRadSp_m5_kv_store), RAD_SCH_ARR(kRadSo_m5_kv_store), "Mistral 5 NoPE BF16 KV scatter into paged RAD_KV_FULL cache." },
+    { "mistral5_mqa_sparse_h256", RAD_SCH_ARR(kRadSp_m5_mqa), RAD_SCH_ARR(kRadSo_m5_mqa), "Mistral 5 NoPE Sparse/Dense MQA (n_kv_head=1, head_dim=256) with split-KV." },
+    { "mistral5_relu_sqr_clamp", RAD_SCH_ARR(kRadSp_m5_relu), RAD_SCH_ARR(kRadSo_m5_relu), "Mistral 5 clamped ReLU^2 with optional fused MXFP8 or FWHT128 i8g quant." },
+    { "mistral5_wide_read_norm", RAD_SCH_ARR(kRadSp_m5_wide_read), RAD_SCH_ARR(kRadSo_m5_wide_read), "Mistral 5 3-stream wide residual sigmoid read + RMSNorm (+ optional dual & FWHT128 i8g)." },
+    { "mistral5_wide_write", RAD_SCH_ARR(kRadSp_m5_wide_write), RAD_SCH_ARR(kRadSo_m5_wide_write), "Mistral 5 3-stream wide residual init broadcast or retention + write update." },
+    { "mistral5_wide_write_read_norm", RAD_SCH_ARR(kRadSp_m5_wwrn), RAD_SCH_ARR(kRadSo_m5_wwrn), "Mistral 5 single-rank fused (+ optional add) + 3-stream wide write + next wide read + RMSNorm (+ optional dual & FWHT128 i8g)." },
     { "mix_rows", RAD_SCH_ARR(kRadSp_142), RAD_SCH_ARR(kRadSo_160), "y[r, c] = sum_i w[i] x[r k + i, c], i < k: a Linear(k, 1) across k consecutive rows, f32 sum in ascending i rounded once; `M` is y's rows." },
     { "mla_attn", RAD_SCH_ARR(kRadSp_143), RAD_SCH_ARR(kRadSo_161), "Softmax over selected latent vectors used as both key and value; per-query page tables and visible lengths. `kv_dtype` may be i8 (D codes and two f16 half scales a row) or the rotated i6r / i4r caches (abi/rad_kv_i4r.h: two D/2-wide rotated halves, each coded at the dtype's width with its own f16 scale, (D/2)*bits/4 + 4 bytes a row)." },
     { "mla_attn_paged", RAD_SCH_ARR(kRadSp_144), RAD_SCH_ARR(kRadSo_162), "Dense causal latent attention over a paged cache whose token row is the latent then the rotated key part: score = scale * (q . latent + q_rope . rope), value = the latent; sequences as in attn_paged. With `gate`, out = bf16(bf16(out) * bf16(sigmoid(gate[head])))." },

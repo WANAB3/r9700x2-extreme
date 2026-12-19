@@ -21,6 +21,7 @@
 #include "r4d_ds41_sparse_shapes.inc"
 #include "r4d_ds41_ggml_shapes.inc"
 #include "r4d_ds41_walk_shapes.inc"
+#include "r4d_mistral5_shapes.inc"
 
 /* Decompressed MLA prefill ops (Ling-3.0, bailing_hybrid). */
 extern "C" int r4d_shape_mla_expand_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

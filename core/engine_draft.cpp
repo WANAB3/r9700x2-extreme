@@ -778,7 +778,9 @@ int Engine::tree_compact(int rows) {
                 q.row_bytes  = bits / 8;
                 q.n_head     = (int32_t)H;
                 q.copy_off   = (int32_t)pl->n_seq_states();
-                q.rec_elems  = (int32_t)rad_gdn_anchor_fstr(K, V);
+                q.rec_elems  = (p.kv_groups[g].name.find("gdp_state") != std::string::npos)
+                               ? 584
+                               : (int32_t)rad_gdn_anchor_fstr(K, V);
                 q.head_elems = V * K;
                 q.slot_elems = H * V * K;
             }

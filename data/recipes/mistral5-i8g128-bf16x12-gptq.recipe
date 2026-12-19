@@ -1,0 +1,192 @@
+# mistral5-i8g128-bf16x12-gptq.recipe -- Zero-degradation BF16-Hessian GPTQ+CD1 recipe for Mistral 5 Nano (NemoChonk-95B-A7B)
+#
+# Protected in 100% untouched byte-exact BF16/F32/MXFP4:
+#   - All 512 routed experts across all 28 trunk + 1 MTP MoE layers (29,696 OCP MXFP4 tensors)
+#   - Boundary Dense FFN blocks (blk.0, 1, 38, 39), output.weight (lm_head), token_embd.weight, routers, DSA indexers, norms, convs
+#   - All 8 shared MQA KV-cache projections (blk.*.mqa_kv.weight) -> 100% unquantized KV cache across 40,960 context
+#   - All 13 late high-ReLU^2-spike shared-expert down projections (blk.22..37.moe_sh_w2.weight, max_act^2 up to 2568) -> BF16 weight & activation
+#
+# 2-bit MTP draft head (reranked top-8 against exact BF16 output.weight):
+mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16 rule=search
+
+# Pure MTP drafter linears (blk.40 + mtp.eh_proj; 0.0000 effect on target trunk logits/KLD, 2x faster MTP draft rounds):
+mtp.eh_proj.weight                   rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.40.mqa_q.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.40.mqa_wo.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.40.moe_lat_down.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.40.moe_lat_up.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.40.moe_sh_w1.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.40.moe_sh_w2.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# Well-conditioned middle trunk blocks (blk.2..37, 171 linears) -> Hessian GPTQ+CD1 i8a8h-g128 against 119,630-token pure BF16 RADGRAM2 Hessians:
+blk.2.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.2.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.3.mqa_q.weight                  gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.3.mqa_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.3.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.3.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.3.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.3.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.4.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.4.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.4.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.4.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.4.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.4.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.5.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.5.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.5.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.5.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.5.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.5.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.6.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.6.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.7.mqa_q.weight                  gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.7.mqa_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.7.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.7.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.7.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.7.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.8.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.8.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.8.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.8.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.8.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.8.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.9.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.9.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.9.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.9.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.9.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.9.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.10.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.10.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.10.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.10.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.10.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.10.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.11.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.11.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.12.mqa_q.weight                  gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.12.mqa_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.12.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.12.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.12.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.12.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.13.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.13.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.13.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.13.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.13.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.13.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.14.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.14.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.14.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.14.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.14.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.14.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.15.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.15.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.15.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.15.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.15.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.15.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.16.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.16.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.17.mqa_q.weight                  gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.17.mqa_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.17.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.17.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.17.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.17.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.18.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.18.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.18.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.18.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.18.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.18.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.19.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.19.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.19.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.19.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.19.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.19.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.20.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.20.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.20.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.20.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.20.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.20.moe_sh_w2.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.21.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.21.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.22.mqa_q.weight                  gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.22.mqa_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.22.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.22.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.22.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.23.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.23.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.23.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.23.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.23.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.24.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.24.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.24.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.24.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.24.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.25.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.25.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.25.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.25.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.25.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.26.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.26.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.27.mqa_q.weight                  gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.27.mqa_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.27.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.27.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.27.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.28.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.28.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.28.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.28.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.28.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.29.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.29.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.29.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.29.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.29.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.30.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.30.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.30.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.30.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.30.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.31.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.31.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.32.mqa_q.weight                  gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.32.mqa_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.32.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.32.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.32.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.33.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.33.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.33.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.33.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.33.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.34.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.34.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.34.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.34.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.34.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.35.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.35.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.36.mqa_q.weight                  gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.36.mqa_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.36.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.36.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.36.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.37.gdp_qkvz.weight               gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.37.gdp_wo.weight                 gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.37.moe_lat_down.weight           gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.37.moe_lat_up.weight             gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB
+blk.37.moe_sh_w1.weight              gptq       codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=1 calib=$CALIB

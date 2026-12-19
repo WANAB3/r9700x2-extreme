@@ -84,7 +84,7 @@ set(RAD_GROUPED_TESTS
 set(RAD_TESTS_GPU_ONLY
     spechub_device_test r4d_swiglu_rows_device_test nemotron35_device_test
     r4d_ggml_wmma_device_test r4d_bf16_capacity_test glm_device_test
-    quant_ggml_gpu_test quant_tcq_gpu_test)
+    quant_ggml_gpu_test quant_tcq_gpu_test r4d_mistral5_device_test)
 
 # kbench_mutant_test runs rad-kbench itself against known-bad kernel libraries and exports core
 # symbols (ENABLE_EXPORTS ON), so it stays standalone beside rad_suite_tools.

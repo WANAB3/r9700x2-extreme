@@ -566,6 +566,10 @@ static const RadConstraint cHcCastTgateAdd[] = {
 #include "r4d_ds41_walk.inc"
 #undef R4D_DS41_SPECS
 
+#define R4D_MISTRAL5_SPECS
+#include "r4d_mistral5.inc"
+#undef R4D_MISTRAL5_SPECS
+
 static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
 
 /* ================================================================================ constraints
@@ -2554,7 +2558,7 @@ static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C_DIV("n_embd", 16),
                                                  C_IN("dtype", "bf16") };
-static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "256 2048 4096 5120"),
+static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "256 2048 3072 4096 5120"),
                                                  C_IN("dtype", "bf16") };
 /* The 8-bit head: n_embd on the 128 scale block, and no cap on M. The row relayouts the weight, so
  * it must cover the whole range; above a cap the bf16 projection would read the codes as bf16.
@@ -2853,6 +2857,10 @@ ROW_DEV_NOTUNE("attn_dense_ref_h128_bf16", "attn_dense_ref", "attn",
 #include "r4d_ds41_ggml.inc"
 #include "r4d_ds41_walk.inc"
 #undef R4D_DS41_ROWS
+
+#define R4D_MISTRAL5_ROWS
+#include "r4d_mistral5.inc"
+#undef R4D_MISTRAL5_ROWS
 
 ROW_DEV_NOTUNE("embed_attn_h64_bf16", "embed_attn", "attn",
     "Three-pass BF16 eager whole-segment attention",
@@ -6051,6 +6059,13 @@ extern "C" int rad_kernel_chain(int i) {
          * chained between two plain GEMMs measured slower (IQ4R-S-V4, 8 sequences: 77.4
          * against 76.5 ms). */
         "gemm_iq8r_nt_m16", "had_quant_act_iq8r", "rmsnorm_had_quant_iq8r",
+        /* Mistral 5 Nano (NemoChonk) decode chain */
+        "mistral5_wide_read_norm_bf16", "mistral5_wide_write_bf16",
+        "mistral5_relu_sqr_clamp_bf16", "mistral5_gdp_decode_k128_v64_r3",
+        "mistral5_kv_store_bf16", "mistral5_dsa_index_store_d128_bf16",
+        "mistral5_dsa_score_topk_d128_bf16", "mistral5_mqa_sparse_h256_bf16",
+        "mistral5_ar_wide_write_read_norm_bf16", "mistral5_wide_write_read_norm_bf16",
+        "moe_gemm_mxfp4a8",
         "gated_had_quant_iq8r", "gate_had_quant_iq8r",
         "gemm_bf16_nt_m16", "gemm_bf16_nt_m64",
         /* ...and its biased form (gemm_nt_bias at decode heights) */

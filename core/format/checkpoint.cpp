@@ -2909,6 +2909,10 @@ void Checkpoint::detect_import() {
             import_why_ = "ParoQuant's M2XFP4 here is not format m2xfp4 with 32-element groups, "
                           "8-element subgroups and rotation groups of 128, which is the one this "
                           "reads";
+    } else if (qm == "mistral5_mxfp4") {
+        /* Mistral 5 / NemoChonk: routed experts packed as U8 [N, K/2] E2M1 codes with
+         * U8 [N, K/32] UE8M0 `_scale` (group 32); trunk/MTP weights stay native BF16/F32. */
+        import_ = Import::Mistral5Mx;
     } else if (qm == "mxfp8") {
         /* The MXFP8 weight form, read by the Fp8Mx reader: `X.weight` E4M3 [N, K] beside
          * `X.weight_scale_inv` U8 [N, K/32], an e8m0 exponent byte per 1x32 group along K.
@@ -3181,6 +3185,15 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
                                         "_meta' beside its exponent plane, which the checkpoint's "
                                         "m2xfp4 grid stores the subgroup multipliers in");
         return register_mxfp4(w, e, mt);
+    }
+
+    if (im == Import::Mistral5Mx) {
+        const SrcTensor* w = find(name);
+        if (!w || w->rad_dtype != RAD_U8 || w->shape.size() != 2) return RAD_E_NOTFOUND;
+        const SrcTensor* e = find(name + "_scale");
+        if (!e) return RAD_E_NOTFOUND;
+        RAD_TRY(check_mxfp4_2d(w, e, RAD_U8, "UE8M0 exponent plane"));
+        return register_mxfp4(w, e, nullptr);
     }
 
     if (im == Import::ErnieMx) {

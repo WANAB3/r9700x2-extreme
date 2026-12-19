@@ -220,6 +220,8 @@ set(R4D_UNITS
   "r4d_ihc_bf16|"
   "r4d_dfly|"
   "r4d_idx_util|"
+  # Mistral 5 Nano (NemoChonk) RDNA4 kernels
+  "r4d_mistral5|"
 )
 
 set(R4D_SRC "")

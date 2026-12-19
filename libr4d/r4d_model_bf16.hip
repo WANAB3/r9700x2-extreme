@@ -565,17 +565,19 @@ __device__ __forceinline__ void logits_cols_q(
 
 // C columns a wave; the steps whose threads hold KLO + 1 chunks work XH_HI columns x RH_HI rows at
 // a time, the others XH_LO x RH_LO.
-template <uint32_t K, uint32_t C, uint32_t XH_HI, uint32_t RH_HI, uint32_t XH_LO, uint32_t RH_LO>
+template <uint32_t K, uint32_t C, uint32_t XH_HI, uint32_t RH_HI, uint32_t XH_LO, uint32_t RH_LO,
+          class CH = R4dUnchained>
 __global__ __launch_bounds__(kThreads) void logits_gemm_cols_k_kernel(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
     uint32_t M, uint32_t N, uint32_t a_ld, uint32_t c_ld) {
+    if (CH::on) r4d_chain_wait();
     static_assert(K % (kWave * kLgVec) == 0, "a wave's 32 lanes must hold the same chunk count");
     static_assert(C % XH_HI == 0 && C % XH_LO == 0 && kLgRows % RH_HI == 0 && kLgRows % RH_LO == 0,
                   "a step's columns and rows must divide the wave's");
     constexpr uint32_t KLO = K / kLgSpan, QB = (K % kLgSpan) / (kWave * kLgVec);
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint32_t j0 = (blockIdx.x * kWaves + wave) * C;
-    if (j0 >= N) return;
+    if (j0 < N) {
     for (uint32_t r0 = 0; r0 < M; r0 += kLgRows) {
         const uint32_t nr = (M - r0) < kLgRows ? (M - r0) : kLgRows;
         float v[C][kLgRows];
@@ -598,6 +600,8 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_k_kernel(
             if (lane < nr && j0 + x < N) c[(size_t)(r0 + lane) * c_ld + j0 + x] = out;
         }
     }
+    }
+    if (CH::on) r4d_chain_done();
 }
 
 }  // namespace
@@ -696,6 +700,14 @@ static int logits_gemm_bf16_cols_emit(long a, long w, long c, int M, int K, int 
     } else if (K == 2048) {
         hipLaunchKernelGGL((logits_gemm_cols_k_kernel<2048, kLgCols, kLgCols, kLgRows, kLgCols,
                                                        kLgRows>),
+                           grid, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
+                           (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
+                           (uint32_t)a_ld, (uint32_t)c_ld);
+    } else if (K == 3072) {
+        hipLaunchKernelGGL((chain ? logits_gemm_cols_k_kernel<3072, kLgCols, kLgCols, kLgRows,
+                                                              kLgCols, kLgRows, r4dchain>
+                                  : logits_gemm_cols_k_kernel<3072, kLgCols, kLgCols, kLgRows,
+                                                              kLgCols, kLgRows, R4dUnchained>),
                            grid, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
                            (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
                            (uint32_t)a_ld, (uint32_t)c_ld);
@@ -933,7 +945,7 @@ extern "C" int r4d_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     if (!r4d_contig(w)) return R4D_NO(RAD_E_STRIDE);
     const long long n_vocab = r4d_geti_or(a, "n_vocab", r4d_dim(w, 0));
     const long long n_embd  = r4d_geti_or(a, "n_embd", r4d_dim(w, 1));
-    if (n_vocab <= 0 || (n_embd != 256 && n_embd != 2048 && n_embd != 4096 && n_embd != 5120))
+    if (n_vocab <= 0 || (n_embd != 256 && n_embd != 2048 && n_embd != 3072 && n_embd != 4096 && n_embd != 5120))
         return R4D_NO(RAD_E_SHAPE);
     if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd)
         return R4D_NO(RAD_E_SHAPE);
@@ -944,7 +956,7 @@ extern "C" int r4d_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 16) || x_ld % 8)
         return R4D_NO(RAD_E_ALIGN);
-    const bool chain = n_embd == 256 && r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool chain = (n_embd == 256 || n_embd == 3072) && r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return logits_gemm_bf16_cols_emit(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd,
                                      (int)n_vocab, (int)x_ld, (int)y_ld,
                                      (long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;

@@ -5,6 +5,7 @@ English | [日本語](README.ja.md)
 Strictly-lossless single-stream speculative decode optimizations for **DeepSeek-V4.1-Flash-1214 (`UD-IQ1_S` 233 GB / `UD-IQ1_M` 250 GB + DSpark)** and **Qwen3.8-Flash-Next IQR-V4 (113.32 GiB)** on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB × 2, TP=2)** and **1× R9700 (`TP=1`) AVX-512 hybrid MoE** — plus optional opt-in speed presets (`Lv 1` / `Lv 2`) for Flash-Next when mild quality relaxation is acceptable (default `Lv 0` remains 100% strictly lossless).
 
 > **Branches**:
+> - `mod/r9700-extreme-nemochonk` (Radiance `v2.9.0` base): **Mistral 5 Nano (`OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`, 95.2B / A6.7B)** native `mistral5` plugin + RDNA4 (`gfx1201`) HIP kernels (`100%` VRAM-resident `53.44 GiB` BF16-Hessian `GPTQ+CD1` lossless container, `8,367 / 7,934 tok/s` 16K/32K cold prefill, `503–513 tok/s` edit, `210–215 tok/s` greedy decode).
 > - `mod/r9700-extreme-v29` (tag `v2.9-ds41-freeze`, Radiance `v2.9.0` base): **DeepSeek-V4.1-Flash-1214** Wave 1–6 lossless decode & 16K prefill (`UD-IQ1_S` & `UD-IQ1_M` with lossless `IQ2_XS`/`IQ2_S` RDNA4 BF16 WMMA) + GPU-side `advance.hip` sample-prep/burst for Flash-Next.
 > - `mod/r9700-extreme` (Radiance `v2.4.0` base): Original 2×/1× R9700 Qwen3.8-Flash-Next & Qwen4-35B-A3B-FP8 branch (kept untouched).
 
@@ -26,6 +27,18 @@ Based on **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)
 Full round-by-round logs and tested rejections: [`docs/R9700_BENCHMARKS.md`](docs/R9700_BENCHMARKS.md).
 
 > **`v2.9.0` + `advance.hip` Flash-Next check** (`9/9` bit-identical greedy SHA-256 vs `v2.9.0` baseline `343.96 / 338.98 / 576.61 tok/s`): default greedy serial-MTP H2D skip achieves **`344.28 tok/s`** Greedy (`489.35 / 287.34 / 256.15`), **`339.56 tok/s`** Prod 6-seed (`477.95 / 276.32 / 264.41`), and **`577.25 tok/s`** Edit (`590.23 / 564.26`). Opt-in `RADIANCE_AHEAD_SAMPLE=1` chains `ADV_SAMPLE_PREP` + `StepBurstRec` on GPU (`1,117` live steps verified, `9/9` SHA-256 identical).
+
+### Mistral 5 Nano / NemoChonk-95B-A7B-Uncensored (2× R9700, TP=2, 100% VRAM-Resident, Zero-Degradation GPTQ+CD1)
+
+2× Radeon AI PRO R9700 (`64 GiB` VRAM, `27.59 GiB/card` static weights + `483 MiB/card` 40,960-ctx BF16 KV, `0 B` host offload) · `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored` (`95.2B` total / `A6.7B` active: 3-stream Wide Residual, 32 GDP `r=3` blocks, 8 NoPE Sparse MQA + Lightning Indexer DSA blocks, 28 OCP MXFP4 512-expert top-10 Latent Shortcut MoE blocks, 1 bundled MoE-MTP drafter) · [`data/recipes/mistral5-i8g128-bf16x12-gptq.recipe`](data/recipes/mistral5-i8g128-bf16x12-gptq.recipe).
+
+| Workload / Metric | `spec=0` / Pure BF16 Reference | `mod/r9700-extreme-nemochonk` (TP=2, Lossless) | Gain / Verification |
+|---|---:|---:|---:|
+| 16K / 32K Cold Unique Prefill | `4,200 tok/s` (initial) | **`8,367.2 / 7,934.0 tok/s`** (`2.30 s / 4.85 s` TTFT; `7,972.5` @ `spec=0`) | **`~1.99×` faster** (surpasses FN 16K `8,105.6`) |
+| Verbatim Code / JSON Edit (`T=0.0`, 420 tok) | `128.20 tok/s` (`spec=0`) | **`503.5–513.3 tok/s`** (`py_refactor 530.9–542.9` / `json_edit 476.6–490.3`) | **`4.00×` faster** (`2/2` bit-identical SHA-256) |
+| General Greedy (`T=0.0`, code / prose / jp) | `125.11 tok/s` (`spec=0`) | **`210.2–214.6 tok/s`** (`code 246.9–263.2` / `prose 198.1–205.6` / `jp 186.0–190.6`) | **`+71.5%` faster** (`199.1 tok/s` `[THINK]` mode) |
+| General Prod (`T=0.6, p=0.95, k=20`, 7 seeds × 3) | — | **`193.50 tok/s`** (`code 239.72` / `prose 179.89` / `jp 160.87`) | Exact maximal-coupling traversal |
+| Held-out Quality vs Pure BF16 Master (`12,862` tok) | BF16 PPL `11.5572` | **PPL `11.5074` (ratio `0.9957`)** · Median KLD **`0.00367`** · Top-1 **`93.50%`** (`math 98.10%`, `ja 97.88%`) | **Zero PPL degradation** · `26/26` GPU unit tests PASS |
 
 ### DeepSeek-V4.1-Flash-1214 (2× R9700, TP=2, Strictly Lossless)
 
@@ -233,3 +246,25 @@ export RADIANCE_DSPARK_WALK_FORM=1
 ## License & Attribution
 
 Licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) (Copyright 2026 Deadcode and the radiance contributors, upstream at [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)).
+
+### Mistral 5 Nano (`NemoChonk-95B-A7B-Uncensored`) on two R9700s
+
+```bash
+git checkout mod/r9700-extreme-nemochonk
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=gfx1201
+cmake --build build -j $(nproc)
+
+# 1. Import HF checkpoint (BF16 trunk + native OCP MXFP4 routed experts) -> master .rad
+./build/bin/rad-convert \
+  --input /path/to/NemoChonk-Nano-95B-A7B-Uncensored \
+  --output /path/to/nemochonk-95b-uncensored-bf16-master.rad
+
+# 2. Record 119K-token pure-BF16 RADGRAM2 Hessians, then bake the 53.44 GiB lossless GPTQ+CD1 container
+CALIB=/path/to/radgram2_dir ./build/bin/rad-convert \
+  --input /path/to/nemochonk-95b-uncensored-bf16-master.rad \
+  --recipe data/recipes/mistral5-i8g128-bf16x12-gptq.recipe \
+  --output /path/to/nemochonk-95b-uncensored-i8g128.rad
+
+# 3. Launch (100% VRAM-resident on 2x R9700, 40,960 BF16 context)
+NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.sh
+```

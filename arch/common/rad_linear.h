@@ -1517,8 +1517,9 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
     mapped = true;
     RadEncoding enc{};
     const bool known = weight_enc(b, wn, &enc);
-    const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
-                       enc.plane[0].dtype == RAD_BF16;
+    const bool x12 = known && rad_enc_is(&enc, "bf16x12") && enc.n_planes > 0;
+    const bool plain = x12 || (known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
+                       enc.plane[0].dtype == RAD_BF16);
     /* The plain view reads the bf16 plane, not codes: pretending it were an int8 linear would
      * tell the block its producer may skip the bf16 plane (GateQuant's want_x). */
     const bool view = plain_bf16_view && known && !plain && lora_plain_view_enc(enc) &&
@@ -1614,8 +1615,9 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
     const char* sw = stored ? stored : wn;
     RadEncoding enc{};
     const bool known = weight_enc(b, sw, &enc);
-    const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
-                       enc.plane[0].dtype == RAD_BF16;
+    const bool x12 = known && rad_enc_is(&enc, "bf16x12") && enc.n_planes > 0;
+    const bool plain = x12 || (known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
+                       enc.plane[0].dtype == RAD_BF16);
     /* A quantised linear inside a model that also holds bf16 linears (DeepSeek's mixed trunk)
      * takes its own form; only an unquantised weight is read at bf16. */
     const bool quant = known && (linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_wnh(enc));
@@ -1698,15 +1700,16 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         /* A plain view over the stored encoding takes the codes' dtype and the logical extents
          * (RadWeightDecl, spec §4.3); the reading kernel's layout hook relayouts the planes to
          * plain bf16, the form the core's LoRA pools and weight_share expect (lora.cpp). */
-        w_dtype = view ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
+        w_dtype = view ? (uint32_t)RAD_I8 : (x12 ? enc.plane[0].dtype : (uint32_t)RAD_BF16);
         w = view ? decl_view(b, wn, nullptr, "codes,scale", RAD_I8, { N, K }, access, shard, grp,
                              rp.w, rp.n)
-                 : decl_w_n(b, wn, RAD_BF16, { N, K }, access, shard, grp, 0, rp.w, rp.n);
+                 : decl_w_n(b, wn, w_dtype, { N, K }, access, shard, grp, 0, rp.w, rp.n);
         if (!w) return RAD_E_INVAL;
         if (span_hi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
         op = rw(b, RAD_OP(b, "gemm_nt",
                    RAD_PARAMS(RAD_RANGE("M", lo, max_rows > 0 ? max_rows : g.max_tok),
-                              RAD_INT("N", N), RAD_INT("K", K), RAD_STR("dtype", g.dtype)),
+                              RAD_INT("N", N), RAD_INT("K", K),
+                              RAD_STR("dtype", x12 ? "bf16x12" : g.dtype)),
                    RAD_WEIGHTS(w)),
                { a.x }, { y });
         return op ? RAD_OK : RAD_E_INVAL;

@@ -1076,6 +1076,7 @@ int r4d_rad_attn_dense_ref_h128(const RadArgs*, RadStream);
 #include "r4d_ds41_sparse.h"
 #include "r4d_ds41_ggml.h"
 #include "r4d_ds41_walk.h"
+#include "r4d_mistral5.h"
 
 
 /* Hy4Flash RDNA4 entry points and shape hooks */
