@@ -30,7 +30,7 @@
 
 ### Mistral 5 Nano / NemoChonk-95B-A7B-Uncensored（2× R9700, TP=2, 100% VRAM 常駐, 無劣化 GPTQ+CD1）
 
-2× Radeon AI PRO R9700（計 `64 GiB` VRAM、重み `27.59 GiB/枚` ＋ 40,960 コンテキスト BF16 KV `483 MiB/枚`、ホストオフロード `0 B`） · `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`（総パラメータ `95.2B` / 活性 `A6.7B`: 3 ストリーム Wide Residual、GDP `r=3` × 32 層、NoPE Sparse MQA + Lightning Indexer DSA × 8 層、OCP MXFP4 512 エキスパート top-10 Latent Shortcut MoE × 28 層、同梱 MoE-MTP ドラフター） · [`data/recipes/mistral5-i8g128-bf16x12-gptq.recipe`](data/recipes/mistral5-i8g128-bf16x12-gptq.recipe)。
+2× Radeon AI PRO R9700（計 `64 GiB` VRAM、重み `27.59 GiB/枚` ＋ 65,536 コンテキスト BF16 KV `483 MiB/枚`、ホストオフロード `0 B`） · `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`（総パラメータ `95.2B` / 活性 `A6.7B`: 3 ストリーム Wide Residual、GDP `r=3` × 32 層、NoPE Sparse MQA + Lightning Indexer DSA × 8 層、OCP MXFP4 512 エキスパート top-10 Latent Shortcut MoE × 28 層、同梱 MoE-MTP ドラフター） · [`data/recipes/mistral5-i8g128-bf16x12-gptq.recipe`](data/recipes/mistral5-i8g128-bf16x12-gptq.recipe)。
 
 | ワークロード / 指標 | `spec=0` / 純粋 BF16 基準 | `mod/r9700-extreme-nemochonk`（TP=2, 無劣化） | 向上幅 / 検証結果 |
 |---|---:|---:|---:|
@@ -39,6 +39,18 @@
 | Greedy 生成平均（`T=0.0`, code / prose / jp） | `125.11 tok/s`（`spec=0`） | **`210.2–214.6 tok/s`**（`code 246.9–263.2` / `prose 198.1–205.6` / `jp 186.0–190.6`） | **`+71.5%` 高速化**（`[THINK]` 推論 `199.1 tok/s`） |
 | 実用サンプリング平均（`T=0.6, p=0.95, k=20`, 7×3） | — | **`193.50 tok/s`**（`code 239.72` / `prose 179.89` / `jp 160.87`） | 厳密最大結合トラバーサル検証 |
 | ホールドアウト品質検証（純粋 BF16 対比 `12,862` tok） | BF16 PPL `11.5572` | **PPL `11.5074`（比 `0.9957`）** · 中央値 KLD **`0.00367`** · Top-1 一致 **`93.50%`**（数学 `98.10%` / 日本語 `97.88%`） | **PPL 劣化ゼロ** · GPU 単体テスト `26/26 PASS` |
+
+#### 公式 BetterBench 実測（`v26.12.2.2`, `corpus v1.0`, コールド nonce, `T=0.7, top_p=0.95, top_k=20`）
+
+- **Cold Prefill スイープ（`--prefill`、65,536 コンテキスト 100% VRAM 常駐 BF16 KV）**:
+  - `2K`（`1,534` tok）: TTFT p50 **`204.4 ms`** · **`7,606.9 tok/s`**（`1% low 7,275.7` / `99% 7,662.3`）
+  - `8K`（`5,962` tok）: TTFT p50 **`742.6 ms`** · **`8,104.4 tok/s`**（`1% low 7,355.6` / `99% 8,130.1`）
+  - `16K`（`11,990` tok）: TTFT p50 **`1,451.0 ms`** · **`8,258.1 tok/s`**（`1% low 8,251.2` / `99% 8,263.1`）
+  - `32K`（`23,730` tok）: TTFT p50 **`2,921.6 ms`** · **`8,122.2 tok/s`**（`1% low 8,066.8` / `99% 8,149.6`）
+  - `64K`（`47,626` tok）: TTFT p50 **`6,194.2 ms`** · **`7,695.1 tok/s`**（`1% low 7,667.8` / `99% 7,697.1`）
+- **Single-Stream Decode（`--decode`、全 8 カテゴリ × 10 パス計測）**:
+  - **直接回答（`reasoning-effort: none`）**: 加重総合中央値 **`215.6 tok/s`**（`TTFT p50 ≈ 39 ms`, `update p99 ≈ 22.0 ms`）— `file_edit` **`269.9`**（`3.91 tok/upd`）· `json` **`267.0`**（`3.50`）· `math` **`218.9`**（`3.31`）· `summarization` **`218.6`**（`3.24`）· `code` **`215.5`**（`3.27`）· `chat` **`207.5`**（`2.46`）· `reasoning` **`192.5`**（`2.37`）· `prose` **`157.3`**（`1.70`）
+  - **Thinking 有効（`reasoning-effort: low`）**: 加重総合中央値 **`208.5 tok/s`**（`TTFT p50 ≈ 55 ms`, `update p99 ≈ 21.4 ms`）— `json` **`238.1`** · `file_edit` **`228.3`** · `summarization` **`224.7`** · `math` **`222.1`** · `code` **`214.3`** · `chat` **`189.4`** · `reasoning` **`181.3`** · `prose` **`179.7`**
 
 ### DeepSeek-V4.1-Flash-1214（2× R9700, TP=2, 完全無劣化）
 
@@ -249,6 +261,6 @@ CALIB=/path/to/radgram2_dir ./build/bin/rad-convert \
   --recipe data/recipes/mistral5-i8g128-bf16x12-gptq.recipe \
   --output /path/to/nemochonk-95b-uncensored-i8g128.rad
 
-# 3. 起動（2× R9700 に 100% VRAM 常駐、40,960 BF16 コンテキスト）
+# 3. 起動（2× R9700 に 100% VRAM 常駐、65,536 BF16 コンテキスト）
 NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.sh
 ```
