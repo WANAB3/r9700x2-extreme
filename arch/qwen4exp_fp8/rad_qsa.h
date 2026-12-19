@@ -65,6 +65,12 @@ struct QsaIndexer {
          * wider than them is one sequence (RadBuildCtx::max_mixed_tok); such a step scores and
          * selects in windows of this many rows (step()). */
         int64_t     plane_rows = 0;
+        /* Phase 5C PHOTON 2-level hierarchical QSA (RADIANCE_QSA_HIER=off|exact|topN):
+         * hier_mode: 0=off, 1=exact (provably bit-exact box-UB), 2=topN (coarse-to-fine). */
+        int64_t     hier_mode       = 0;
+        int64_t     hier_group      = 16;
+        int64_t     hier_nsup       = 512;
+        int64_t     hier_min_blocks = 4096;
     };
 
     /* `qk` is the whole projection (`heads` query heads, then one raw key head); `q` is the query
@@ -103,6 +109,12 @@ struct QsaIndexer {
          * step by `rope_table` for the attention block; the indexer rotates at the same `rot`,
          * `theta` and `scale`. Without it the unfused per-head norms run. */
         rad_buf cos_sin = 0;
+        /* Phase 5A multi-seq window clamp buffers (when plane_rows > 0) */
+        rad_buf wcu     = 0;   /* [max_seqs + 1] i32 */
+        rad_buf wmeta   = 0;   /* [2] i32: {w0, win} */
+        /* Phase 5C L2 super-block transient buffers (when hier_mode > 0) */
+        rad_buf l2_mid  = 0;   /* [max_sblocks, head_dim] bf16 */
+        rad_buf l2_rad  = 0;   /* [max_sblocks, head_dim] bf16 */
     };
 
     Geom       g{};
@@ -117,6 +129,7 @@ struct QsaIndexer {
      * bound, since the cos/sin table is filled only for steps at or under it. */
     int64_t     qprep_rows = 0;
     rad_op      op_work = 0, op_bkey = 0, op_tail = 0, op_wpt = 0, op_score = 0, op_select = 0;
+    rad_op      op_wcu = 0, op_l2_build = 0, op_l2_score = 0, op_l2_refine = 0;
 
     bool on() const { return op_rope != 0; }
 
@@ -135,7 +148,8 @@ struct QsaIndexer {
      * buffers are the model's, live across its layers, and nothing else writes them). The default
      * makes it at every layer. */
     void step(RadCtx* c, const ActQ& in, const RadBatch* batch,
-              const int32_t* win_cu = nullptr, int use = kQsaSelect, bool first = true) const;
+              const int32_t* win_cu = nullptr, int use = kQsaSelect, bool first = true,
+              int32_t* wmeta_h = nullptr) const;
     /* Stores the pass's block keys and tail exactly as step() does, with no query, score or
      * selection (see AttnGatedQ::store_kv). */
     void store(RadCtx* c, const ActQ& in, const RadBatch* batch) const;
@@ -324,6 +338,36 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                       RAD_NOWEIGHTS),
                   {w.score, w.nc}, {w.sel, w.nsel, w.sequ});
 
+    if (w.wcu && w.wmeta) {
+        op_wcu = rw(b, RAD_OP(b, "qsa_win_cu", RAD_PARAMS(RAD_INT("seqs", g.max_seqs)), RAD_NOWEIGHTS),
+                    {w.wmeta}, {w.wcu});
+        if (!op_wcu) return RAD_E_INVAL;
+    }
+    if (c.hier_mode > 0 && c.head_dim == 128 && c.heads == 4 && w.l2_mid && w.l2_rad) {
+        const int64_t hrows = c.plane_rows > 0 ? c.plane_rows : g.max_tok;
+        op_l2_build = rw(b, RAD_OP(b, "qsa_l2_build",
+                            RAD_PARAMS(RAD_INT("blocks", c.max_blocks), RAD_INT("n", c.head_dim),
+                                       RAD_INT("group", c.hier_group), RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS),
+                         {w.nc}, {w.l2_mid, w.l2_rad});
+        op_l2_score = rw(b, RAD_OP(b, "qsa_l2_score",
+                            RAD_PARAMS(RAD_RANGE("M", 1, hrows), RAD_INT("blocks", c.max_blocks),
+                                       RAD_INT("n", c.head_dim), RAD_INT("heads", c.heads),
+                                       RAD_INT("group", c.hier_group), RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS),
+                         {w.q, w.l2_mid, w.l2_rad, w.nc}, {w.score});
+        op_l2_refine = rw(b, RAD_OP(b, "qsa_l2_refine",
+                             RAD_PARAMS(RAD_RANGE("M", 1, hrows), RAD_INT("blocks", c.max_blocks),
+                                        RAD_INT("n", c.head_dim), RAD_INT("heads", c.heads),
+                                        RAD_INT("topk", c.topk), RAD_INT("ratio", c.ratio),
+                                        RAD_INT("group", c.hier_group), RAD_INT("n_sup", c.hier_nsup),
+                                        RAD_INT("exact", c.hier_mode == 1 ? 1 : 0),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_NOWEIGHTS),
+                          {w.q, w.score, w.nc}, {w.sel, w.nsel, w.sequ});
+        if (!op_l2_build || !op_l2_score || !op_l2_refine) return RAD_E_INVAL;
+    }
+
     /* When the attention group streams, the attention block resolves `sel` to ring slots after its
      * layer's store (AttnGatedQ::step); prefill runs on the stage and never resolves. */
     return RAD_OK;
@@ -440,7 +484,7 @@ inline void QsaIndexer::store(RadCtx* c_, const ActQ& in, const RadBatch* batch)
 }
 
 inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
-                             const int32_t* win_cu, int use, bool first) const {
+                             const int32_t* win_cu, int use, bool first, int32_t* wmeta_h) const {
     if (!on()) return;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const int64_t qw = c.heads * c.head_dim;
@@ -520,28 +564,78 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
      * in one pass over the step, and a row two windows share is written twice with the same
      * bytes. */
     const int64_t PR = c.plane_rows > 0 ? c.plane_rows : T;
+    /* Phase 5C: PHOTON 2-level hierarchical QSA on long single-seq prefill chunks. */
+    if (op_l2_build && S == 1 && T >= 64 && live > c.hier_min_blocks) {
+        const int64_t live2 = (live + c.hier_group - 1) / c.hier_group;
+        RAD_ISSUE_N(c_, op_l2_build, live2,
+                    kv_cache(kv_bk, layer),
+                    praw2(bkb->block_table, RAD_I32, 1, bkb->block_table_pitch),
+                    brows(w.nc, 1), brows(w.l2_mid, live2), brows(w.l2_rad, live2));
+        for (int64_t w0 = 0; w0 < T; w0 += PR) {
+            const int64_t win = (w0 + PR <= T) ? PR : (T - w0);
+            RAD_ISSUE_N(c_, op_l2_score, win,
+                        brow_slice(w.q, w0, win, qw),
+                        brows(w.l2_mid, live2), brows(w.l2_rad, live2), brows(w.nc, 1),
+                        bcol_at(w.score, 0, c.max_blocks, 0, live2, win));
+            RAD_ISSUE_N(c_, op_l2_refine, win,
+                        brow_slice(w.q, w0, win, qw), kv_cache(kv_bk, layer),
+                        praw2(bkb->block_table, RAD_I32, 1, bkb->block_table_pitch),
+                        praw2(atb->block_table, RAD_I32, 1, atb->block_table_pitch),
+                        brows(w.nc, 1), praw(batch->positions + w0, RAD_I32, win),
+                        bcol_at(w.score, 0, c.max_blocks, 0, live2, win),
+                        brow_slice(w.sel, w0, win, c.topk + 1), brow_slice(w.nsel, w0, win, 1),
+                        brow_slice(w.sequ, w0, win, 1));
+        }
+        return;
+    }
+
     if (T > PR) {
-        if (S != 1 || !win_cu) {
-            rad_step_fail(c_, "qsa: a step wider than the score plane must be one sequence with "
-                              "its window bounds (RadBuildCtx::max_mixed_tok)");
+        if (S == 1 && win_cu) {
+            for (int64_t w0 = 0;;) {
+                RAD_ISSUE_N(c_, op_score, PR,
+                            brow_slice(w.q, w0, PR, qw), kv_cache(kv_bk, layer),
+                            praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
+                            praw(win_cu, RAD_I32, 2), brows(w.nc, S),
+                            bcol_at(w.score, 0, c.max_blocks, 0, live, PR));
+                RAD_ISSUE_N(c_, op_select, PR,
+                            bcol_at(w.score, 0, c.max_blocks, 0, live, PR),
+                            praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
+                            brows(w.nc, S), praw(batch->positions + w0, RAD_I32, PR),
+                            praw(win_cu, RAD_I32, 2),
+                            brow_slice(w.sel, w0, PR, c.topk + 1), brow_slice(w.nsel, w0, PR, 1),
+                            brow_slice(w.sequ, w0, PR, 1));
+                if (w0 + PR >= T) break;
+                w0 = w0 + PR + PR <= T ? w0 + PR : T - PR;
+            }
             return;
         }
-        for (int64_t w0 = 0;;) {
-            RAD_ISSUE_N(c_, op_score, PR,
-                        brow_slice(w.q, w0, PR, qw), kv_cache(kv_bk, layer),
-                        praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
-                        praw(win_cu, RAD_I32, 2), brows(w.nc, S),
-                        bcol_at(w.score, 0, c.max_blocks, 0, live, PR));
-            RAD_ISSUE_N(c_, op_select, PR,
-                        bcol_at(w.score, 0, c.max_blocks, 0, live, PR),
-                        praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
-                        brows(w.nc, S), praw(batch->positions + w0, RAD_I32, PR),
-                        praw(win_cu, RAD_I32, 2),
-                        brow_slice(w.sel, w0, PR, c.topk + 1), brow_slice(w.nsel, w0, PR, 1),
-                        brow_slice(w.sequ, w0, PR, 1));
-            if (w0 + PR >= T) break;
-            w0 = w0 + PR + PR <= T ? w0 + PR : T - PR;
+        if (op_wcu && wmeta_h) {
+            const RadStream s_st = rad_stream(c_);
+            int64_t wi = 0;
+            for (int64_t w0 = 0; w0 < T; w0 += PR, ++wi) {
+                const int64_t win = (w0 + PR <= T) ? PR : (T - w0);
+                wmeta_h[wi * 2 + 0] = (int32_t)w0;
+                wmeta_h[wi * 2 + 1] = (int32_t)win;
+                rad_memcpy_async(rad_buf_ptr(c_, w.wmeta), wmeta_h + wi * 2, 2 * sizeof(int32_t), s_st);
+                RAD_ISSUE_N(c_, op_wcu, S,
+                            praw(batch->cu_seqlens, RAD_I32, S + 1), brows(w.wmeta, 2),
+                            brows(w.wcu, S + 1));
+                RAD_ISSUE_N(c_, op_score, win,
+                            brow_slice(w.q, w0, win, qw), kv_cache(kv_bk, layer),
+                            praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
+                            brows(w.wcu, S + 1), brows(w.nc, S),
+                            bcol_at(w.score, 0, c.max_blocks, 0, live, win));
+                RAD_ISSUE_N(c_, op_select, win,
+                            bcol_at(w.score, 0, c.max_blocks, 0, live, win),
+                            praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
+                            brows(w.nc, S), praw(batch->positions + w0, RAD_I32, win),
+                            brows(w.wcu, S + 1),
+                            brow_slice(w.sel, w0, win, c.topk + 1), brow_slice(w.nsel, w0, win, 1),
+                            brow_slice(w.sequ, w0, win, 1));
+            }
+            return;
         }
+        rad_step_fail(c_, "qsa: a step wider than the score plane requires win_cu or qsa_win_cu");
         return;
     }
     RAD_ISSUE_N(c_, op_score, T,

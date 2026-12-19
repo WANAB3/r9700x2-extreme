@@ -352,6 +352,10 @@ REF_OP_DECL(ref_qsa_score);
 REF_OP_DECL(ref_qsa_select);
 REF_OP_DECL(ref_qsa_tail_store);
 REF_OP_DECL(ref_qsa_work);
+REF_OP_DECL(ref_qsa_win_cu);
+REF_OP_DECL(ref_qsa_l2_build);
+REF_OP_DECL(ref_qsa_l2_score);
+REF_OP_DECL(ref_qsa_l2_refine);
 /* the residency map between a streamed group's block ids and its ring slots (ref_kvstream.cpp) */
 REF_OP_DECL(ref_kv_resolve);
 REF_OP_DECL(ref_dflash_conv);

@@ -296,6 +296,11 @@ struct Model {
     rad_buf   b_pipe_cu = 0;
     int32_t*  pipe_cu_h = nullptr;
     bool      pipe_cu_tried = false;
+    rad_buf   b_qsa_win_cu = 0;
+    int32_t*  qsa_win_cu_h = nullptr;
+    bool      qsa_win_cu_tried = false;
+    int32_t*  qsa_wmeta_h = nullptr;
+    bool      qsa_wmeta_tried = false;
 
     std::vector<Layer> layers;
 
@@ -439,6 +444,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * same rank (every rebuild, every test case) otherwise overwrites the pointer and leaks the
      * pin. The copy is read only by a step's memcpys, and no step runs across a declare. */
     if (m.pipe_cu_h) rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+    if (m.qsa_win_cu_h) rad_dev_free(m.qsa_win_cu_h, RAD_MEM_HOST_PINNED);
+    if (m.qsa_wmeta_h)  rad_dev_free(m.qsa_wmeta_h,  RAD_MEM_HOST_PINNED);
     m = Model{};
     m.nm = Names(ctx->scope ? ctx->scope : "");
     Names& nm = m.nm;
@@ -1080,9 +1087,58 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * pass (QsaIndexer::step, with the bounds in b_pipe_cu). The plane is the largest buffer
          * the span would otherwise grow, max_ctx / ratio floats a query row (512 MiB more at 4096
          * rows and 256K of context). */
-        const int64_t qsa_rows = (m.span_on && ctx->max_mixed_tok <= m.piece_rows)
-                                     ? m.piece_rows : g.max_tok;
+        int64_t qsa_rows = (m.span_on && ctx->max_mixed_tok <= m.piece_rows)
+                               ? m.piece_rows : g.max_tok;
+        {
+            /* Phase 5A: cap QSA score plane VRAM (default 256 MiB; 0 disables) using bit-exact
+             * plane_rows tiling. At 200K context saves 137.33 MiB VRAM/card (+116 static experts);
+             * at 1M context cuts 2048 -> 256 MiB (-1.75 GiB VRAM/card). */
+            int64_t cap_mib = 256;
+            if (const char* ev = std::getenv("RADIANCE_QSA_SCORE_MIB"))
+                cap_mib = std::strtoll(ev, nullptr, 10);
+            if (cap_mib > 0 && m.qsacfg.max_blocks > 0 &&
+                qsa_rows * m.qsacfg.max_blocks * 4 > (cap_mib << 20)) {
+                int64_t cap_rows = ((cap_mib << 20) / 4) / m.qsacfg.max_blocks;
+                cap_rows = (cap_rows / 16) * 16;
+                const int64_t min_r = g.max_tok < 64 ? g.max_tok : 64;
+                if (cap_rows < min_r) cap_rows = min_r;
+                if (cap_rows < qsa_rows) {
+                    const int64_t saved_mib = (qsa_rows - cap_rows) * m.qsacfg.max_blocks * 4 / (1024 * 1024);
+                    rad_note(b, "QSA: tiling score plane %lld -> %lld rows (RADIANCE_QSA_SCORE_MIB=%lld, saves %lld MiB VRAM, bit-exact)",
+                             (long long)qsa_rows, (long long)cap_rows, (long long)cap_mib, (long long)saved_mib);
+                    qsa_rows = cap_rows;
+                }
+            }
+        }
         m.qsacfg.plane_rows = qsa_rows < g.max_tok ? qsa_rows : 0;
+        m.b_qsa_win_cu = decl_b(b, nm.f("qsa_win_cu"), RAD_I32, {2}, RAD_BUF_PERSIST);
+        m.qsaw.wcu     = decl_b(b, nm.f("qsa_wcu"),    RAD_I32, {g.max_seqs + 1});
+        m.qsaw.wmeta   = decl_b(b, nm.f("qsa_wmeta"),  RAD_I32, {2});
+        if (const char* hev = std::getenv("RADIANCE_QSA_HIER")) {
+            if (std::strcmp(hev, "exact") == 0) {
+                m.qsacfg.hier_mode = 1;
+                m.qsacfg.hier_nsup = 256;
+            } else if (std::strncmp(hev, "top", 3) == 0 && hev[3] >= '0' && hev[3] <= '9') {
+                const int64_t ns = std::strtoll(hev + 3, nullptr, 10);
+                if (ns >= 16) {
+                    m.qsacfg.hier_mode = 2;
+                    m.qsacfg.hier_nsup = ns;
+                }
+            }
+            if (m.qsacfg.hier_mode > 0 && m.qsacfg.head_dim == 128 && m.qsacfg.heads == 4) {
+                if (const char* gev = std::getenv("RADIANCE_QSA_HIER_GROUP")) {
+                    const int64_t gr = std::strtoll(gev, nullptr, 10);
+                    if (gr >= 4 && gr <= 64) m.qsacfg.hier_group = gr;
+                }
+                const int64_t max_sb = (m.qsacfg.max_blocks + m.qsacfg.hier_group - 1) / m.qsacfg.hier_group;
+                m.qsaw.l2_mid = decl_b(b, nm.f("qsa_l2_mid"), g.act_dtype, {max_sb, m.qsacfg.head_dim});
+                m.qsaw.l2_rad = decl_b(b, nm.f("qsa_l2_rad"), g.act_dtype, {max_sb, m.qsacfg.head_dim});
+                rad_note(b, "QSA: PHOTON 2-level hierarchical index enabled (mode=%s, G=%lld, n_sup=%lld, max_sb=%lld, scratch=%.2f MiB)",
+                         m.qsacfg.hier_mode == 1 ? "exact" : "topN",
+                         (long long)m.qsacfg.hier_group, (long long)m.qsacfg.hier_nsup, (long long)max_sb,
+                         (double)(max_sb * m.qsacfg.head_dim * 4) / (1024.0 * 1024.0));
+            }
+        }
         /* One row per query, not per sequence (arch/common/rad_qsa.h). The score plane is the
          * only buffer whose size is the product of two deployment bounds, so an oversized one is
          * refused here, naming the two flags, rather than failing later as an allocation. */
@@ -2084,6 +2140,34 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     return d;
 }
 
+static const int32_t* qsa_win_bounds(RadCtx* c, const RadBatch* batch, Model& m,
+                                      const int32_t* pcu, bool upload) {
+    if (m.qsacfg.plane_rows <= 0 || !m.b_qsa_win_cu) return pcu;
+    if (!m.qsa_win_cu_tried) {
+        m.qsa_win_cu_tried = true;
+        m.qsa_win_cu_h = (int32_t*)rad_dev_alloc(2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (m.qsa_win_cu_h) {
+            m.qsa_win_cu_h[0] = 0;
+            m.qsa_win_cu_h[1] = (int32_t)m.qsacfg.plane_rows;
+        }
+    }
+    if (!m.qsa_win_cu_h) return pcu;
+    int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_qsa_win_cu);
+    if (upload && batch->n_tok > m.qsacfg.plane_rows && batch->n_seq == 1)
+        rad_memcpy_async(d, m.qsa_win_cu_h, 2 * sizeof(int32_t), rad_stream(c));
+    return d;
+}
+
+static int32_t* qsa_wmeta_host(Model& m) {
+    if (m.qsacfg.plane_rows <= 0) return nullptr;
+    if (!m.qsa_wmeta_tried) {
+        m.qsa_wmeta_tried = true;
+        const int64_t max_w = (m.g.max_tok + m.qsacfg.plane_rows - 1) / m.qsacfg.plane_rows + 2;
+        m.qsa_wmeta_h = (int32_t*)rad_dev_alloc(max_w * 2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+    }
+    return m.qsa_wmeta_h;
+}
+
 /* The DFlash2 taps of target layer `li`: called once layer li + 1's HC read has left its normed
  * block input in `a_x.x`, it copies those rows into the tap's column slice (Model::op_tap). */
 static void issue_taps(RadCtx* c, const Model& m, int64_t li, int64_t T) {
@@ -2152,7 +2236,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         ArPieces pc{};
         pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu;
         if (l.full) {
-            l.qsa.step(c, l.attn.w.h, batch, pcu, l.attn.qsa_use(batch), qsa_first);
+            l.qsa.step(c, l.attn.w.h, batch, qsa_win_bounds(c, batch, m, pcu, qsa_first), l.attn.qsa_use(batch), qsa_first, qsa_wmeta_host(m));
             if (l.qsa.on()) qsa_first = false;
             l.attn.step(c, batch, false, &pc);
         }
@@ -2278,7 +2362,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
                 l.attn.step(c, batch, true, nullptr, &so);
                 sd.flush();
             } else {
-                l.qsa.step(c, l.attn.w.h, batch, pcu, use, qsa_first);
+                l.qsa.step(c, l.attn.w.h, batch, qsa_win_bounds(c, batch, m, pcu, qsa_first), use, qsa_first, qsa_wmeta_host(m));
                 l.attn.step(c, batch);
             }
             if (l.qsa.on()) qsa_first = false;
@@ -2343,7 +2427,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         /* The n-gram rows of the pass's newest tokens, for the verify step that runs them:
          * hashed ahead of the head, fetched once the whole pass is issued (PleLayer::hint_ids). */
         if (m.ple_layer >= 0) m.ple.hint_ids(c, batch);
-        m.mtp.qsa_win_cu = pipe_bounds(c, batch, m);
+        m.mtp.qsa_win_cu  = qsa_win_bounds(c, batch, m, pipe_bounds(c, batch, m), true);
+        m.mtp.qsa_wmeta_h = qsa_wmeta_host(m);
         m.mtp.step(c, batch);
         if (m.ple_layer >= 0) m.ple.hint_fetch(c, batch);
         return;

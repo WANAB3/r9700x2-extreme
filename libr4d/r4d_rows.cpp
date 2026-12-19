@@ -1487,6 +1487,23 @@ static const RadConstraint cHcReadE4m3[] = {
 static const RadConstraint cHcPlain[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cQsaWinCu[] = {
+    C_GE("seqs", 1),
+};
+static const RadConstraint cQsaL2Build[] = {
+    C_GE("blocks", 1), C_GE("n", 32), C_LE("n", 256), C_GE("group", 2), C_LE("group", 64),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQsaL2Score[] = {
+    C_GE("M", 1), C_GE("blocks", 1), C_EQ("n", 128), C_EQ("heads", 4),
+    C_GE("group", 2), C_LE("group", 64), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQsaL2Refine[] = {
+    C_GE("M", 1), C_GE("blocks", 1), C_EQ("n", 128), C_EQ("heads", 4),
+    C_GE("topk", 1), C_LE("topk", 1024), C_GE("ratio", 1), C_LE("ratio", 64),
+    C_GE("group", 2), C_LE("group", 64), C_GE("n_sup", 1), C_GE("exact", 0), C_LE("exact", 1),
+    C_IN("dtype", "bf16"),
+};
 /* GLM's split projection only: eight 2048-column chunks of a 4 x 4096 residual. */
 /* Mamba-2 at a 128-wide state (four registers a lane) and heads in rows of 16 (four waves of four
  * rows): Nemotron-H's 64. */
@@ -4449,6 +4466,22 @@ ROW_DEV_NOTUNE("hc_cast_tgate_add_bf16", "hc_cast_tgate_add", "norm",
     "bf16 stream, f32 directions/gates/cfgs, i32 metadata",
     R4D_PRIO_ONLY, cHcCastTgateAdd, r4d_rad_hc_cast_tgate_add, nullptr, nullptr, nullptr, r4d_shape_hc_cast_tgate_add),
 
+ROW_DEV_NOTUNE("qsa_win_cu_i32", "qsa_win_cu", "attn",
+    "Clamp batch cu_seqlens into [0, win] for a plane_rows window", "any seqs", "i32",
+    R4D_PRIO_ONLY, cQsaWinCu, r4d_rad_qsa_win_cu, nullptr, nullptr, nullptr, r4d_shape_qsa_win_cu),
+
+ROW_DEV_NOTUNE("qsa_l2_build_bf16", "qsa_l2_build", "attn",
+    "Build L2 QSA super-block bounding boxes (mid, rad) over G L1 block keys", "n=32..256, G=2..64", "bf16",
+    R4D_PRIO_ONLY, cQsaL2Build, r4d_rad_qsa_l2_build, nullptr, nullptr, nullptr, r4d_shape_qsa_l2_build),
+
+ROW_DEV_NOTUNE("qsa_l2_score_bf16", "qsa_l2_score", "attn",
+    "WMMA BF16 ReLU box upper bound UB(q, S) over L2 QSA super-blocks", "n=128, heads=4", "bf16->f32",
+    R4D_PRIO_ONLY, cQsaL2Score, r4d_rad_qsa_l2_score, nullptr, nullptr, nullptr, r4d_shape_qsa_l2_score),
+
+ROW_DEV_NOTUNE("qsa_l2_refine_bf16", "qsa_l2_refine", "attn",
+    "Coarse-to-fine top-n_sup + optional exact branch-and-bound L1 QSA refine", "n=128, heads=4, topk<=1024", "bf16->i32",
+    R4D_PRIO_ONLY, cQsaL2Refine, r4d_rad_qsa_l2_refine, nullptr, nullptr, nullptr, r4d_shape_qsa_l2_refine),
+
 ROW_DEV_NOTUNE("mtp_enter_bf16", "mtp_enter", "norm",
     "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",
     "any M, n 128..5734, hc 2..4",
@@ -6121,6 +6154,7 @@ extern "C" int rad_kernel_chain(int i) {
          * norm-rope-gate producers in front of the selection and of the attention */
         "qsa_score_bf16", "qsa_work_bkey_tail_bf16",
         "qsa_select_i32", "qk_norm_rope_gate",
+        "qsa_win_cu_i32", "qsa_l2_build_bf16", "qsa_l2_score_bf16", "qsa_l2_refine_bf16",
         /* Inkling 2's: SiTU and the fused 128-group norm in front of its chained int8 GEMMs (121
          * a verify pass, each of which left a packet-processor gap: tp 2, depth 7, one stream
          * -3.5 to -4.1 % a step with the activation quantiser below). had_quant_act_i8g stays

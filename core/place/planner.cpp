@@ -580,7 +580,7 @@ void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
             const float v = (float)std::atof(e);
             if (v >= 0.0f && v <= 10.0f) return v;
         }
-        return 2.5f;
+        return 1.0f;
     }();
     auto eff_share = [&](const MoveUnit& u) -> float {
         if (n_trunk > 0 && u.layer >= n_trunk && u.expert >= 0)

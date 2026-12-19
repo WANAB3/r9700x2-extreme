@@ -2334,8 +2334,7 @@ void Engine::probe_arena_levels() {
     const int64_t per_seq = std::max<int64_t>(1 + std::max(cfg_.n_spec, 0), drafter_.block);
     const int64_t rows_min = cfg_.max_seqs * per_seq;
     while (lo_raw < rows_min) lo_raw <<= 1;
-    int64_t min_lv = 64;
-    if (rows_min <= 16) min_lv = 16;
+    int64_t min_lv = (cfg_.max_tok >= 16384 && rows_min <= 16) ? 16 : 256;
     if (const char* ae = std::getenv("RADIANCE_ARENA_MIN_LEVEL"); ae && *ae) {
         const int64_t v = std::atoll(ae);
         if (v >= 8 && v <= 512) min_lv = v;

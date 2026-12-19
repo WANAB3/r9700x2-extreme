@@ -155,8 +155,14 @@ TEST(the_verify_kernels_ask_for_little_scratch) {
                                                  "amdgcn-amd-amdhsa--gfx1201" }, &co, &cosz, &why));
     std::vector<rad::aql::KernelMeta> ks;
     REQUIRE(rad::aql::code_object_kernels(co, cosz, &ks, &why));
-    int seen = 0, seen_trav = 0;
+    int seen = 0, seen_trav = 0, seen_prop = 0;
     for (const auto& k : ks) {
+        if (k.symbol.find("propose") != std::string::npos) {
+            ++seen_prop;
+            CHECK_EQ((unsigned)k.private_size, 0u);
+            fprintf(stderr, "  propose private segment %u bytes\n", (unsigned)k.private_size);
+            continue;
+        }
         if (k.symbol.find("trav_verify") != std::string::npos) {
             /* the traversal verify keeps a request in registers and LDS: no scratch at all, so its
              * dispatch never waits for the queue's scratch */
@@ -171,8 +177,9 @@ TEST(the_verify_kernels_ask_for_little_scratch) {
         CHECK(k.private_size <= 256u);
         fprintf(stderr, "  couple_verify private segment %u bytes\n", (unsigned)k.private_size);
     }
-    CHECK_EQ(seen, 1);
-    CHECK_EQ(seen_trav, 2);   /* plain trav_verify + chained r4dchain_trav_verify, both 0 B scratch */
+    CHECK_EQ(seen, 2);        /* plain + r4dchain couple_verify */
+    CHECK_EQ(seen_trav, 2);   /* plain + r4dchain trav_verify, both 0 B scratch */
+    CHECK_EQ(seen_prop, 2);   /* plain + r4dchain propose, both 0 B scratch */
 }
 
 TEST(the_device_verify_row_agrees_with_the_host_row) {

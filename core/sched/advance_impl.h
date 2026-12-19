@@ -324,7 +324,6 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
                  * position cannot address them) and rotates at base + its depth, the position the
                  * token would have if its path were committed. Attention reads spec_parent to see
                  * only a row's own ancestors inside the block. */
-                int32_t rc_st[1 + RAD_SCHED_MAX_SPEC], rc_body[1 + RAD_SCHED_MAX_SPEC];
                 const bool upd_cvec = (a.proj_on != nullptr && S.cvec_active != 0);
                 for (int32_t j = 0; j < n; ++j) {
                     const int32_t p = j == 0 ? -1 : adv_parent(S, j);
@@ -333,11 +332,16 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
                     par[k + j] = p;
                     adv_pos(a, pos, k + j, base + dj);
                     if (upd_cvec) {
-                        int32_t st   = (p < 0) ? S.cvec_rc_st   : rc_st[p];
-                        int32_t body = (p < 0) ? S.cvec_rc_body : rc_body[p];
-                        adv_rc_push(S.cvec_open, S.cvec_close, S.cvec_known, S.tok[j], st, body);
-                        rc_st[j]   = st;
-                        rc_body[j] = body;
+                        /* Replay root..j in registers (0 B private stack frame on step_advance). */
+                        int32_t st = S.cvec_rc_st, body = S.cvec_rc_body;
+                        for (int32_t step = dj; step >= 0; --step) {
+                            int32_t u = j;
+                            for (int32_t s = 0; s < step; ++s) {
+                                const int32_t pu = u > 0 ? adv_parent(S, u) : 0;
+                                u = (pu >= 0 && pu < u) ? pu : 0;
+                            }
+                            adv_rc_push(S.cvec_open, S.cvec_close, S.cvec_known, S.tok[u], st, body);
+                        }
                         a.proj_on[k + j] = adv_cvec_flag(S, base + dj, st, body);
                     } else if (a.proj_on) {
                         a.proj_on[k + j] = 0;
@@ -643,18 +647,10 @@ RAD_ADV_FN void adv_sample_prep_row(const SamplePrepArgs& a, int i) {
 
     const int32_t n_spec = aux < 0 ? 0 : (aux > RAD_SCHED_MAX_SPEC ? RAD_SCHED_MAX_SPEC : aux);
     const bool is_tree = (n_spec > 0 && S.ntree >= n_spec);
-    int32_t depth[1 + RAD_SCHED_MAX_SPEC];
-    depth[0] = 0;
-    for (int32_t k = 1; k <= n_spec; ++k) {
-        int32_t pk = k - 1;
-        if (is_tree) {
-            const int32_t pj = S.par[k - 1];
-            pk = (pj >= 0 && pj < k) ? pj : 0;
-        }
-        depth[k] = depth[pk] + 1;
-    }
 
-    const RadSampleParams tpl = reinterpret_cast<const RadSampleParams*>(a.params_tpl)[i];
+    const RadSampleParams* tpl_p = reinterpret_cast<const RadSampleParams*>(a.params_tpl) + i;
+    const uint64_t tpl_seed  = tpl_p->seed;
+    const uint32_t tpl_flags = tpl_p->flags;
     RadSampleParams* dst_p = reinterpret_cast<RadSampleParams*>(a.dst_params);
     RadMtpCoupleState* dst_c = reinterpret_cast<RadMtpCoupleState*>(a.dst_couple);
     const RadMtpCoupleState* src_c = reinterpret_cast<const RadMtpCoupleState*>(a.couple_src);
@@ -663,9 +659,16 @@ RAD_ADV_FN void adv_sample_prep_row(const SamplePrepArgs& a, int i) {
     bool blk_open = (a.couple_blk != 0 && !is_tree);
     for (int32_t k = 0; k <= n_spec; ++k) {
         const int32_t row = rout + k;
-        RadSampleParams p = tpl;
-        p.pos = (uint64_t)(n_out + depth[k]);
-        dst_p[row] = p;
+        int32_t dk = k;
+        if (is_tree) {
+            dk = 0;
+            for (int32_t u = k; u > 0; ++dk) {
+                const int32_t pj = S.par[u - 1];
+                u = (pj >= 0 && pj < u) ? pj : 0;
+            }
+        }
+        __builtin_memcpy(&dst_p[row], tpl_p, sizeof(RadSampleParams));
+        dst_p[row].pos = (uint64_t)(n_out + dk);
 
         if (a.dst_trav) {
             int32_t pk = -1;
@@ -681,21 +684,22 @@ RAD_ADV_FN void adv_sample_prep_row(const SamplePrepArgs& a, int i) {
         }
 
         if (dst_c) {
-            RadMtpCoupleState zero{};
-            dst_c[row] = zero;
             bool bound = false;
             if (src_c && m.draft_idx >= 0 && k < n_spec && !is_tree && !S.done &&
-                !(tpl.flags & RAD_SP_GREEDY)) {
+                !(tpl_flags & RAD_SP_GREEDY)) {
                 const RadMtpCoupleState& c = src_c[(int64_t)k * a.couple_stride + m.draft_idx];
-                if (c.status == 1 && c.draw.seed == tpl.seed && c.draw.card == slot &&
+                if (c.status == 1 && c.draw.seed == tpl_seed && c.draw.card == slot &&
                     c.round == k + 1 && c.x == S.tok[1 + k] &&
                     rad_mtp_couple_state_valid(c, a.n_vocab)) {
-                    dst_c[row] = c;
+                    __builtin_memcpy(&dst_c[row], &c, sizeof(RadMtpCoupleState));
                     dst_c[row].pos  = rad_mtp_couple_verify_pos((uint64_t)n_out, k + 1);
                     dst_c[row].blk  = 0;
                     dst_c[row].pad_ = 0;
                     bound = true;
                 }
+            }
+            if (!bound) {
+                __builtin_memset(&dst_c[row], 0, sizeof(RadMtpCoupleState));
             }
             if (blk_open) {
                 if (bound && k == blk_len) ++blk_len;

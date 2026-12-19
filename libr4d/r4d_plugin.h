@@ -524,6 +524,10 @@ int64_t r4d_rad_mtp_enter_scratch(const RadArgs*);
 int     r4d_rad_hc_read        (const RadArgs*, RadStream);
 int64_t r4d_rad_hc_read_scratch(const RadArgs*);
 int     r4d_rad_hc_write       (const RadArgs*, RadStream);
+int     r4d_rad_qsa_win_cu     (const RadArgs*, RadStream);
+int     r4d_rad_qsa_l2_build   (const RadArgs*, RadStream);
+int     r4d_rad_qsa_l2_score   (const RadArgs*, RadStream);
+int     r4d_rad_qsa_l2_refine  (const RadArgs*, RadStream);
 int     r4d_rad_hc_write_read  (const RadArgs*, RadStream);
 
 /* -- all-reduce (r4d_ar_entry.hip) -- */
@@ -958,6 +962,10 @@ int r4d_shape_hc_read        (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_write       (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_write_read  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_project     (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_qsa_win_cu     (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_qsa_l2_build   (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_qsa_l2_score   (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_qsa_l2_refine  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_cast_route  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_cast_add    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_token_gate_eval(const RadParam*, int, int operand, RadOpdDesc*);

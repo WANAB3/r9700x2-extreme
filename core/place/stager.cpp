@@ -267,12 +267,13 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     }
     head_ = p.end;
     ring_order_.push_back(i);
-    if (!rem.empty()) {
+    if (!rem.empty() && rem.size() * 4 >= p.staged.size()) {
         partial_li_ = li;
         partial_rem_ = std::move(rem);
         *got = kPartial;
         return RAD_OK;
     }
+    if (!rem.empty()) mover_->note_stage_overflow((uint64_t)rem.size());
     if (partial_li_ == li) { partial_li_ = -1; partial_rem_.clear(); }
     *got = kStaged;
     return RAD_OK;

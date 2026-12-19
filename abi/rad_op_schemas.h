@@ -798,6 +798,15 @@ static const RadOperandSpec kRadSo_m5_mqa[] = {
     RAD_SO_OUT("out"), RAD_SO_OUTO("out_q"), RAD_SO_OUTO("out_s")
 };
 
+static const RadParamSpec kRadSp_qsa_wcu[] = { RAD_SP_I("seqs") };
+static const RadParamSpec kRadSp_qsa_l2b[] = { RAD_SP_I("blocks"), RAD_SP_I("n"), RAD_SP_I("group"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_qsa_l2s[] = { RAD_SP_I("M"), RAD_SP_I("blocks"), RAD_SP_I("n"), RAD_SP_I("heads"), RAD_SP_I("group"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_qsa_l2r[] = { RAD_SP_I("M"), RAD_SP_I("blocks"), RAD_SP_I("n"), RAD_SP_I("heads"), RAD_SP_I("topk"), RAD_SP_I("ratio"), RAD_SP_I("group"), RAD_SP_I("n_sup"), RAD_SP_I("exact"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_qsa_wcu[] = { RAD_SO_IN("cu"), RAD_SO_IN("meta"), RAD_SO_OUT("wcu") };
+static const RadOperandSpec kRadSo_qsa_l2b[] = { RAD_SO_IN("bk"), RAD_SO_IN("bt"), RAD_SO_IN("nc"), RAD_SO_OUT("l2_mid"), RAD_SO_OUT("l2_rad") };
+static const RadOperandSpec kRadSo_qsa_l2s[] = { RAD_SO_IN("q"), RAD_SO_IN("l2_mid"), RAD_SO_IN("l2_rad"), RAD_SO_IN("nc"), RAD_SO_OUT("ub") };
+static const RadOperandSpec kRadSo_qsa_l2r[] = { RAD_SO_IN("q"), RAD_SO_IN("bk"), RAD_SO_IN("bt"), RAD_SO_IN("atbt"), RAD_SO_IN("nc"), RAD_SO_IN("pos"), RAD_SO_IN("ub"), RAD_SO_OUT("sel"), RAD_SO_OUT("nsel"), RAD_SO_OUT("seqused") };
+
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
     { "add", RAD_SCH_ARR(kRadSp_1), RAD_SCH_ARR(kRadSo_0), "y = a + b. An operand carrying exactly n elements against a taller output broadcasts along rows; nothing else broadcasts. With `div`, y = rd(rd(a + b) / div), rd y's dtype: the last sum of a mean taken pairwise." },
@@ -1125,12 +1134,16 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "qkv_norm_rope_kv_store", RAD_SCH_ARR(kRadSp_172), RAD_SCH_ARR(kRadSo_190), "qkv_norm_rope, then kv_store of the finished k and v heads into the paged cache, in one launch." },
     { "qr_l2_clip", RAD_SCH_ARR(kRadSp_173), RAD_SCH_ARR(kRadSo_191), "Inkling 2 device-only fusion: Q and R per-group l2_clip (with optional position tau) in one launch." },
     { "qsa_block_key", RAD_SCH_ARR(kRadSp_174), RAD_SCH_ARR(kRadSo_192), "QSA's compressed key, one vector per `ratio` rows of k: the block's mean accumulated in f32 and rounded to k's dtype, RMS-normed with gain (wadd + w), then NeoX-rotated over `rotary_dim` at the block's position -- `pos[b]` (with `mode` mrope/imrope and `sections`, a [>= M, 3] list's three components) or `pos0 + b*ratio` -- with YaRN's blend and magnitude when given. `page[b]`, when given, is the output row; a negative entry writes nothing." },
+    { "qsa_l2_build", RAD_SCH_ARR(kRadSp_qsa_l2b), RAD_SCH_ARR(kRadSo_qsa_l2b), "Build on-the-fly L2 super-block bounding boxes (l2_mid, l2_rad) over groups of L1 block keys." },
+    { "qsa_l2_refine", RAD_SCH_ARR(kRadSp_qsa_l2r), RAD_SCH_ARR(kRadSo_qsa_l2r), "Coarse-to-fine top-n_sup L2 super-block selection and exact/topN L1 block refinement." },
+    { "qsa_l2_score", RAD_SCH_ARR(kRadSp_qsa_l2s), RAD_SCH_ARR(kRadSo_qsa_l2s), "Score queries against L2 super-block bounding boxes via ReLU upper bound." },
     { "qsa_norm_work_pool_tail", RAD_SCH_ARR(kRadSp_287), RAD_SCH_ARR(kRadSo_323), "rmsnorm on `k` (`key_gain`, `key_eps`) folded into qsa_work_pool_tail, storing both short and long sequence tails (via last-block arrival when grid > 1) for all M and writing bf16 group keys to `cache`." },
     { "qsa_norm_work_pool_tail_fp8", RAD_SCH_ARR(kRadSp_287), RAD_SCH_ARR(kRadSo_323), "qsa_norm_work_pool_tail writing packed E4M3 group keys ([pages, 1, 4, 34] u8) to `cache` (idx_pool_gated_fp8)." },
     { "qsa_norm_work_pool_tail_i8", RAD_SCH_ARR(kRadSp_287), RAD_SCH_ARR(kRadSo_323), "qsa_norm_work_pool_tail writing packed INT8 group keys ([pages, 1, 4, 34] u8) to `cache` (idx_pool_gated_i8)." },
     { "qsa_score", RAD_SCH_ARR(kRadSp_175), RAD_SCH_ARR(kRadSo_193), "score[m][b] = (sum over heads of relu(q[m][h] . bk[bt[seq(m)][b]])) / sqrt(n) for the sequence's first min(nc, width) blocks; the relu is per (block, head) and the sum over heads, and a negative page id scores -inf. Columns past the bound are not written." },
     { "qsa_select", RAD_SCH_ARR(kRadSp_176), RAD_SCH_ARR(kRadSo_194), "The topk highest-scoring complete blocks a query has passed, as page ids: ties to the lower block index, the blocks above the threshold first and the tied ones after, then the partial page when (pos + 1) % ratio != 0, then -1 to topk + 1. nsel counts the entries and seqused is the attention's length over them." },
     { "qsa_tail_store", RAD_SCH_ARR(kRadSp_177), RAD_SCH_ARR(kRadSo_195), "state[sidx[s][0]][pos[t] % ring] = k[t] for the last `ring` tokens of each sequence; the other rows of the tail keep what they held." },
+    { "qsa_win_cu", RAD_SCH_ARR(kRadSp_qsa_wcu), RAD_SCH_ARR(kRadSo_qsa_wcu), "Clamp batch cu_seqlens into [0, win] for a plane_rows window." },
     { "qsa_work", RAD_SCH_ARR(kRadSp_178), RAD_SCH_ARR(kRadSo_196), "The blocks completing in this batch: per block its `ratio` raw keys (this step's rows, or the tail's at q % ring) staged contiguously, its block-key page and its first-token position; slots past the count get page -1. nc is each sequence's complete-block count." },
     { "qsa_work_bkey_tail", RAD_SCH_ARR(kRadSp_261), RAD_SCH_ARR(kRadSo_296), "Fused QSA indexer key side: qsa_work + qsa_block_key (f32 mean rounded once to bf16, RMSNorm with gain (w + wadd) and NeoX/M-RoPE/IM-RoPE rotation with optional YaRN kept in f32, stored to cache[page[w]]) + bounded qsa_tail_store into state for sequences with t1 - t0 <= ring - ratio + 1." },
     { "qsa_work_pool_tail", RAD_SCH_ARR(kRadSp_288), RAD_SCH_ARR(kRadSo_324), "qsa_work, idx_pool_gated and qsa_tail_store over one step in one launch, for the exact (bf16) key path." },

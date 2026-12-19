@@ -1,4 +1,4 @@
-# Radiance 2.5.0 (mod/r9700-extreme) — Strictly-Lossless 1x Radeon AI PRO R9700 Config (TP=1)
+# Radiance 2.9.0 (mod/r9700-extreme) — Strictly-Lossless 1x Radeon AI PRO R9700 Config (TP=1)
 # Target hardware: 1x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM, GPU 0 only)
 #                  + AVX-512 CPU (e.g. Ryzen 9 9950X3D) + 128 GiB DDR5-5600 RAM (PCIe 5.0 x8)
 # Target model:    StillDeadcode/qwen3.8-next-flash-uncensored-iqr-v4.rad (113.32 GiB)

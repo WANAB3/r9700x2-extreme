@@ -3123,7 +3123,7 @@ int a_tape_play(RadTape rt, int from, int to) {
             } else {
                 static const int early_ring = [] {
                     const char* e = std::getenv("RADIANCE_TAPE_EARLY_RING");
-                    return (e && *e) ? std::atoi(e) : 1;
+                    return (e && *e) ? std::atoi(e) : 0;
                 }();
                 static const int ring_chunk = [] {
                     const char* e = std::getenv("RADIANCE_TAPE_RING_CHUNK");
@@ -3293,7 +3293,8 @@ int a_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream rs) {
         const char* e = std::getenv("RADIANCE_H2D_SDMA");
         return (e && *e) ? std::atoi(e) : 1;
     }();
-    if (h2d_sdma_en != 0 && !capturing() && ls == kHost && ld == kDevLocal && bytes >= (1LL << 20)) {
+    if (h2d_sdma_en != 0 && !capturing() && ls == kHost && ld == kDevLocal && bytes >= (1LL << 20) &&
+        rad_xp_behind(s->ord) < 64) {
         RadCopySeg seg{ src, dst, bytes };
         if (a_memcpy_list_async(&seg, 1, RAD_COPY_YIELD, rs) == RAD_OK) return RAD_OK;
     }

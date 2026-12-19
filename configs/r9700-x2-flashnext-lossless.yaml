@@ -1,4 +1,4 @@
-# Radiance 2.4.0 (mod/r9700-extreme) — Strictly-Lossless 2x Radeon AI PRO R9700 Config
+# Radiance 2.9.0 (mod/r9700-extreme) — Strictly-Lossless 2x Radeon AI PRO R9700 Config
 # Target hardware: 2x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM x 2, TP=2) + 96-128 GiB DDR5
 # Target model:    StillDeadcode/qwen3.8-next-flash-uncensored-iqr-v4.rad (113.32 GiB)
 #
@@ -9,18 +9,19 @@
 #   - draft-coupling: on        (mathematically exact maximal-coupling speculative verification)
 #
 # Verified B=1 throughput (2x R9700, TP=2, 5/5 bit-identical greedy SHA-256):
-#   - General Greedy (T=0.0):       357.57 tok/s (code 509.0 / prose 302.9 / jp 260.8)
-#   - General Prod20 (T=0.6):       346.70 tok/s (code 498.9 / prose 278.6 / jp 262.6)
-#   - Verbatim Edit Greedy (T=0.0): 620.15 tok/s (py_refactor 618.8 / json_copy 621.5)
-#   - Prefill 16K / 32K:            8,094 / 8,060 tok/s
+#   - General Greedy (T=0.0):       345.55–357.57 tok/s (code 492.7–509.0 / prose 287.6–302.9 / jp 256.3–260.8)
+#   - General Prod20 (T=0.6):       339.54–346.70 tok/s (code 487.8–498.9 / prose 272.9–278.6 / jp 257.9–262.6)
+#   - Verbatim Edit Greedy (T=0.0): 605.07–620.15 tok/s (py_refactor 603.5–618.8 / json_copy 606.7–621.5)
+#   - Prefill 16K / 32K (cold):     9,074–9,288 / 9,052–9,255 tok/s (short TTFT 31.2–32.0 ms, 16K warm 286–292 ms)
 #
 # Usage:
+#   FLASHNEXT_MODEL=/path/to/qwen3.8-next-flash-uncensored-iqr-v4.rad ./start-flashnext-rad.sh --lv 0
+#   # Or manual launch:
 #   export RADIANCE_API_KEY="your-secret-key"
 #   export HIP_VISIBLE_DEVICES=0,1
 #   export RADIANCE_HOME="$PWD/build/radiance_home"
 #   export RADIANCE_MTP_TREE="rheo:w=2,b=8,d=2,bq=0.20,fq=0.55"
-#   # Optional English-heavy lossless MTP draft-head shortlist (leave unset for mixed JP+EN):
-#   # export RADIANCE_DRAFT_HEAD_VOCAB="102400,16384"
+#   export RADIANCE_AHEAD_SAMPLE=1
 #   ./build/bin/radiance --config configs/r9700-x2-flashnext-lossless.yaml
 
 server:

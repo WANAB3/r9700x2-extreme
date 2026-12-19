@@ -1972,6 +1972,40 @@ SHAPE_FN(qsa_select) {
         .i32({ M, topk + 1 }).i32({ M }).i32({ M }).finish("qsa_select", operand, out);
 }
 
+SHAPE_FN(qsa_win_cu) {
+    const int64_t seqs = G("seqs");
+    if (seqs < 1) return RAD_E_UNSUPPORTED;
+    return Opd().i32({ seqs + 1 }).i32({ 2 }).i32({ seqs + 1 }).finish("qsa_win_cu", operand, out);
+}
+
+SHAPE_FN(qsa_l2_build) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t nb = G("blocks"), n = G("n"), gr = G("group");
+    if (nb < 1 || n < 1 || gr < 2) return RAD_E_UNSUPPORTED;
+    const int64_t nb2 = (nb + gr - 1) / gr;
+    return Opd().t(D, { nb, n }).i32({ 1, nb }).i32({ 1 }).t(D, { nb2, n }).t(D, { nb2, n })
+        .finish("qsa_l2_build", operand, out);
+}
+
+SHAPE_FN(qsa_l2_score) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), nb = G("blocks"), n = G("n"), h = G("heads"), gr = G("group");
+    if (M < 1 || nb < 1 || n < 1 || h < 1 || gr < 2) return RAD_E_UNSUPPORTED;
+    const int64_t nb2 = (nb + gr - 1) / gr;
+    return Opd().t(D, { M, h * n }).t(D, { nb2, n }).t(D, { nb2, n }).i32({ 1 }).f32({ M, nb2 })
+        .finish("qsa_l2_score", operand, out);
+}
+
+SHAPE_FN(qsa_l2_refine) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), nb = G("blocks"), n = G("n"), h = G("heads"), tk = G("topk"), gr = G("group");
+    if (M < 1 || nb < 1 || n < 1 || h < 1 || tk < 1 || gr < 2) return RAD_E_UNSUPPORTED;
+    const int64_t nb2 = (nb + gr - 1) / gr;
+    return Opd().t(D, { M, h * n }).t(D, { nb, n }).i32({ 1, nb }).i32({ 1, nb }).i32({ 1 }).i32({ M })
+        .f32({ M, nb2 }).i32({ M, tk + 1 }).i32({ M }).i32({ M })
+        .finish("qsa_l2_refine", operand, out);
+}
+
 SHAPE_FN(qsa_tail_store) {
     const int64_t M = G("M"), n = G("n"), ratio = G("ratio"), ring = GD("ring", ratio);
     if (M <= 0 || n <= 0 || ratio <= 0 || ring < ratio) return RAD_E_UNSUPPORTED;

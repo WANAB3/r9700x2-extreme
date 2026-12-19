@@ -1477,8 +1477,6 @@ int Ctx::play_pass(PassTape& t) {
             if (rc < 0) step_fail_ = fmt("a recorded pass could not be submitted: %s",
                                          rad_dev_last_error());
         }
-        for (size_t ri = 0; rc >= 0 && ri < t.route.size(); ++ri)
-            rc = route_report_impl(t.route[ri].first, &t.route[ri].second, false);
         if (rc < 0) {
             if (step_status_ >= 0) step_status_ = rc;
             return rc;

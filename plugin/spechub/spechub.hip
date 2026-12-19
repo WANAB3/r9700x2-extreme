@@ -40,7 +40,8 @@ __device__ __forceinline__ void propose_warp_row(const RadMtpCoupleProposeCall& 
     const float* val = c.val + row * c.ld_val;
 
     const int32_t id = (lane < 8) ? idx[lane] : -1;
-    const float   v  = (lane < 8) ? val[lane] : -INFINITY;
+    float         v  = (lane < 8) ? val[lane] : -INFINITY;
+    if (draw.mode == 1 && c.q_temp != 1.0f && lane < 8) v /= c.q_temp;
 
     const bool need_q = (draw.mode == 1 || draw.mode == 0) && (draw.card == c.card[row]);
     bool bad = false;
@@ -119,6 +120,9 @@ __device__ __forceinline__ void propose_warp_row(const RadMtpCoupleProposeCall& 
                 dst->status = -1;
             }
         }
+        const int32_t x_out = dst->x;
+        if (c.tokens) c.tokens[row * c.ld_tok] = x_out;
+        if (c.prev)   c.prev[row * c.ld_prev]  = x_out;
     }
 }
 
@@ -134,11 +138,7 @@ __global__ __launch_bounds__(32) void propose(
         RadMtpCoupleProposeCall c{ idx, val, card, draw, state, M, vocab,
                                    ld_idx, ld_val, ld_draw, st_round, st_row, round, q_temp,
                                    tokens, prev, ld_tok, ld_prev };
-        if (q_temp == 1.0f && !tokens && !prev) {
-            propose_warp_row(c, row);
-        } else if (threadIdx.x == 0) {
-            rad_mtp_couple_propose_row(c, row);
-        }
+        propose_warp_row(c, row);
     }
     if (CH::on) r4d_chain_done();
 }

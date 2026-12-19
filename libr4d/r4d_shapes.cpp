@@ -654,4 +654,44 @@ extern "C" int r4d_shape_hc_cast_tgate_add(const RadParam* p, int n_p, int opera
     };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_qsa_win_cu(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t seqs = pi(p, n_p, "seqs", 1);
+    if (seqs < 1) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd(RAD_I32, seqs + 1), opd(RAD_I32, 2), opd(RAD_I32, seqs + 1) };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_qsa_l2_build(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t nb = pi(p, n_p, "blocks"), n = pi(p, n_p, "n", 128), gr = pi(p, n_p, "group", 16);
+    if (nb < 1 || n < 1 || gr < 2) return RAD_E_UNSUPPORTED;
+    const int64_t nb2 = (nb + gr - 1) / gr;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, nb, n), opd(RAD_I32, 1, nb), opd(RAD_I32, 1),
+                             opd(D, nb2, n), opd(D, nb2, n) };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_qsa_l2_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), nb = pi(p, n_p, "blocks");
+    const int64_t n = pi(p, n_p, "n", 128), h = pi(p, n_p, "heads", 4), gr = pi(p, n_p, "group", 16);
+    if (M < 1 || nb < 1 || n < 1 || h < 1 || gr < 2) return RAD_E_UNSUPPORTED;
+    const int64_t nb2 = (nb + gr - 1) / gr;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, h * n), opd(D, nb2, n), opd(D, nb2, n),
+                             opd(RAD_I32, 1), opd(RAD_F32, M, nb2) };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_qsa_l2_refine(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), nb = pi(p, n_p, "blocks");
+    const int64_t n = pi(p, n_p, "n", 128), h = pi(p, n_p, "heads", 4);
+    const int64_t tk = pi(p, n_p, "topk", 512), gr = pi(p, n_p, "group", 16);
+    if (M < 1 || nb < 1 || n < 1 || h < 1 || tk < 1 || gr < 2) return RAD_E_UNSUPPORTED;
+    const int64_t nb2 = (nb + gr - 1) / gr;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, h * n), opd(D, nb, n), opd(RAD_I32, 1, nb),
+                             opd(RAD_I32, 1, nb), opd(RAD_I32, 1), opd(RAD_I32, M),
+                             opd(RAD_F32, M, nb2), opd(RAD_I32, M, tk + 1), opd(RAD_I32, M), opd(RAD_I32, M) };
+    R4D_PICK(l);
+}
 #undef R4D_PICK

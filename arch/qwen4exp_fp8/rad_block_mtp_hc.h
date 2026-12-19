@@ -151,6 +151,7 @@ struct MtpHcBlock {
     /* The indexer's window bounds for a pass wider than its score plane (QsaIndexer::step), set by
      * the caller before step(); null where no pass is. */
     const int32_t* qsa_win_cu = nullptr;
+    int32_t*       qsa_wmeta_h = nullptr;
     MoeQ       mlp{};
 
     rad_op op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
@@ -554,7 +555,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
         }
     }
     if (!skip_ephemeral_qsa)
-        qsa.step(c, attn.w.h, batch, qsa_win_cu, qsa_u);
+        qsa.step(c, attn.w.h, batch, qsa_win_cu, qsa_u, true, qsa_wmeta_h);
     attn.step(c, batch);
 
     hc_attn.write(c, T, 0, T);
