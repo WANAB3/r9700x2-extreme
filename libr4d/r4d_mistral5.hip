@@ -2638,7 +2638,7 @@ void m5_dsa_score_kernel(M5DsaScoreArgs a) {
 
         if (n_vis_actual <= a.topk) {
             if (kb == 0 && threadIdx.x == 0) a.n_sel[m] = -1;
-        } else {
+        } else if (kb * 64 < n_vis_span) {
             __shared__ uint16_t sq[4][128];
             __shared__ float sw[4];
             const int tid = (int)threadIdx.x;
@@ -3048,6 +3048,8 @@ void m5_dsa_radix_topk_kernel(M5DsaScoreArgs a) {
             __syncthreads();
 
             for (int j0 = 0; j0 < n_vis_span; j0 += 256) {
+                const int base_written = s_written;
+                const int cur_eq_rem = s_eq_rem;
                 const int j = j0 + tid;
                 const uint32_t key = (j < n_vis_span) ? f32_to_sortable_u32(sc[j]) : 0u;
                 const bool is_gt = (j < n_vis_span) && (take_all_ge ? (key >= thresh) : (key > thresh));
@@ -3064,13 +3066,13 @@ void m5_dsa_radix_topk_kernel(M5DsaScoreArgs a) {
                         if (w < wave) eq_off += s_weq[w];
                     }
                     eq_off += __popc(m_eq & ((1u << lane) - 1u));
-                    if (eq_off < s_eq_rem) take = true;
+                    if (eq_off < cur_eq_rem) take = true;
                 }
 
                 const uint32_t mask = (uint32_t)__ballot(take);
                 if (lane == 0) s_wcnt[wave] = __popc(mask);
                 __syncthreads();
-                int w_off = s_written;
+                int w_off = base_written;
 #pragma unroll
                 for (int w = 0; w < 8; ++w) {
                     if (w < wave) w_off += s_wcnt[w];
@@ -3079,6 +3081,7 @@ void m5_dsa_radix_topk_kernel(M5DsaScoreArgs a) {
                     const int pos = w_off + __popc(mask & ((1u << lane) - 1u));
                     if (pos < a.topk) dst[pos] = j;
                 }
+                __syncthreads();
                 if (tid == 0) {
                     int tot = 0, tot_eq = 0;
 #pragma unroll
@@ -3086,13 +3089,13 @@ void m5_dsa_radix_topk_kernel(M5DsaScoreArgs a) {
                         tot += s_wcnt[w];
                         tot_eq += s_weq[w];
                     }
-                    s_written += tot;
-                    if (!take_all_ge) s_eq_rem = (s_eq_rem > tot_eq) ? (s_eq_rem - tot_eq) : 0;
+                    s_written = base_written + tot;
+                    if (!take_all_ge) s_eq_rem = (cur_eq_rem > tot_eq) ? (cur_eq_rem - tot_eq) : 0;
                 }
                 __syncthreads();
             }
 
-            if (tid == 0) a.n_sel[m] = a.topk;
+            if (tid == 0) a.n_sel[m] = (s_written < a.topk) ? s_written : a.topk;
         }
     }
     if (CH::on) r4d_chain_done();
@@ -3209,7 +3212,7 @@ void m5_mqa_sparse_kernel(M5MqaArgs a) {
                 else kv_pos = idx;
                 const int blk_idx = kv_pos / a.bs;
                 s_off[tid]  = kv_pos - blk_idx * a.bs;
-                s_phys[tid] = (kv_pos >= 0) ? bt_row[blk_idx] : -1;
+                s_phys[tid] = (kv_pos >= 0 && blk_idx < a.bt_pitch) ? bt_row[blk_idx] : -1;
             }
             __syncthreads();
 
@@ -3384,7 +3387,7 @@ void m5_mqa_sparse_wmma_kernel(M5MqaArgs a) {
                 const int kv_pos = use_sel ? sel_row[idx] : idx;
                 const int blk_idx = kv_pos / a.bs;
                 s_off[tid]  = kv_pos - blk_idx * a.bs;
-                s_phys[tid] = (kv_pos >= 0) ? bt_row[blk_idx] : -1;
+                s_phys[tid] = (kv_pos >= 0 && blk_idx < a.bt_pitch) ? bt_row[blk_idx] : -1;
             } else {
                 s_off[tid] = 0;
                 s_phys[tid] = -1;
@@ -4057,6 +4060,9 @@ extern "C" int64_t r4d_rad_mistral5_dsa_score_topk_scratch(const RadArgs* a) {
     }
     if (max_ctx < 1) return 0;
     const long long aligned_kv = (max_ctx + 63) & ~63LL;
+    constexpr long long kMaxDsaScratchBytes = 256LL << 20; // cap scratch at 256 MiB even at 1M ctx!
+    const long long cap_m = std::max<long long>(16, kMaxDsaScratchBytes / (aligned_kv * (long long)sizeof(float)));
+    if (M > cap_m) M = cap_m;
     return (int64_t)(M * aligned_kv * (long long)sizeof(float));
 }
 
@@ -4083,7 +4089,8 @@ extern "C" int r4d_rad_mistral5_dsa_score_topk(const RadArgs* a, RadStream strea
     const int N_seq = (int)(r4d_numel(cu) - 1);
     const int bs = (int)kv->shape[2];
     const int topk = (int)r4d_geti_or(a, "topk", 2048);
-    const int max_kv = (int)(bt->shape[1] * bs);
+    int max_kv = (int)(bt->shape[1] * bs);
+    if (a->kv_used_max_h > 0 && a->kv_used_max_h < max_kv) max_kv = a->kv_used_max_h;
     if (M < 1 || N_seq < 1 || topk < 1 || max_kv < 1) return RAD_E_SHAPE;
     const long sc_ld = (long)((max_kv + 63) & ~63);
     const int chunk_cap = (int)(a->scratch_bytes / (sc_ld * (long)sizeof(float)));

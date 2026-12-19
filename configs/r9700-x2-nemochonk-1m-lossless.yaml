@@ -1,0 +1,71 @@
+# Radiance 2.9.0 (mod/r9700-extreme-nemochonk) — 1M Context (1,048,576 tok) Lossless 2x R9700 Config (TP=2)
+# Target hardware: 2x AMD Radeon AI PRO R9700 (64 GiB VRAM, TP=2, P2P) + 128 GiB DDR5 RAM
+# Target model:    OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored (Mistral 5 Nano, 95.2B / A6.7B)
+# Container:       nemochonk-95b-uncensored-i8g128.rad (53.44 GiB, Zero-Degradation Hessian GPTQ+CD1)
+#
+# Memory architecture at max-model-len = 1,048,576 (kv-cache-dtype = bf16, 11.25 KiB/token/card):
+#   - 100% of all 1,048,576 BF16 KV + DSA Index tokens + 32.25 MiB FP32 GDP state live in VRAM (11.28 GiB/card).
+#   - Up to 10.62 GiB/card of unused KV reservation is dynamically lent back to routed MoE experts while context is short,
+#     smoothly tiering cold experts to the pinned DDR5 host pool as active context approaches 1M tokens.
+#
+# Verified 1M-mode B=1 scaling (2x R9700, TP=2, tp-wire=exact, kv-cache-dtype=bf16, T=0.0):
+#   - Short (<1K):  Decode 192.6 tok/s avg (code 231.4 / prose 176.2 / jp 170.3), Verbatim Edit 385.3 tok/s
+#   - 16K  (16,441): Band Prefill 7,886.3 tok/s (Cold TTFT  ~2.1 s) | Decode 182.6 tok/s (100% passkey recall)
+#   - 64K  (65,457): Band Prefill 7,315.7 tok/s (Cold TTFT  ~8.9 s) | Decode 148.7 tok/s (100% passkey recall)
+#   - 128K (131.6K): Band Prefill 5,730.4 tok/s (Cold TTFT ~20.7 s) | Decode 120.9 tok/s (100% passkey recall)
+#   - 256K (264.2K): Band Prefill 4,129.4 tok/s (Cold TTFT ~53.2 s) | Decode  90.0 tok/s (100% passkey recall)
+#   - 512K (529.3K): Band Prefill 2,637.3 tok/s (Cold TTFT ~154 s)  | Decode  58.9 tok/s (100% passkey recall)
+#   - 1M (1,010.3K): Band Prefill 1,481.5 tok/s (Cold Avg 2,114.5 tok/s, TTFT ~478 s) | Decode 27.7 tok/s (100% dual passkey recall)
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  api-key-env: RADIANCE_API_KEY
+
+memory:
+  gpu-headroom-mib: 64
+  queue-reserve: 2
+
+models:
+  nemochonk-95b-uncensored:
+    aliases:
+      - nemochonk
+      - mistral5-nano-uncensored
+    model: /path/to/nemochonk-95b-uncensored-i8g128.rad
+    # override-chat-template: /path/to/chat_template.jinja
+    tp: 2
+    tp-wire: exact
+    placement: expert_tiered
+    host-pool-mib: 28672
+    embedding-placement: vram
+    kv-cache-dtype: bf16
+    prefix-cache-mib: 24576
+    max-num-seqs: 1
+    max-model-len: 1048576
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 4096
+    prefill-span: 2
+    prefill-span-pass: step
+    prefill-span-min: 0
+    num-speculative-tokens: 11
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-min: 1
+    draft-depth-max: 11
+    draft-depth-max-greedy: 11
+    draft-depth-lag: 0
+    draft-depth-stat: top
+    draft-depth-stop: 0.55
+    draft-depth-stop-greedy: 0.62
+    draft-suffix: on
+    draft-suffix-max: 13
+    draft-suffix-min-match: 6
+    reasoning-effort: low
+    reasoning-effort-map:
+      minimal: low
+      medium: low
+      xhigh: max
+    temp: 0.6
+    top-p: 0.95
+    top-k: 20

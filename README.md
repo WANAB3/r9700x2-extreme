@@ -52,6 +52,18 @@ Full round-by-round logs and tested rejections: [`docs/R9700_BENCHMARKS.md`](doc
   - **Direct Answer (`reasoning-effort: none`)**: Weighted Combined Median **`215.6 tok/s`** (`TTFT p50 ≈ 39 ms`, `update p99 ≈ 22.0 ms`) — `file_edit` **`269.9`** (`3.91 tok/upd`) · `json` **`267.0`** (`3.50`) · `math` **`218.9`** (`3.31`) · `summarization` **`218.6`** (`3.24`) · `code` **`215.5`** (`3.27`) · `chat` **`207.5`** (`2.46`) · `reasoning` **`192.5`** (`2.37`) · `prose` **`157.3`** (`1.70`).
   - **Thinking ON (`reasoning-effort: low`)**: Weighted Combined Median **`208.5 tok/s`** (`TTFT p50 ≈ 55 ms`, `update p99 ≈ 21.4 ms`) — `json` **`238.1`** · `file_edit` **`228.3`** · `summarization` **`224.7`** · `math` **`222.1`** · `code` **`214.3`** · `chat` **`189.4`** · `reasoning` **`181.3`** · `prose` **`179.7`**.
 
+#### 1M Context Scaling (`max-model-len: 1048576`, `kv-cache-dtype: bf16`, [`configs/r9700-x2-nemochonk-1m-lossless.yaml`](configs/r9700-x2-nemochonk-1m-lossless.yaml))
+
+100% of all `1,048,576` BF16 KV + DSA Index tokens (`11.25 KiB/tok/card` = `11.28 GiB/card` incl. `32.25 MiB` FP32 GDP state) remain VRAM-resident, dynamically lending up to `10.62 GiB/card` back to routed MoE experts at shorter contexts:
+- **Short (`<1K` tok in 1M mode)**: **`192.6 tok/s`** Greedy avg (`code 231.4` / `prose 176.2` / `jp 170.3`), **`385.3 tok/s`** Verbatim Edit.
+- **Depth Sweep (`16K -> 1M`, `T=0.0`, 100% exact multi-needle passkey recall at every depth up to `1,010,267` tokens)**:
+  - `16K` (`16,441` tok): Band Prefill **`7,886.3 tok/s`** (Cold TTFT `~2.1 s`) · Decode **`182.6 tok/s`** (`acc 60.4%`)
+  - `64K` (`65,457` tok): Band Prefill **`7,315.7 tok/s`** (Cold Avg `7,354.2 tok/s`, TTFT `~8.9 s`) · Decode **`148.7 tok/s`** (`acc 54.2%`)
+  - `128K` (`131,645` tok): Band Prefill **`5,730.4 tok/s`** (Cold Avg `6,361.8 tok/s`, TTFT `~20.7 s`) · Decode **`120.9 tok/s`** (`acc 52.7%`)
+  - `256K` (`264,201` tok): Band Prefill **`4,129.4 tok/s`** (Cold Avg `4,969.4 tok/s`, TTFT `~53.2 s`) · Decode **`90.0 tok/s`** (`acc 58.6%`)
+  - `512K` (`529,268` tok): Band Prefill **`2,637.3 tok/s`** (Cold Avg `3,433.2 tok/s`, TTFT `~154.2 s`) · Decode **`58.9 tok/s`** (`acc 59.4%`)
+  - `1M` (`1,010,267` tok): Band `[528K..1.01M]` Prefill **`1,481.5 tok/s`** (0→1M Cold Avg **`2,114.5 tok/s`**, TTFT `~477.8 s`) · Decode **`27.7 tok/s`** (`acc 51.4%`)
+
 ### DeepSeek-V4.1-Flash-1214 (2× R9700, TP=2, Strictly Lossless)
 
 2× Radeon AI PRO R9700 (`COMPUTE` DPM, no undervolt, 64 GiB VRAM) · Ryzen 9 9950X3D · 128 GiB DDR5-5600 · PCIe Gen5 x8/x8 · Gen5 NVMe (103 GiB disk Engram) · `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `placement=expert_tiered`, `copyless-residents=true`, `dspark-walk=on` (`UD-IQ1_S` + Piecrust rank-2 + compact `IQ3_XXS`/`Q5_K` DSpark, 233 GB total).

@@ -443,10 +443,10 @@ struct MqaBlock {
 
         const RadKVGroupBatch* ka = kv_batch(batch, kv_attn);
         const RadKVGroupBatch* ki = kv_batch(batch, kv_idx);
-        int64_t max_used = 0;
+        int64_t max_used = (int64_t)batch->max_ctx_len + batch->max_q_len;
         if (ka && ka->seqused_h) {
             for (int64_t s = 0; s < S; ++s) max_used = std::max<int64_t>(max_used, ka->seqused_h[s]);
-        } else {
+        } else if (max_used <= 0) {
             max_used = topk + 1;
         }
         const bool use_tree = (batch->spec_parent != nullptr &&
@@ -501,7 +501,8 @@ struct MqaBlock {
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         use_tree ? praw(batch->spec_parent, RAD_I32, T) : RAD_NONE,
-                        brows(b_sel, T), brows(b_nsel, T));
+                        brows(b_sel, T), brows(b_nsel, T),
+                        (ki && ki->seqused) ? praw(ki->seqused, RAD_I32, S) : RAD_NONE);
             RAD_ISSUE_N(c, op_mqa, T,
                         brows(b_q, T), kv_cache(kv_attn, layer),
                         praw2(ka->block_table, RAD_I32, S, ka->block_table_pitch),

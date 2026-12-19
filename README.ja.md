@@ -52,6 +52,18 @@
   - **直接回答（`reasoning-effort: none`）**: 加重総合中央値 **`215.6 tok/s`**（`TTFT p50 ≈ 39 ms`, `update p99 ≈ 22.0 ms`）— `file_edit` **`269.9`**（`3.91 tok/upd`）· `json` **`267.0`**（`3.50`）· `math` **`218.9`**（`3.31`）· `summarization` **`218.6`**（`3.24`）· `code` **`215.5`**（`3.27`）· `chat` **`207.5`**（`2.46`）· `reasoning` **`192.5`**（`2.37`）· `prose` **`157.3`**（`1.70`）
   - **Thinking 有効（`reasoning-effort: low`）**: 加重総合中央値 **`208.5 tok/s`**（`TTFT p50 ≈ 55 ms`, `update p99 ≈ 21.4 ms`）— `json` **`238.1`** · `file_edit` **`228.3`** · `summarization` **`224.7`** · `math` **`222.1`** · `code` **`214.3`** · `chat` **`189.4`** · `reasoning` **`181.3`** · `prose` **`179.7`**
 
+#### 1M コンテキスト実測（`max-model-len: 1048576`, `kv-cache-dtype: bf16`, [`configs/r9700-x2-nemochonk-1m-lossless.yaml`](configs/r9700-x2-nemochonk-1m-lossless.yaml)）
+
+`1,048,576` トークン分の無劣化 BF16 KV + DSA Index（`11.25 KiB/tok/枚` ＝ FP32 GDP 状態 `32.25 MiB` 込みで `11.28 GiB/枚`）を 100% VRAM 常駐させ、短文時は未使用 KV 枠の最大 `10.62 GiB/枚` を MoE エキスパートへ動的貸与します：
+- **1M 設定時の短文（`<1K` tok）**: Greedy 平均 **`192.6 tok/s`**（`code 231.4` / `prose 176.2` / `jp 170.3`）、コード編集 **`385.3 tok/s`**
+- **コンテキスト長スイープ（`16K -> 1M`, `T=0.0`、`1,010,267` トークンまで全深度でパスキー完全一致）**:
+  - `16K`（`16,441` tok）: 区間 Prefill **`7,886.3 tok/s`**（Cold TTFT `約 2.1 秒`）· Decode **`182.6 tok/s`**（受理率 `60.4%`）
+  - `64K`（`65,457` tok）: 区間 Prefill **`7,315.7 tok/s`**（Cold 平均 `7,354.2 tok/s`, TTFT `約 8.9 秒`）· Decode **`148.7 tok/s`**（受理率 `54.2%`）
+  - `128K`（`131,645` tok）: 区間 Prefill **`5,730.4 tok/s`**（Cold 平均 `6,361.8 tok/s`, TTFT `約 20.7 秒`）· Decode **`120.9 tok/s`**（受理率 `52.7%`）
+  - `256K`（`264,201` tok）: 区間 Prefill **`4,129.4 tok/s`**（Cold 平均 `4,969.4 tok/s`, TTFT `約 53.2 秒`）· Decode **`90.0 tok/s`**（受理率 `58.6%`）
+  - `512K`（`529,268` tok）: 区間 Prefill **`2,637.3 tok/s`**（Cold 平均 `3,433.2 tok/s`, TTFT `約 154.2 秒`）· Decode **`58.9 tok/s`**（受理率 `59.4%`）
+  - `1M`（`1,010,267` tok）: 区間 `[528K..1.01M]` Prefill **`1,481.5 tok/s`**（0→1M Cold 平均 **`2,114.5 tok/s`**, TTFT `約 477.8 秒`）· Decode **`27.7 tok/s`**（受理率 `51.4%`）
+
 ### DeepSeek-V4.1-Flash-1214（2× R9700, TP=2, 完全無劣化）
 
 2× Radeon AI PRO R9700（`COMPUTE` DPM、無低電圧、VRAM 64 GiB）· Ryzen 9 9950X3D · 128 GiB DDR5-5600 · PCIe Gen5 x8/x8 · Gen5 NVMe（103 GiB ディスク Engram）· `tp=2`, `tp-wire=exact`, `kv-cache-dtype=bf16`, `placement=expert_tiered`, `copyless-residents=true`, `dspark-walk=on`（`UD-IQ1_S` + Piecrust rank-2 + コンパクト `IQ3_XXS`/`Q5_K` DSpark、計 233 GB）。

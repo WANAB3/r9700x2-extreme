@@ -201,6 +201,7 @@ extern "C" int r4d_shape_mistral5_dsa_score_topk(const RadParam* p, int n_p, int
         opd_none(),
         opd((uint32_t)RAD_I32, M, K),
         opd((uint32_t)RAD_I32, M),
+        opd_none(),
     };
     R4D_PICK(l);
 }

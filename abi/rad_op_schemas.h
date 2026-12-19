@@ -785,7 +785,7 @@ static const RadParamSpec kRadSp_m5_idx_topk[] = {
 static const RadOperandSpec kRadSo_m5_idx_topk[] = {
     RAD_SO_IN("q_idx"), RAD_SO_IN("w_idx"), RAD_SO_IN("kv_idx"), RAD_SO_IN("block_table"),
     RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_INO("spec_parent"),
-    RAD_SO_OUT("sel"), RAD_SO_OUT("n_sel")
+    RAD_SO_OUT("sel"), RAD_SO_OUT("n_sel"), RAD_SO_INO("seqused")
 };
 static const RadParamSpec kRadSp_m5_mqa[] = {
     RAD_SP_I("M"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_I("block_size"),
