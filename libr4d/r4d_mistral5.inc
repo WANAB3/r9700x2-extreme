@@ -20,7 +20,7 @@ static const RadConstraint cM5WideWriteReadNorm[] = {
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cM5ArWideWriteReadNorm[] = {
-    C_GE("M", 1), C_GE("n", 128), C_DIV("n", 128), C_LE("n", 16384),
+    C_P2P, C_GE("M", 1), C_GE("n", 128), C_DIV("n", 128), C_LE("n", 16384),
     C_EQ("world_size", 2), C_EQ("n_stream", 3), C_GE("dual", 0), C_LE("dual", 1),
     C_GE("rot_i8", 0), C_LE("rot_i8", 1), C_IN("group", "128 256"),
     C_IN("dtype", "bf16"),

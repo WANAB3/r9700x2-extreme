@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <sys/stat.h>
 
 namespace lq {
 
@@ -236,7 +237,16 @@ Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, d
     const bool layer = stem == calib_stem(name);
     char dk[32];
     std::snprintf(dk, sizeof dk, "%.17g", damp);
-    const std::string key = std::string(dir) + "|" + stem + "|" + std::to_string(K) + "|" +
+    std::string id_part = std::string(dir) + "|" + stem;
+    {
+        struct stat st0{}, st1{};
+        const std::string p0 = std::string(dir) + "/gram.r0." + stem + ".bin";
+        const std::string p1 = std::string(dir) + "/gram.r1." + stem + ".bin";
+        if (::stat(p0.c_str(), &st0) == 0 && ::stat(p1.c_str(), &st1) != 0)
+            id_part = "ino:" + std::to_string((unsigned long long)st0.st_dev) + ":" +
+                      std::to_string((unsigned long long)st0.st_ino);
+    }
+    const std::string key = id_part + "|" + std::to_string(K) + "|" +
                             std::to_string(domain) + "|" + dk + (perm ? "|act" : "") +
                             (order ? "|ord" : "");
 

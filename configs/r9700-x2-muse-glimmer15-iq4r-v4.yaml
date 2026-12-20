@@ -1,0 +1,40 @@
+# Radiance 2.9.0 (mod/r9700-extreme) — Muse Glimmer 1.5 30B Uncensored IQ4R-V4 + DFlash-2 Config
+# Target hardware: 2x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB VRAM x 2 = 64 GiB, TP=2)
+# Target model:    meta-models/Muse-Glimmer-1.5-30B + meta-models/Muse-Glimmer-1.5-30B-assistant
+#                  converted with data/recipes/museglimmer-1.5-30b-iq4r-v4-df2.recipe (~18 GiB)
+# Refusal vector:  alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction (runtime orthogonal projection)
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  api-key-env: RADIANCE_API_KEY
+
+memory:
+  gpu-headroom-mib: 64
+  queue-reserve: 1
+
+models:
+  muse-glimmer-1.5-30b:
+    aliases:
+      - muse-glimmer-1.5-30b-uncensored
+      - muse-glimmer-1.5-30b-iq4r-v4
+      - muse-glimmer-1.5
+    model: /path/to/muse-glimmer-1.5-30b-iq4r-v4-df2.rad
+    tp: 2
+    tp-wire: exact
+    kv-cache-dtype: bf16
+    placement: all_vram
+    embedding-placement: vram
+    control-vector: on
+    control-vector-file: /path/to/Muse-Glimmer-1.5-30B-refusal-direction.gguf
+    num-speculative-tokens: auto
+    draft-short-from: 4
+    draft-coupling: off
+    weight-prefetch: off
+    prefix-cache-mib: 4096
+    max-num-seqs: 2
+    max-model-len: 262144
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 8192
+    reasoning-effort: low
+    reasoning-effort-map: none=low,minimal=low

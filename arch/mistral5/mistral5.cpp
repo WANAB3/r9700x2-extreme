@@ -256,7 +256,7 @@ struct MqaBlock {
     int        layer = 0;
     int64_t    h_local = 0, topk = 2048, bs = 16;
     bool       fuse_q_o = false, skip_ar = false, have_q_o = false;
-    rad_kvgroup kv_attn = 0, kv_idx = 0;
+    rad_kvgroup kv_attn = 0, kv_idx = 0, kv_idx_box = 0;
     LinearQ    q_proj{}, kv_proj{}, wo{};
     LinearQ    idx_wk{}, idx_wqb{};
     rad_weight w_knorm_w = 0, w_knorm_b = 0;
@@ -270,7 +270,7 @@ struct MqaBlock {
 
     int declare(RadBuilder* b, Names& nm, const Geom& g, int l, const char* ckpt,
                 int64_t h_all, int64_t dsa_topk, double dsa_eps,
-                rad_kvgroup kva, rad_kvgroup kvi,
+                rad_kvgroup kva, rad_kvgroup kvi, rad_kvgroup kvib,
                 const ActQ& a_in, rad_buf b_q, rad_buf b_kv,
                 rad_buf b_idx_k, rad_buf b_idx_qin, rad_buf b_idx_q, rad_buf b_idx_w,
                 rad_buf b_sel, rad_buf b_nsel,
@@ -279,6 +279,7 @@ struct MqaBlock {
         topk = dsa_topk;
         kv_attn = kva;
         kv_idx = kvi;
+        kv_idx_box = kvib;
         if (h_all % g.world) return RAD_E_UNSUPPORTED;
         h_local = h_all / g.world;
         const auto wg = grp_layer(l);
@@ -322,10 +323,11 @@ struct MqaBlock {
         w_qnorm_b = decl_w(b, qnb, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
         if (!w_knorm_w || !w_knorm_b || !w_qnorm_w || !w_qnorm_b) return RAD_E_INVAL;
 
+        const int hb = (kv_idx_box != 0 && bs == 16 && topk <= 2048) ? 1 : 0;
         op_idx_store = rw(b, RAD_OP(b, "mistral5_dsa_index_store",
                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("dim", 128),
                                                RAD_INT("block_size", bs), RAD_F64("eps", dsa_eps),
-                                               RAD_STR("dtype", "bf16")),
+                                               RAD_INT("hier_box", hb), RAD_STR("dtype", "bf16")),
                                     RAD_WEIGHTS(w_knorm_w, w_knorm_b)),
                           { b_idx_k }, {});
         op_idx_qnorm = rw(b, RAD_OP(b, "layernorm",
@@ -351,7 +353,7 @@ struct MqaBlock {
                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", 4),
                                               RAD_INT("dim", 128), RAD_INT("topk", topk),
                                               RAD_INT("block_size", bs), RAD_INT("max_ctx", g.max_ctx),
-                                              RAD_STR("dtype", "bf16")),
+                                              RAD_INT("hier_box", hb), RAD_STR("dtype", "bf16")),
                                    RAD_NOWEIGHTS),
                          { b_idx_q, b_idx_w }, { b_sel, b_nsel });
         if (!op_idx_store || !op_idx_qnorm || !w_idx_proj || !op_idx_wproj || !op_idx_topk)
@@ -423,6 +425,7 @@ struct MqaBlock {
         const int64_t T = batch->n_tok;
         const RadKVGroupBatch* ka = kv_batch(batch, kv_attn);
         const RadKVGroupBatch* ki = kv_batch(batch, kv_idx);
+        const RadKVGroupBatch* kib = kv_idx_box ? kv_batch(batch, kv_idx_box) : nullptr;
         kv_proj.step(c, a_in, b_kv, T);
         RAD_ISSUE_N(c, op_kv_store, T,
                     bcol(b_kv, 0, 256, T), bcol(b_kv, 256, 256, T),
@@ -430,7 +433,9 @@ struct MqaBlock {
         idx_wk.step(c, a_in, b_idx_k, T);
         RAD_ISSUE_N(c, op_idx_store, T,
                     brows(b_idx_k, T), RAD_W(w_knorm_w), RAD_W(w_knorm_b),
-                    praw(ki->slot_mapping, RAD_I32, T), kv_cache(kv_idx, layer));
+                    praw(ki->slot_mapping, RAD_I32, T), kv_cache(kv_idx, layer),
+                    kib ? praw(kib->slot_mapping, RAD_I32, T) : RAD_NONE,
+                    kib ? kv_cache(kv_idx_box, layer) : RAD_NONE);
     }
 
     void step(RadCtx* c, const RadBatch* batch, const ActQ& a_in,
@@ -443,6 +448,7 @@ struct MqaBlock {
 
         const RadKVGroupBatch* ka = kv_batch(batch, kv_attn);
         const RadKVGroupBatch* ki = kv_batch(batch, kv_idx);
+        const RadKVGroupBatch* kib = kv_idx_box ? kv_batch(batch, kv_idx_box) : nullptr;
         int64_t max_used = (int64_t)batch->max_ctx_len + batch->max_q_len;
         if (ka && ka->seqused_h) {
             for (int64_t s = 0; s < S; ++s) max_used = std::max<int64_t>(max_used, ka->seqused_h[s]);
@@ -470,7 +476,9 @@ struct MqaBlock {
                     praw(ka->slot_mapping, RAD_I32, T), kv_cache(kv_attn, layer));
         RAD_ISSUE_N(c, op_idx_store, T,
                     brows(b_idx_k, T), RAD_W(w_knorm_w), RAD_W(w_knorm_b),
-                    praw(ki->slot_mapping, RAD_I32, T), kv_cache(kv_idx, layer));
+                    praw(ki->slot_mapping, RAD_I32, T), kv_cache(kv_idx, layer),
+                    kib ? praw(kib->slot_mapping, RAD_I32, T) : RAD_NONE,
+                    kib ? kv_cache(kv_idx_box, layer) : RAD_NONE);
 
         if (!sparse && !use_tree && op_attn_fast && T > 32 && batch->max_q_len > 1) {
             used_fast = true;
@@ -502,7 +510,9 @@ struct MqaBlock {
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         use_tree ? praw(batch->spec_parent, RAD_I32, T) : RAD_NONE,
                         brows(b_sel, T), brows(b_nsel, T),
-                        (ki && ki->seqused) ? praw(ki->seqused, RAD_I32, S) : RAD_NONE);
+                        (ki && ki->seqused) ? praw(ki->seqused, RAD_I32, S) : RAD_NONE,
+                        kib ? kv_cache(kv_idx_box, layer) : RAD_NONE,
+                        kib ? praw2(kib->block_table, RAD_I32, S, kib->block_table_pitch) : RAD_NONE);
             RAD_ISSUE_N(c, op_mqa, T,
                         brows(b_q, T), kv_cache(kv_attn, layer),
                         praw2(ka->block_table, RAD_I32, S, ka->block_table_pitch),
@@ -1222,7 +1232,7 @@ struct Model {
     bool    have_mtp = false;
 
     std::vector<TrunkLayer> layers;
-    rad_kvgroup kv_attn = 0, kv_idx = 0, kv_gdp_state = 0, kv_gdp_conv = 0;
+    rad_kvgroup kv_attn = 0, kv_idx = 0, kv_idx_box = 0, kv_gdp_state = 0, kv_gdp_conv = 0;
 
     rad_weight w_tok = 0, w_lm = 0, w_lm_s = 0, w_final_r = 0, w_final_n = 0;
     rad_op     op_embed = 0, op_embed_ar = 0, op_init_streams = 0;
@@ -1354,6 +1364,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ki.n_head_kv = 1; ki.head_dim = 64; // 2*64 = 128 bf16 per token!
         m.kv_idx = rad_decl_kv_group(b, nm.f("kv_idx"), &ki);
 
+        RadKVGroupDecl kib{};
+        kib.kind = RAD_KV_FULL; kib.dtype = RAD_BF16;
+        kib.n_head_kv = 1; kib.head_dim = 8; // 16 * (2*8) = 256 bf16/page: [page_mid[128], page_rad[128]]!
+        m.kv_idx_box = rad_decl_kv_group(b, nm.f("kv_idx_box"), &kib);
+
         RadKVGroupDecl ks{};
         ks.kind = RAD_KV_LINEAR; ks.dtype = RAD_F32;
         ks.n_head_kv = m.gdp_h / g.world;
@@ -1365,10 +1380,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         kc.n_head_kv = m.gdp_h / g.world; kc.head_dim = 704; kc.conv_width = 4;
         m.kv_gdp_conv = rad_decl_kv_group(b, nm.f("kv_gdp_conv"), &kc);
 
-        if (!m.kv_attn || !m.kv_idx || !m.kv_gdp_state || !m.kv_gdp_conv) return RAD_E_INVAL;
+        if (!m.kv_attn || !m.kv_idx || !m.kv_idx_box || !m.kv_gdp_state || !m.kv_gdp_conv) return RAD_E_INVAL;
         if (g.world > 1) {
             RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_attn));
             RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_idx));
+            RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_idx_box));
         }
     }
 
@@ -1612,8 +1628,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.kv_attn));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.kv_idx));
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.kv_idx_box));
             RAD_ARCH_TRY(L.mqa.declare(b, nm, g, l, ck_a, m.n_head, m.dsa_topk, m.dsa_eps,
-                                       m.kv_attn, m.kv_idx, m.a_in, m.b_mqa_q, m.b_mqa_kv,
+                                       m.kv_attn, m.kv_idx, m.kv_idx_box, m.a_in, m.b_mqa_q, m.b_mqa_kv,
                                        m.b_idx_k, m.b_idx_qin, m.b_idx_q, m.b_idx_w,
                                        m.b_sel, m.b_nsel, m.a_mqa_o, m.b_upd,
                                        m.calib, m.fuse_wwrn));
@@ -1772,6 +1789,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const auto wg = grp_layer(ml);
         RAD_ARCH_TRY(rad_bind_layer_kv(b, ml, m.kv_attn));
         RAD_ARCH_TRY(rad_bind_layer_kv(b, ml, m.kv_idx));
+        RAD_ARCH_TRY(rad_bind_layer_kv(b, ml, m.kv_idx_box));
 
         m.b_mtp_h   = decl_b(b, nm.f("mtp_h"),   RAD_BF16, { T, g.n_embd }, RAD_BUF_PERSIST);
         m.b_mtp_e   = decl_b(b, nm.f("mtp_e"),   RAD_BF16, { T, g.n_embd });
@@ -1869,7 +1887,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") &&
                                     rad_op_declared(b, "ar_rmsnorm"));
         RAD_ARCH_TRY(mtp.mqa.declare(b, nm, g, ml, "mtp_layers.0", m.n_head, m.dsa_topk, m.dsa_eps,
-                                     m.kv_attn, m.kv_idx, m.a_in, m.b_mqa_q, m.b_mqa_kv,
+                                     m.kv_attn, m.kv_idx, m.kv_idx_box, m.a_in, m.b_mqa_q, m.b_mqa_kv,
                                      m.b_idx_k, m.b_idx_qin, m.b_idx_q, m.b_idx_w,
                                      m.b_sel, m.b_nsel, m.a_mqa_o, m.b_upd, m.calib, want_ar_fnorm));
         if (mtp.mqa.skip_ar) {

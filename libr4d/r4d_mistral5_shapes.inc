@@ -170,7 +170,8 @@ extern "C" int r4d_shape_mistral5_kv_store(const RadParam* p, int n_p, int opera
 extern "C" int r4d_shape_mistral5_dsa_index_store(const RadParam* p, int n_p, int operand,
                                                   RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), dim = pi(p, n_p, "dim", 128), bs = pi(p, n_p, "block_size", 16);
-    if (M <= 0 || dim != 128 || bs <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t hb = pi(p, n_p, "hier_box", 0);
+    if (M <= 0 || dim != 128 || bs <= 0 || (hb != 0 && (hb != 1 || bs != 16))) return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const int64_t nb = (M + bs - 1) / bs;
     const RadOpdDesc l[] = {
@@ -179,6 +180,8 @@ extern "C" int r4d_shape_mistral5_dsa_index_store(const RadParam* p, int n_p, in
         opd((uint32_t)RAD_F32, dim),
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
         opd(D, nb, 1, bs, dim),
+        hb ? opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE) : opd_none(),
+        hb ? opd(D, nb, 1, bs, 16) : opd_none(),
     };
     R4D_PICK(l);
 }
@@ -187,8 +190,9 @@ extern "C" int r4d_shape_mistral5_dsa_score_topk(const RadParam* p, int n_p, int
                                                  RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), H = pi(p, n_p, "heads", 4), dim = pi(p, n_p, "dim", 128);
     const int64_t K = pi(p, n_p, "topk", 2048), bs = pi(p, n_p, "block_size", 16);
-    const int64_t mc = pi(p, n_p, "max_ctx", 2048);
-    if (M <= 0 || H != 4 || dim != 128 || K < 1 || bs < 1 || mc < 1) return RAD_E_UNSUPPORTED;
+    const int64_t mc = pi(p, n_p, "max_ctx", 2048), hb = pi(p, n_p, "hier_box", 0);
+    if (M <= 0 || H != 4 || dim != 128 || K < 1 || bs < 1 || mc < 1 || (hb != 0 && (hb != 1 || bs != 16)))
+        return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const int64_t nb = (mc + bs - 1) / bs;
     const RadOpdDesc l[] = {
@@ -202,6 +206,8 @@ extern "C" int r4d_shape_mistral5_dsa_score_topk(const RadParam* p, int n_p, int
         opd((uint32_t)RAD_I32, M, K),
         opd((uint32_t)RAD_I32, M),
         opd_none(),
+        hb ? opd(D, nb, 1, bs, 16) : opd_none(),
+        hb ? opd_idx(1, nb, nb) : opd_none(),
     };
     R4D_PICK(l);
 }

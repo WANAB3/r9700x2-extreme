@@ -1648,14 +1648,15 @@ static const int32_t kTreeParents16[16] = { -1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 1, 2,
  * 16 rows at h256/gqa6 -- six waves, past the chain rows' band -- over a context that leaves the
  * block straddling pages. */
 static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dtype,
-                           int64_t gqa = 6, int64_t bs = 16, int64_t q_len = 16, int64_t kv_heads = 2) {
+                           int64_t gqa = 6, int64_t bs = 16, int64_t q_len = 16, int64_t kv_heads = 2,
+                           int64_t head_dim = 256, int64_t window = 0) {
     if (!sel(name)) return;
     const RadKernelInfo* r = find(pl, name);
     char nm[160];
     std::snprintf(nm, sizeof nm, "%s: each row sees the committed keys and its ancestors", name);
     if (!r) { ok(nm, false, "row absent"); return; }
-    const int64_t head_dim = 256, q_heads = kv_heads * gqa;
-    const int64_t ctx = 1000 + 9, base = ctx - q_len;
+    const int64_t q_heads = kv_heads * gqa;
+    const int64_t ctx = (window > 0 ? window + 109 : 1000 + 9), base = ctx - q_len;
     const int64_t max_blocks = (ctx + bs - 1) / bs;
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
     const int kvq = kvq_of(kv_dtype);
@@ -1692,7 +1693,7 @@ static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dt
     if (kvdt == RAD_BF16) { absent(ts[4]); absent(ts[5]); }
     absent(ts[6]);
     std::vector<RadParam> ps = { PI("q_len", q_len), PI("head_dim", head_dim), PI("gqa", gqa),
-        PI("block_size", bs), PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+        PI("block_size", bs), PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"),
         PS("kv_dtype", kv_dtype) };
     run_case(r, ts, ps);
     auto oh = dget<uint16_t>(d_out, qh.size());
@@ -1716,11 +1717,11 @@ static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dt
             float o[512], plain[512];
             const uint16_t* qp = &qh[(size_t)((row * q_heads + h) * head_dim)];
             attn_oracle_one(qp, pk.data(), kv_is_fp8, head_dim, kv_heads, bs, h / gqa, bt.data(),
-                            max_blocks, (int)(base + (int64_t)path.size()), 1.0f, 1.0f, 1, 0,
+                            max_blocks, (int)(base + (int64_t)path.size()), 1.0f, 1.0f, 1, (int)window,
                             scale, 1, 0, o, kvq);
             /* ...and what the chain's mask would give the row, which a branch must differ from */
             attn_oracle_one(qp, kv.data(), kv_is_fp8, head_dim, kv_heads, bs, h / gqa, bt.data(),
-                            max_blocks, (int)ctx, 1.0f, 1.0f, 1, 0, scale, q_len, row, plain, kvq);
+                            max_blocks, (int)ctx, 1.0f, 1.0f, 1, (int)window, scale, q_len, row, plain, kvq);
             for (int64_t d = 0; d < head_dim; ++d) {
                 const float got = h_bf16(oh[(size_t)((row * q_heads + h) * head_dim + d)]);
                 const float diff = std::fabs(got - o[d]);
@@ -1733,6 +1734,107 @@ static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dt
     ok(nm, nbad == 0 && nfar > 0,
        fmt("max_err=%.5g bad=%d/%d, %d values away from the chain's mask", max_err, nbad,
            (int)oh.size(), nfar));
+}
+
+
+static void attn_gqa16_ghq_case(const Plugin& pl, bool tree, int64_t window, bool chain) {
+    const std::string suf = window > 0 ? "h128_gqa16w_bf16kv" : "h128_gqa16_bf16kv";
+    const std::string fold = (tree ? "attn_tree_decode_ghq_" : "attn_decode_ghq_") + suf;
+    const std::string pair = (tree ? "attn_tree_decode_" : "attn_decode_") + suf;
+    if (!sel(fold.c_str())) return;
+    const std::string name = fold + " is byte-identical to " + pair + " + gate_had_quant_i8g" +
+                             (chain ? " (chained)" : "");
+    const RadKernelInfo* rk = find(pl, fold.c_str());
+    const RadKernelInfo* ra = find(pl, pair.c_str());
+    const RadKernelInfo* rg = find(pl, "gate_had_quant_i8g");
+    if (!rk || !ra || !rg) { ok(name.c_str(), false, "row absent"); return; }
+
+    const int64_t q_len = tree ? 16 : 8, nkv = 1, nq = 16, hd = 128, bs = 16;
+    const int64_t ctx = (window > 0 ? window + 73 : 537);
+    const int64_t maxb = (ctx + bs - 1) / bs;
+    StLcg32 rng(0x51a71600u ^ (uint32_t)(tree * 17 + (window > 0) * 5 + chain));
+    auto rnd = [&](float span) { return rng.next_sym(span); };
+    const std::vector<int32_t> bt = iota_i32(maxb);
+    std::vector<uint16_t> hq((size_t)(q_len * nq * hd)), hg((size_t)(q_len * nq * hd));
+    std::vector<uint16_t> hkv((size_t)(maxb * nkv * bs * 2 * hd));
+    for (auto& x : hq)  x = h_to_bf16(rnd(2.0f));
+    for (auto& x : hg)  x = h_to_bf16(rnd(5.0f));
+    for (auto& x : hkv) x = h_to_bf16(rnd(3.0f));
+
+    const size_t ob = hq.size() * 2, q8b = hq.size(), sb = (size_t)(q_len * nq * (hd / 128)) * 4;
+    void* d_q  = dput(hq);
+    void* d_g  = dput(hg);
+    void* d_kv = dput(hkv);
+    void* d_oA = dalloc(ob);  void* d_oB = dalloc(ob);
+    void* d_qA = dalloc(q8b); void* d_qB = dalloc(q8b);
+    void* d_sA = dalloc(sb);  void* d_sB = dalloc(sb);
+    const std::vector<int32_t> par(kTreeParents16, kTreeParents16 + q_len);
+
+    auto base_ts = [&](void* out) {
+        std::vector<RadTensor> ts = {
+            T(d_q,  RAD_BF16, { q_len, nq, hd }),
+            T(d_kv, RAD_BF16, { maxb, nkv, bs, 2 * hd }),
+            TI32({ 1, maxb }, bt),
+            TI32({ 1 }, { (int32_t)ctx }),
+            RadTensor{},
+            RadTensor{},
+            RadTensor{},
+            T(out,  RAD_BF16, { q_len, nq * hd }),
+        };
+        absent(ts[4]); absent(ts[5]); absent(ts[6]);
+        return ts;
+    };
+    std::vector<RadParam> pa = {
+        PI("q_len", q_len), PI("head_dim", hd), PI("gqa", nq / nkv), PI("block_size", bs),
+        PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"), PS("kv_dtype", "bf16"),
+        PI("n_head", nq), PI("max_seqs", 1), PI("max_ctx", maxb * bs)
+    };
+
+    {
+        std::vector<RadTensor> ts = base_ts(d_oA);
+        if (tree) ts.push_back(TI32({ q_len }, par));
+        run_case(ra, ts, pa);
+    }
+    {
+        std::vector<RadTensor> ts = {
+            T(d_g,  RAD_BF16, { q_len, nq * hd }),
+            T(d_oA, RAD_BF16, { q_len, nq * hd }),
+            T(d_qA, RAD_I8,   { q_len, nq * hd }),
+            T(d_sA, RAD_F32,  { q_len, nq * hd / 128 }),
+            T(d_oA, RAD_BF16, { q_len, nq * hd }),
+        };
+        std::vector<RadParam> ps = {
+            PI("M", q_len), PI("n", nq * hd), PI("group", 128), PS("dtype", "bf16"), PS("act", "sigmoid")
+        };
+        run_case(rg, ts, ps);
+    }
+    {
+        std::vector<RadTensor> ts = base_ts(d_oB);
+        ts.push_back(T(d_g,  RAD_BF16, { q_len, nq * hd }));
+        ts.push_back(T(d_qB, RAD_I8,   { q_len, nq * hd }));
+        ts.push_back(T(d_sB, RAD_F32,  { q_len, nq * hd / 128 }));
+        if (tree) ts.push_back(TI32({ q_len }, par));
+        std::vector<RadParam> ps = pa;
+        ps.push_back(PI("group", 128));
+        ps.push_back(PS("act", "sigmoid"));
+        if (chain) ps.push_back(PI("chain", 1));
+        run_case(rk, ts, ps);
+    }
+
+    auto oa  = dget<uint8_t>(d_oA, ob),  obv = dget<uint8_t>(d_oB, ob);
+    auto qa  = dget<uint8_t>(d_qA, q8b), qbv = dget<uint8_t>(d_qB, q8b);
+    auto sa  = dget<uint8_t>(d_sA, sb),  sbv = dget<uint8_t>(d_sB, sb);
+    auto ndiff = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+        int64_t n = 0;
+        for (size_t i = 0; i < a.size(); ++i) n += a[i] != b[i];
+        return n;
+    };
+    int64_t live = 0;
+    for (uint8_t x : qa) live += x != 0;
+    const int64_t n_o = ndiff(oa, obv), n_q = ndiff(qa, qbv), n_s = ndiff(sa, sbv);
+    ok(name.c_str(), n_o == 0 && n_q == 0 && n_s == 0 && live > 0,
+       fmt("out %lld/%zu, codes %lld/%zu, scales %lld/%zu bytes differ; %lld nonzero codes",
+           (long long)n_o, ob, (long long)n_q, q8b, (long long)n_s, sb, (long long)live));
 }
 
 /* A speculative verify against the decodes it replaces: `q_len` query rows of one sequence whose
@@ -37990,6 +38092,12 @@ static void device_phase(const Plugin& pl) {
     attn_tree_case(pl, "attn_tree_decode_h256_gqa12_bf16kv", "bf16", 12, 4, 10, 1);
     attn_tree_case(pl, "attn_tree_decode_h256_gqa12_bf16kv", "bf16", 12, 4, 16, 1);
     attn_tree_case(pl, "attn_tree_decode_h256_gqa12_i8",     "i8",   12, 4, 16, 1);
+    attn_tree_case(pl, "attn_tree_decode_h128_gqa16_bf16kv",  "bf16", 16, 16, 16, 1, 128, 0);
+    attn_tree_case(pl, "attn_tree_decode_h128_gqa16w_bf16kv", "bf16", 16, 16, 16, 1, 128, 2048);
+    for (bool tr : { false, true })
+        for (int64_t win : { (int64_t)0, (int64_t)2048 })
+            for (bool ch : { false, true })
+                attn_gqa16_ghq_case(pl, tr, win, ch);
     if (sel("attn_vit_h72_bf16")) {
         if (const RadKernelInfo* r = require_row(pl, "attn_vit_h72_bf16")) {
             const int64_t total = 64, heads = 4, hd = 72;

@@ -492,10 +492,10 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
  * floats at `v + (sw - 1)` (1 is `v` itself), negative `sw` adds `scale * d` with `d` at
  * `v + (-sw - 1)` (-1 is `v` itself). With control-vector slots each row of one launch reads its
  * own slot's block of the table, and projection and additive rows may share one launch. */
-__global__ __launch_bounds__(kThreads)
-void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
-                       const int32_t* __restrict__ on, long rows, long n, long hrow, long vsep,
-                       float scale) {
+__device__ __forceinline__
+void hc_project_body(unsigned short* __restrict__ h, const float* __restrict__ v,
+                     const int32_t* __restrict__ on, long rows, long n, long hrow, long vsep,
+                     float scale) {
     const long r = blockIdx.x;
     if (r >= rows) return;
     const int32_t sw = on[r];
@@ -526,6 +526,16 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
 
     const float g = s_g[0];
     for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
+}
+
+template <class CH>
+__global__ __launch_bounds__(kThreads)
+void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
+                       const int32_t* __restrict__ on, long rows, long n, long hrow, long vsep,
+                       float scale) {
+    if (CH::on) r4d_chain_wait();
+    hc_project_body(h, v, on, rows, n, hrow, vsep, scale);
+    if (CH::on) r4d_chain_done();
 }
 
 /* A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
@@ -8126,10 +8136,16 @@ extern "C" int r4d_rad_hc_project(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_STRIDE);
     if (r4d_rows_pitch(on, 1, &onrows) < 0 || onrows < rows) return R4D_NO(RAD_E_STRIDE);
 
-    return R4D_EMIT(stream, hc_project_kernel, dim3((unsigned)rows, (unsigned)hc), dim3(kThreads),
-                    0, (unsigned short*)h->data, (const float*)v->data,
-                    (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, (long)vsep,
-                    (float)r4d_getf(a, "scale", 1.0));
+#define R4D_HCP(CH_)                                                                             \
+    R4D_EMIT(stream, hc_project_kernel<CH_>, dim3((unsigned)rows, (unsigned)hc), dim3(kThreads), \
+             0, (unsigned short*)h->data, (const float*)v->data,                                 \
+             (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, (long)vsep,              \
+             (float)r4d_getf(a, "scale", 1.0))
+    int lrc;
+    if (r4d_geti_or(a, "chain", 0) != 0 && rows <= 64) lrc = R4D_HCP(r4dchain);
+    else                                               lrc = R4D_HCP(R4dUnchained);
+#undef R4D_HCP
+    return lrc;
 }
 
 extern "C" int r4d_rad_hc_cast_route(const RadArgs* a, RadStream stream) {

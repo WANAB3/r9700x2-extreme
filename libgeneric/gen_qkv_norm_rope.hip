@@ -87,7 +87,7 @@ __device__ __forceinline__ void qkv_norm_rope_body(
     uint16_t* __restrict__ q, uint16_t* __restrict__ k, uint16_t* __restrict__ v,
     const int32_t* __restrict__ pos, const void* __restrict__ qw, const void* __restrict__ kw,
     uint32_t nq, uint32_t nkv, uint32_t pq, uint32_t pk, uint32_t pv,
-    uint32_t q_ld, uint32_t k_ld, uint32_t v_ld, float eps, float wadd,
+    uint32_t q_ld, uint32_t k_ld, uint32_t v_ld, float eps, float wadd, float qmult,
     uint32_t rot, uint32_t nfreq, int den, float theta, float rscale, uint32_t n_pos,
     uint32_t m_rows, const int32_t* __restrict__ slot, void* __restrict__ kvc, uint32_t n_slot,
     uint32_t block_size, uint32_t n_blocks, float k_inv, float v_inv, uint32_t vnorm) {
@@ -151,13 +151,14 @@ __device__ __forceinline__ void qkv_norm_rope_body(
         }
     }
     const float s = rsqrtf(head_ss<HD>(x, isq ? pq : pk, l1) / (float)HD + eps);
+    const float mult = isq ? qmult : 1.0f;
     for (uint32_t i = t; i < HD; i += HD) {
-        const float g = WF32 ? ((const float*)w)[i] : bf2f(((const uint16_t*)w)[i]);
-        nb[i] = f32_to_bf16(bf2f(x[i]) * s * (g + wadd));
+        const float gain = !w ? 1.0f : ((WF32 ? ((const float*)w)[i] : bf2f(((const uint16_t*)w)[i])) + wadd);
+        nb[i] = f32_to_bf16(bf2f(x[i]) * s * gain * mult);
     }
     __syncthreads();
     uint16_t* const st = (KV && !isq) ? sb : nullptr;
-    if (m < n_pos) rotate<HD>(nb, x, p0, rot, nfreq, den, theta, st);
+    if (rot > 0 && m < n_pos) rotate<HD>(nb, x, p0, rot, nfreq, den, theta, st);
     else for (uint32_t i = t; i < HD; i += HD) { x[i] = nb[i]; if (st) st[i] = nb[i]; }
     if (KV && !isq && put) {
         __syncthreads();
@@ -170,11 +171,11 @@ __device__ __forceinline__ void qkv_norm_rope_body(
 #define GEN_QNR_PARAMS uint16_t* __restrict__ q, uint16_t* __restrict__ k, uint16_t* __restrict__ v, \
     const int32_t* __restrict__ pos, const void* __restrict__ qw, const void* __restrict__ kw,        \
     uint32_t nq, uint32_t nkv, uint32_t pq, uint32_t pk, uint32_t pv,                                \
-    uint32_t q_ld, uint32_t k_ld, uint32_t v_ld, float eps, float wadd,                              \
+    uint32_t q_ld, uint32_t k_ld, uint32_t v_ld, float eps, float wadd, float qmult,                 \
     uint32_t rot, uint32_t nfreq, int den, float theta, float rscale, uint32_t n_pos,                \
     uint32_t m_rows, const int32_t* __restrict__ slot, void* __restrict__ kvc, uint32_t n_slot,      \
     uint32_t block_size, uint32_t n_blocks, float k_inv, float v_inv, uint32_t vnorm
-#define GEN_QNR_ARGS q, k, v, pos, qw, kw, nq, nkv, pq, pk, pv, q_ld, k_ld, v_ld, eps, wadd, rot, nfreq, \
+#define GEN_QNR_ARGS q, k, v, pos, qw, kw, nq, nkv, pq, pk, pv, q_ld, k_ld, v_ld, eps, wadd, qmult, rot, nfreq, \
     den, theta, rscale, n_pos, m_rows, slot, kvc, n_slot, block_size, n_blocks, k_inv, v_inv, vnorm
 
 template <uint32_t HD, bool WF32, bool VK, int KV>
@@ -202,10 +203,13 @@ static int qkv_norm_rope_launch(const RadArgs* a, RadStream stream, bool store) 
     const RadTensor* ps = gen_opt(a, QN_POS);
     const RadTensor* qw = gen_opt(a, QN_QW);
     const RadTensor* kw = gen_opt(a, QN_KW);
-    if (!q || !k || !v || !ps || !qw || !kw) return GEN_NO(RAD_E_INVAL);
+    if (!q || !k || !v || !ps) return GEN_NO(RAD_E_INVAL);
     if (q->dtype != RAD_BF16 || k->dtype != RAD_BF16 || v->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
     if (ps->dtype != RAD_I32 || ps->rank != 1 || !gen_contig(ps)) return GEN_NO(RAD_E_SHAPE);
-    if (qw->dtype != kw->dtype || (qw->dtype != RAD_BF16 && qw->dtype != RAD_F32)) return GEN_NO(RAD_E_DTYPE);
+    if (qw && qw->dtype != RAD_BF16 && qw->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    if (kw && kw->dtype != RAD_BF16 && kw->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    if (qw && kw && qw->dtype != kw->dtype) return GEN_NO(RAD_E_DTYPE);
+    const uint32_t w_dt = qw ? qw->dtype : (kw ? kw->dtype : (uint32_t)RAD_F32);
     const long long hd  = gen_geti_or(a, "head_dim", 0);
     const long long nq  = gen_geti_or(a, "n_head", 0);
     const long long nkv = gen_geti_or(a, "n_head_kv", 0);
@@ -215,7 +219,7 @@ static int qkv_norm_rope_launch(const RadArgs* a, RadStream stream, bool store) 
     if (hd != 128 && hd != 256 && hd != 512) return GEN_NO(RAD_E_SHAPE);
     if (vk && !vn) return GEN_NO(RAD_E_INVAL);
     if (nq < 0 || nkv <= 0 || rot < 0 || rot > hd || (rot & 1)) return GEN_NO(RAD_E_SHAPE);
-    if (gen_numel(qw) != hd || gen_numel(kw) != hd) return GEN_NO(RAD_E_SHAPE);
+    if ((qw && gen_numel(qw) != hd) || (kw && gen_numel(kw) != hd)) return GEN_NO(RAD_E_SHAPE);
     const char* mode = gen_gets(a, "mode");
     if (mode && std::strcmp(mode, "neox")) return GEN_NO(RAD_E_UNSUPPORTED);
     if (gen_getf(a, "yarn_factor", 0.0) != 0.0) return GEN_NO(RAD_E_UNSUPPORTED);
@@ -242,6 +246,7 @@ static int qkv_norm_rope_launch(const RadArgs* a, RadStream stream, bool store) 
     const uint32_t pv = (uint32_t)std::min<long long>(256, hd);
     const float eps   = (float)gen_getf(a, "eps", 1e-6);
     const float wadd  = (float)gen_getf(a, "wadd", 0.0);
+    const float qmult = (float)gen_getf(a, "q_mult", 1.0);
     const float theta = (float)gen_getf(a, "theta", 10000.0);
     const float rsc   = (float)gen_getf(a, "scale", 1.0);
     const uint32_t heads = (uint32_t)(nq + nkv + ((vk || (!vn && !store)) ? 0 : nkv));
@@ -284,15 +289,15 @@ static int qkv_norm_rope_launch(const RadArgs* a, RadStream stream, bool store) 
 #define GEN_QNR_T(HD, WF, VK, KV) emit_rc = chain ? GEN_QNR_C(HD, WF, VK, KV, true) : GEN_QNR_C(HD, WF, VK, KV, false)
 #define GEN_QNR_C(HD, WF, VK, KV, CH) GEN_EMIT(stream, (CH ? r4dchain_qkv_norm_rope<HD, WF, VK, KV> : qkv_norm_rope_kernel<HD, WF, VK, KV>), grid, dim3(HD), 0, \
     (uint16_t*)gen_wp(q), (uint16_t*)gen_wp(k), (uint16_t*)gen_wp(v), (const int32_t*)gen_p(ps),           \
-    gen_p(qw), gen_p(kw), (uint32_t)nq, (uint32_t)nkv, pq, pk, pv, (uint32_t)q_ld, (uint32_t)k_ld,          \
-    (uint32_t)v_ld, eps, wadd, (uint32_t)rot_l, (uint32_t)nfreq, (int)den, theta, rsc, (uint32_t)Mp,        \
+    qw ? gen_p(qw) : nullptr, kw ? gen_p(kw) : nullptr, (uint32_t)nq, (uint32_t)nkv, pq, pk, pv, (uint32_t)q_ld, (uint32_t)k_ld, \
+    (uint32_t)v_ld, eps, wadd, qmult, (uint32_t)rot_l, (uint32_t)nfreq, (int)den, theta, rsc, (uint32_t)Mp, \
     (uint32_t)M, (const int32_t*)(sm ? gen_p(sm) : nullptr), (void*)(kv ? gen_wp(kv) : nullptr),           \
     (uint32_t)nslot, (uint32_t)bs, (uint32_t)nblk, kinv, vinv, (uint32_t)(vn ? 1 : 0))
 #define GEN_QNR_KV(HD, WF, VK)                                                                          \
     do { if (kvw == 1) GEN_QNR_T(HD, WF, VK, 1); else if (kvw == 2) GEN_QNR_T(HD, WF, VK, 2);           \
          else if (kvw == 3) GEN_QNR_T(HD, WF, VK, 3); else GEN_QNR_T(HD, WF, VK, 0); } while (0)
 #define GEN_QNR(HD)                                                                                     \
-    do { if (qw->dtype == RAD_F32) { if (vk) GEN_QNR_KV(HD, true, true);  else GEN_QNR_KV(HD, true, false); } \
+    do { if (w_dt == RAD_F32) { if (vk) GEN_QNR_KV(HD, true, true);  else GEN_QNR_KV(HD, true, false); } \
          else                      { if (vk) GEN_QNR_KV(HD, false, true); else GEN_QNR_KV(HD, false, false); } } while (0)
     if (hd == 128)      GEN_QNR(128);
     else if (hd == 256) GEN_QNR(256);

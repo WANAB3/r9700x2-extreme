@@ -46,8 +46,10 @@ static const RadParamSpec kRadSp_4[] = { RAD_SP_I("world_size"), RAD_SP_I("numel
 static const RadParamSpec kRadSp_5[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_I("top_k"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_SO("act"), RAD_SP_IO("wire") };
 static const RadParamSpec kRadSp_6[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_IO("wire") };
 static const RadParamSpec kRadSp_7[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_I("group"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_IO("wire") };
+static const RadParamSpec kRadSp_7p[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_I("group"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_IO("wire"), RAD_SP_FO("post_eps"), RAD_SP_FO("cvec_scale"), RAD_SP_IO("rs_ag"), RAD_SP_IO("overlap") };
 static const RadParamSpec kRadSp_8[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_F("eps"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_IO("wire"), RAD_SP_FO("wadd"), RAD_SP_FO("mult") };
 static const RadParamSpec kRadSp_9[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_FO("wadd") };
+static const RadParamSpec kRadSp_9p[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_IO("post_add") };
 static const RadParamSpec kRadSp_10[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_IO("sp") };
 static const RadParamSpec kRadSp_11[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("gqa"), RAD_SP_I("causal"), RAD_SP_S("dtype"), RAD_SP_FO("scale") };
 static const RadParamSpec kRadSp_12[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("gqa"), RAD_SP_I("causal"), RAD_SP_S("dtype"), RAD_SP_FO("scale"), { "max_seqlen", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY }, RAD_SP_IO("window"), RAD_SP_IO("cu_div"), RAD_SP_IO("block"), RAD_SP_IO("window_right") };
@@ -214,8 +216,8 @@ static const RadParamSpec kRadSp_167[] = { RAD_SP_I("bytes"), RAD_SP_IO("blocks"
 static const RadParamSpec kRadSp_168[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("n_head_kv"), RAD_SP_F("theta"), RAD_SP_F("eps"), RAD_SP_FO("scale"), RAD_SP_SO("mode"), RAD_SP_IO("rotary_dim"), RAD_SP_FO("wadd"), RAD_SP_IO("v_norm"), RAD_SP_SO("sections"), RAD_SP_SO("comps") };
 static const RadParamSpec kRadSp_169[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("n_head_kv"), RAD_SP_I("rot"), RAD_SP_S("q_dtype"), RAD_SP_FO("eps"), RAD_SP_FO("wadd"), RAD_SP_IO("cs_f32"), RAD_SP_IO("pos_i64") };
 static const RadParamSpec kRadSp_170[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("n_head_kv"), RAD_SP_I("rot"), RAD_SP_S("q_dtype"), RAD_SP_FO("eps"), RAD_SP_FO("wadd"), RAD_SP_IO("cs_f32"), RAD_SP_IO("pos_i64"), RAD_SP_I("block_size"), RAD_SP_S("kv_dtype"), RAD_SP_FO("k_scale"), RAD_SP_FO("v_scale") };
-static const RadParamSpec kRadSp_171[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("n_head_kv"), RAD_SP_F("theta"), RAD_SP_F("eps"), RAD_SP_FO("scale"), RAD_SP_SO("mode"), RAD_SP_IO("rotary_dim"), RAD_SP_SO("ladder"), RAD_SP_FO("wadd"), RAD_SP_IO("v_from_k"), RAD_SP_IO("v_norm"), RAD_SP_S("dtype") };
-static const RadParamSpec kRadSp_172[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("n_head_kv"), RAD_SP_F("theta"), RAD_SP_F("eps"), RAD_SP_FO("scale"), RAD_SP_SO("mode"), RAD_SP_IO("rotary_dim"), RAD_SP_SO("ladder"), RAD_SP_FO("wadd"), RAD_SP_IO("v_from_k"), RAD_SP_S("dtype"), RAD_SP_IO("v_norm"), RAD_SP_I("block_size"), RAD_SP_S("kv_dtype"), RAD_SP_FO("k_scale"), RAD_SP_FO("v_scale") };
+static const RadParamSpec kRadSp_171[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("n_head_kv"), RAD_SP_F("theta"), RAD_SP_F("eps"), RAD_SP_FO("scale"), RAD_SP_SO("mode"), RAD_SP_IO("rotary_dim"), RAD_SP_SO("ladder"), RAD_SP_FO("wadd"), RAD_SP_FO("q_mult"), RAD_SP_IO("v_from_k"), RAD_SP_IO("v_norm"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_172[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("n_head_kv"), RAD_SP_F("theta"), RAD_SP_F("eps"), RAD_SP_FO("scale"), RAD_SP_SO("mode"), RAD_SP_IO("rotary_dim"), RAD_SP_SO("ladder"), RAD_SP_FO("wadd"), RAD_SP_FO("q_mult"), RAD_SP_IO("v_from_k"), RAD_SP_S("dtype"), RAD_SP_IO("v_norm"), RAD_SP_I("block_size"), RAD_SP_S("kv_dtype"), RAD_SP_FO("k_scale"), RAD_SP_FO("v_scale") };
 static const RadParamSpec kRadSp_173[] = { RAD_SP_I("M"), RAD_SP_I("nq"), RAD_SP_I("gq"), RAD_SP_F("thrq"), RAD_SP_I("nr"), RAD_SP_I("gr"), RAD_SP_F("thrr"), RAD_SP_S("dtype"), RAD_SP_FO("floor"), RAD_SP_FO("alpha") };
 static const RadParamSpec kRadSp_174[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("ratio"), RAD_SP_I("rotary_dim"), RAD_SP_IO("pos0"), RAD_SP_IO("block_size"), RAD_SP_F("eps"), RAD_SP_F("theta"), RAD_SP_FO("scale"), RAD_SP_FO("wadd"), RAD_SP_S("dtype"), RAD_SP_SO("mode"), RAD_SP_SO("sections"), RAD_SP_FO("yarn_factor"), RAD_SP_FO("yarn_low"), RAD_SP_FO("yarn_high"), RAD_SP_FO("yarn_magnitude") };
 static const RadParamSpec kRadSp_175[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("heads"), RAD_SP_I("blocks"), RAD_SP_I("seqs"), RAD_SP_S("dtype") };
@@ -358,6 +360,7 @@ static const RadOperandSpec kRadSo_7[] = { RAD_SO_IO("x"), RAD_SO_IN("h"), RAD_S
 static const RadOperandSpec kRadSo_8[] = { RAD_SO_IO("x"), RAD_SO_IN("h"), RAD_SO_IN("post"), RAD_SO_IN("comb"), RAD_SO_OUT("out"), RAD_SO_IN("pre"), RAD_SO_OUT("xc"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_9[] = { RAD_SO_IO("x"), RAD_SO_IOO("residual"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_10[] = { RAD_SO_IO("x"), RAD_SO_IOO("residual"), RAD_SO_WGT("w"), RAD_SO_OUT("q"), RAD_SO_OUT("scale"), RAD_SO_OUTO("out_bf16") };
+static const RadOperandSpec kRadSo_10p[] = { RAD_SO_IO("x"), RAD_SO_IOO("residual"), RAD_SO_WGT("w"), RAD_SO_OUT("q"), RAD_SO_OUT("scale"), RAD_SO_OUTO("out_bf16"), RAD_SO_WGTO("w_post"), RAD_SO_INO("cvec_v"), RAD_SO_INO("cvec_on") };
 static const RadOperandSpec kRadSo_11[] = { RAD_SO_IO("x"), RAD_SO_IO("residual"), RAD_SO_WGT("w"), RAD_SO_OUT("q"), RAD_SO_OUT("scale"), RAD_SO_OUTO("out_bf16"), RAD_SO_WGT("w_post") };
 static const RadOperandSpec kRadSo_12[] = { RAD_SO_IO("x"), RAD_SO_IOO("residual"), RAD_SO_WGT("w"), RAD_SO_OUT("q"), RAD_SO_OUT("scale"), RAD_SO_OUTO("out_bf16"), RAD_SO_WGTO("w_post"), RAD_SO_WGTO("scalar") };
 static const RadOperandSpec kRadSo_13[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("cu_seqlens"), RAD_SO_IN("cu_k"), RAD_SO_OUT("out") };
@@ -544,8 +547,8 @@ static const RadOperandSpec kRadSo_185[] = { RAD_SO_IO("qkv"), RAD_SO_INO("posit
 static const RadOperandSpec kRadSo_186[] = { RAD_SO_INO("q_gate"), RAD_SO_IN("k"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_WGTO("q_w"), RAD_SO_WGT("k_w"), RAD_SO_OUTO("q_out"), RAD_SO_OUT("k_out"), RAD_SO_OUTO("gate_out") };
 static const RadOperandSpec kRadSo_187[] = { RAD_SO_INO("q_gate"), RAD_SO_IN("k"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_WGTO("q_w"), RAD_SO_WGT("k_w"), RAD_SO_OUTO("q_out"), RAD_SO_OUT("k_out"), RAD_SO_OUTO("gate_out"), RAD_SO_IN("v"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache") };
 static const RadOperandSpec kRadSo_188[] = { RAD_SO_INO("q_gate"), RAD_SO_IN("k"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_WGTO("q_w"), RAD_SO_WGT("k_w"), RAD_SO_OUTO("q_out"), RAD_SO_OUT("k_out"), RAD_SO_OUTO("gate_out"), RAD_SO_IN("v"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache"), RAD_SO_IN("res"), RAD_SO_IO("host") };
-static const RadOperandSpec kRadSo_189[] = { RAD_SO_IO("q"), RAD_SO_IO("k"), RAD_SO_IO("v"), RAD_SO_IN("positions"), RAD_SO_WGT("q_w"), RAD_SO_WGT("k_w") };
-static const RadOperandSpec kRadSo_190[] = { RAD_SO_IO("q"), RAD_SO_IO("k"), RAD_SO_IO("v"), RAD_SO_IN("positions"), RAD_SO_WGT("q_w"), RAD_SO_WGT("k_w"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache") };
+static const RadOperandSpec kRadSo_189[] = { RAD_SO_IO("q"), RAD_SO_IO("k"), RAD_SO_IO("v"), RAD_SO_IN("positions"), RAD_SO_WGTO("q_w"), RAD_SO_WGTO("k_w") };
+static const RadOperandSpec kRadSo_190[] = { RAD_SO_IO("q"), RAD_SO_IO("k"), RAD_SO_IO("v"), RAD_SO_IN("positions"), RAD_SO_WGTO("q_w"), RAD_SO_WGTO("k_w"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache") };
 static const RadOperandSpec kRadSo_191[] = { RAD_SO_IN("xq"), RAD_SO_WGT("wq"), RAD_SO_IN("xr"), RAD_SO_WGT("wr"), RAD_SO_OUT("yq"), RAD_SO_OUT("yr"), RAD_SO_INO("positions") };
 static const RadOperandSpec kRadSo_192[] = { RAD_SO_IN("k"), RAD_SO_WGT("w"), RAD_SO_INO("page"), RAD_SO_INO("pos"), RAD_SO_OUT("out") };
 static const RadOperandSpec kRadSo_193[] = { RAD_SO_IN("q"), RAD_SO_IN("bk"), RAD_SO_IN("bt"), RAD_SO_IN("cu"), RAD_SO_IN("nc"), RAD_SO_OUT("score") };
@@ -772,20 +775,22 @@ static const RadOperandSpec kRadSo_m5_kv_store[] = {
 };
 static const RadParamSpec kRadSp_m5_idx_store[] = {
     RAD_SP_I("M"), RAD_SP_I("dim"), RAD_SP_I("block_size"), RAD_SP_FO("eps"),
-    RAD_SP_S("dtype")
+    RAD_SP_IO("hier_box"), RAD_SP_S("dtype")
 };
 static const RadOperandSpec kRadSo_m5_idx_store[] = {
     RAD_SO_IN("k_raw"), RAD_SO_WGT("w_norm"), RAD_SO_WGT("b_norm"),
-    RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_idx")
+    RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_idx"),
+    RAD_SO_INO("slot_mapping_box"), RAD_SO_IOO("kv_idx_box")
 };
 static const RadParamSpec kRadSp_m5_idx_topk[] = {
     RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("dim"), RAD_SP_I("topk"),
-    RAD_SP_I("block_size"), RAD_SP_I("max_ctx"), RAD_SP_S("dtype")
+    RAD_SP_I("block_size"), RAD_SP_I("max_ctx"), RAD_SP_IO("hier_box"), RAD_SP_S("dtype")
 };
 static const RadOperandSpec kRadSo_m5_idx_topk[] = {
     RAD_SO_IN("q_idx"), RAD_SO_IN("w_idx"), RAD_SO_IN("kv_idx"), RAD_SO_IN("block_table"),
     RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_INO("spec_parent"),
-    RAD_SO_OUT("sel"), RAD_SO_OUT("n_sel"), RAD_SO_INO("seqused")
+    RAD_SO_OUT("sel"), RAD_SO_OUT("n_sel"), RAD_SO_INO("seqused"),
+    RAD_SO_INO("kv_idx_box"), RAD_SO_INO("block_table_box")
 };
 static const RadParamSpec kRadSp_m5_mqa[] = {
     RAD_SP_I("M"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_I("block_size"),
@@ -819,8 +824,8 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "ar_ln_had_quant_i8", RAD_SCH_ARR(kRadSp_7), RAD_SCH_ARR(kRadSo_6), "the two-rank all-reduce and the residual add, RMS norm, rotation and quantisation that always follow it, in one kernel." },
     { "ar_mhc_post", RAD_SCH_ARR(kRadSp_6), RAD_SCH_ARR(kRadSo_7), "the four-rank all-reduce of x (wire 0 exact or wire 6 tiered-int8) and mhc_post after it, in one kernel." },
     { "ar_mhc_post_collapse_rmsnorm", RAD_SCH_ARR(kRadSp_8), RAD_SCH_ARR(kRadSo_8), "the four-rank all-reduce of x (wire 0 exact or wire 6 tiered-int8) and mhc_post_collapse_rmsnorm after it, in one kernel." },
-    { "ar_rmsnorm", RAD_SCH_ARR(kRadSp_9), RAD_SCH_ARR(kRadSo_9), "ar_rmsnorm_quant_fp8 without the quantiser: the two-rank all-reduce of x and the residual add and RMS norm after it, into a bf16 y, in one kernel. Exact wire only." },
-    { "ar_rmsnorm_had_quant_i8g", RAD_SCH_ARR(kRadSp_7), RAD_SCH_ARR(kRadSo_10), "the two-rank all-reduce of x and rmsnorm_had_quant_i8g after it, in one kernel; either wire, as ar_rmsnorm_quant_fp8." },
+    { "ar_rmsnorm", RAD_SCH_ARR(kRadSp_9p), RAD_SCH_ARR(kRadSo_9), "ar_rmsnorm_quant_fp8 without the quantiser: the two-rank all-reduce of x and the residual add and RMS norm after it, into a bf16 y, in one kernel. Exact wire only." },
+    { "ar_rmsnorm_had_quant_i8g", RAD_SCH_ARR(kRadSp_7p), RAD_SCH_ARR(kRadSo_10p), "the two-rank all-reduce of x and rmsnorm_had_quant_i8g after it, in one kernel; either wire, as ar_rmsnorm_quant_fp8." },
     { "ar_rmsnorm_post_quant_fp8", RAD_SCH_ARR(kRadSp_7), RAD_SCH_ARR(kRadSo_11), "ar_rmsnorm_quant_fp8 with a post-norm of the reduced sum against w_post before the residual add (a sandwich-norm junction), exact wire only, byte-identical to all_reduce, rmsnorm, rmsnorm_quant_fp8." },
     { "ar_rmsnorm_quant_fp8", RAD_SCH_ARR(kRadSp_7), RAD_SCH_ARR(kRadSo_10), "the two-rank all-reduce and the residual add, RMS norm and block-scaled fp8 quantisation that always follow it, in one kernel. Both wires." },
     { "ar_rmsnorm_quant_i8", RAD_SCH_ARR(kRadSp_10), RAD_SCH_ARR(kRadSo_12), "the two- or four-rank exact all-reduce of x and rmsnorm_quant_i8 after it, in one kernel." },

@@ -29,6 +29,8 @@
 #include "r4d_emit.h"
 #include "r4d_chain.h"
 #include "r4d_fp8_wmma.h"
+#include "r4d_fwht.h"
+#include "r4d_q8.h"
 
 #include <algorithm>
 #include <atomic>
@@ -653,13 +655,192 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
 // The kernel around the body, whose waves past the first return after the fold: CH `r4dchain` is
 // the chained form (r4d_chain.h).
 template <uint32_t KW, uint32_t SB, uint32_t NT, class CH>
-__global__ __launch_bounds__(KW * kWave) R4D_WAVES(6)
+__global__ __launch_bounds__(KW * kWave) R4D_WAVES((KW >= 8u && NT > 2u) ? 4 : 6)
 void gemm_i8_kpar_kernel(R4D_I8KPAR_PARAMS) {
     if (CH::on) r4d_chain_wait_vec();
     gemm_i8_kpar_body<KW, SB, NT>(Ap, Sa, Bp, Sb, C, rows, cols, M, b_ld, sb_ld, blockIdx.x);
     if (CH::on) r4d_chain_done();
 }
 #undef R4D_I8KPAR_PARAMS
+
+struct I8GatedOut {
+    uint16_t* H;
+    int8_t* Q;
+    float* S;
+    uint16_t* Yb;
+    unsigned int* cnt;
+    uint32_t n, q_ld, s_ld, y_ld;
+};
+
+__device__ __forceinline__ void i8_gated_put(const I8GatedOut& go, uint32_t m, uint32_t col,
+                                             float vg, float vu) {
+    const float gv = bf16_to_f32(f32_to_bf16(vg));
+    const float a = gv / (1.0f + expf(-gv));
+    const uint16_t h = f32_to_bf16(a * bf16_to_f32(f32_to_bf16(vu)));
+    go.H[(size_t)m * go.n + col] = h;
+    if (go.Yb) go.Yb[(size_t)m * go.y_ld + col] = h;
+}
+
+template <uint32_t SB>
+__device__ __forceinline__ void i8_gated_tail(const I8GatedOut& go, uint32_t M, uint32_t nw) {
+    constexpr uint32_t SUB = SB / kBlock;
+    constexpr uint32_t BPG = SB / 16u;
+    __shared__ unsigned int s_last;
+    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const uint32_t g = blockIdx.x / BPG;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0)
+        s_last = __hip_atomic_fetch_add(&go.cnt[g], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    if (s_last == BPG - 1u) {
+        if (tid == 0) __hip_atomic_store(&go.cnt[g], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __threadfence();
+        for (uint32_t m = wave; m < M; m += nw) {
+            float v[SUB][4];
+            float lmax = 0.0f;
+#pragma unroll
+            for (uint32_t b = 0; b < SUB; ++b) {
+                const uint32_t c0 = (g * SUB + b) * kBlock + lane * 4u;
+#pragma unroll
+                for (uint32_t j = 0; j < 4; ++j) v[b][j] = bf16_to_f32(go.H[(size_t)m * go.n + c0 + j]);
+                r4d_fwht_wave<128>(v[b], (int)lane);
+                lmax = fmaxf(lmax, fmaxf(fmaxf(fabsf(v[b][0]), fabsf(v[b][1])),
+                                         fmaxf(fabsf(v[b][2]), fabsf(v[b][3]))));
+            }
+            const float mx = r4d_wave_max(lmax);
+            const float sc = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+            const float inv = 1.0f / sc;
+            if (lane == 0) go.S[(size_t)m * go.s_ld + g] = sc;
+#pragma unroll
+            for (uint32_t b = 0; b < SUB; ++b) {
+                const uint32_t c0 = (g * SUB + b) * kBlock + lane * 4u;
+                *(uint32_t*)(go.Q + (size_t)m * go.q_ld + c0) =
+                    q8_pack4<true>(v[b][0], v[b][1], v[b][2], v[b][3], inv);
+            }
+        }
+    }
+}
+
+template <uint32_t KW, uint32_t SB, uint32_t NT, class CH>
+__global__ __launch_bounds__(2u * KW * kWave) R4D_WAVES(NT <= 2u ? 6 : 4)
+void gemm_i8_kpar_gated_kernel(const uint8_t* __restrict__ Ap, const uint16_t* __restrict__ Sa,
+                               const int8_t* __restrict__ Bp, const float* __restrict__ Sb,
+                               uint32_t rows, uint32_t cols, uint32_t M, uint32_t b_ld,
+                               uint32_t sb_ld, I8GatedOut go) {
+    if (CH::on) r4d_chain_wait_vec();
+    constexpr uint32_t kUG = SB / kBlock;
+    __shared__ float s_red[2u * KW][NT][8 * kWave];
+    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
+    const uint32_t wave0 = __builtin_amdgcn_readfirstlane(tid / kWave);
+    const uint32_t half = wave0 / KW, wave = wave0 % KW;
+    const uint32_t n = rows / 2u;
+    const uint32_t rt = blockIdx.x + half * (n / 16u);
+    const uint32_t ngrp = cols / SB, nunit = cols / kBlock;
+    const uint32_t ksuper = cols / r4d_fp8::kSuperK;
+    const uint32_t col = frag_c(lane);
+    const int8_t* xrow[NT];
+    const float* xsr[NT];
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) {
+        const uint32_t tok = min(j * 16u + col, M - 1u);
+        xrow[j] = Bp + (size_t)tok * b_ld + frag_k0(lane);
+        xsr[j] = Sb + (size_t)tok * sb_ld;
+    }
+    const uint8_t* const arow = Ap + (size_t)rt * ksuper * r4d_fp8::kTileBytes +
+                                (size_t)lane * r4d_fp8::kLaneBytes;
+    auto aload = [&](uint32_t u, Stage8 (&a)[2]) {
+#pragma unroll
+        for (uint32_t p = 0; p < 2; ++p)
+            a[p] = stage8_load(arow + (size_t)(2u * u + p) * r4d_fp8::kTileBytes, true);
+    };
+    auto bload = [&](uint32_t j, uint32_t u, i2v (&b)[8]) {
+#pragma unroll
+        for (uint32_t ks = 0; ks < 8; ++ks) {
+            const uint2 v = *(const uint2*)(xrow[j] + u * kBlock + ks * kK);
+            b[ks][0] = (int)v.x;
+            b[ks][1] = (int)v.y;
+        }
+    };
+    f8v out[NT];
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) out[j] = acc_zero();
+    Stage8 ac[2], an[2];
+    i2v bc[8], bn[8], bq[2][8];
+    if (wave < ngrp) {
+        aload(wave * kUG, ac);
+        bload(0u, wave * kUG, bc);
+    }
+    for (uint32_t g = wave; g < ngrp; g += KW) {
+        const uint4 q4 = *(const uint4*)(Sa + ((size_t)rt * ngrp + g) * 16u + acc_row(lane, 0));
+        float as_v[NT];
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) as_v[j] = xsr[j][g];
+        f8v raw[NT];
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) raw[j] = acc_zero();
+#pragma unroll
+        for (uint32_t h = 0; h < kUG; ++h) {
+            const uint32_t u = g * kUG + h;
+            const uint32_t un = h + 1u < kUG ? u + 1u : (g + KW) * kUG;
+            const uint32_t uc = (un < nunit) ? un : u;
+            aload(uc, an);
+            bload(0u, uc, bn);
+#pragma unroll
+            for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bc[ks];
+#pragma unroll
+            for (uint32_t j = 0; j < NT; ++j) {
+                if (j + 1u < NT) bload(j + 1u, u, bq[(j + 1u) & 1u]);
+#pragma unroll
+                for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
+                    raw[j] = mma_i8(frag_of(ac[ks / 4u], ks % 4u), bq[j & 1u][ks], raw[j]);
+            }
+#pragma unroll
+            for (uint32_t p = 0; p < 2; ++p) ac[p] = an[p];
+#pragma unroll
+            for (uint32_t ks = 0; ks < 8; ++ks) bc[ks] = bn[ks];
+        }
+        const uint32_t qd[4] = { q4.x, q4.y, q4.z, q4.w };
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) {
+            const float as = as_v[j];
+#pragma unroll
+            for (uint32_t t = 0; t < 4; ++t) {
+                out[j][2 * t] = __builtin_fmaf(acc_i32(raw[j][2 * t]),
+                                               __uint_as_float(qd[t] << 16) * as, out[j][2 * t]);
+                out[j][2 * t + 1] = __builtin_fmaf(acc_i32(raw[j][2 * t + 1]),
+                                                   __uint_as_float(qd[t] & 0xFFFF0000u) * as,
+                                                   out[j][2 * t + 1]);
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j)
+#pragma unroll
+        for (uint32_t t = 0; t < 8; ++t) s_red[wave0][j][t * kWave + lane] = out[j][t];
+    lds_barrier();
+    if (wave0 == 0u) {
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) {
+            const uint32_t tok = j * 16u + col;
+            if (tok < M) {
+                const uint32_t base_col = blockIdx.x * 16u + acc_row(lane, 0);
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) {
+                    float ag = 0.0f, au = 0.0f;
+#pragma unroll
+                    for (uint32_t w = 0; w < KW; ++w) {
+                        ag += s_red[w][j][t * kWave + lane];
+                        au += s_red[KW + w][j][t * kWave + lane];
+                    }
+                    i8_gated_put(go, tok, base_col + t, ag, au);
+                }
+            }
+        }
+    }
+    i8_gated_tail<SB>(go, M, 2u * KW);
+    if (CH::on) r4d_chain_done();
+}
 
 /* Several int8 linears at one M and K in one launch (gemm_nt_q_multi): slice s owns blocks
  * [end[s-1], end[s]) of the grid, a block its 16-row weight tile, so each slice's bytes are the
@@ -676,7 +857,7 @@ struct I8KparSlices {
 };
 
 template <uint32_t KW, uint32_t SB, uint32_t NT, class CH>
-__global__ __launch_bounds__(KW * kWave) R4D_WAVES(6)
+__global__ __launch_bounds__(KW * kWave) R4D_WAVES((KW >= 8u && NT > 2u) ? 4 : 6)
 void gemm_i8_kpar_multi_kernel(I8KparSlices S, uint32_t cols, uint32_t M) {
     if (CH::on) r4d_chain_wait_vec();
     const uint32_t b = blockIdx.x;
@@ -1123,7 +1304,9 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
     static const char* const kN[kI8MultiMax]   = { "N0", "N1", "N2", "N3", "N4" };
     static const char* const kSrc[kI8MultiMax] = { "src0", "src1", "src2", "src3", "src4" };
     if (!a || !a->t) return R4D_NO(RAD_E_INVAL);
-    if (r4d_geti_or(a, "group", 0) != (long long)kBlock) return R4D_NO(RAD_E_SHAPE);
+    const long long grp = r4d_geti_or(a, "group", 0);
+    const bool wide = grp == R4D_I8_GROUP_WIDE;
+    if (grp != (long long)kBlock && !wide) return R4D_NO(RAD_E_SHAPE);
     I8KparSlices S{};
     long long M = -1, K = -1;
     uint32_t blocks = 0;
@@ -1146,7 +1329,7 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
         I8GemmOps g;
         const int rc = i8_gemm_ops_checked(&sub, &g);
         if (rc != RAD_OK) return rc;
-        if (g.N != Ni || g.N % 16 || g.K % (long long)kBlock) return R4D_NO(RAD_E_SHAPE);
+        if (g.N != Ni || g.N % 16 || g.K % grp) return R4D_NO(RAD_E_SHAPE);
         if ((M >= 0 && g.M != M) || (K >= 0 && g.K != K)) return R4D_NO(RAD_E_SHAPE);
         if (((uintptr_t)g.y->data) & 15u) return R4D_NO(RAD_E_ALIGN);
         M = g.M;
@@ -1164,19 +1347,29 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
         S.n = i + 1;
     }
     if (S.n == 0) return R4D_NO(RAD_E_SHAPE);
-    if (M < 1 || M > 16) return R4D_NO(RAD_E_SHAPE);
+    if (M < 1 || M > 64) return R4D_NO(RAD_E_SHAPE);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
-    const uint32_t ngrp = (uint32_t)(K / (long long)kBlock);
+    const uint32_t ngrp = (uint32_t)(K / grp);
+    const uint32_t nt = ((uint32_t)M + 15u) / 16u;
     int rc = RAD_OK;
-#define R4D_I8M_E(kw_, ch_)                                                                    \
-    rc = R4D_EMIT(stream, (gemm_i8_kpar_multi_kernel<kw_, kBlock, 1u, ch_>), dim3(blocks),    \
+#define R4D_I8M_E(kw_, sb_, nt_, ch_)                                                          \
+    rc = R4D_EMIT(stream, (gemm_i8_kpar_multi_kernel<kw_, sb_, nt_, ch_>), dim3(blocks),      \
                   dim3(kw_ * kWave), 0, S, (uint32_t)K, (uint32_t)M)
+#define R4D_I8M_NT(kw_, sb_, ch_)                                                              \
+    do { if (nt == 4u)      R4D_I8M_E(kw_, sb_, 4u, ch_);                                      \
+         else if (nt == 3u) R4D_I8M_E(kw_, sb_, 3u, ch_);                                      \
+         else if (nt == 2u) R4D_I8M_E(kw_, sb_, 2u, ch_);                                      \
+         else               R4D_I8M_E(kw_, sb_, 1u, ch_); } while (0)
+#define R4D_I8M_SB(kw_, sb_)                                                                   \
+    do { if (chain) R4D_I8M_NT(kw_, sb_, r4dchain); else R4D_I8M_NT(kw_, sb_, R4dUnchained); } while (0)
 #define R4D_I8M(kw_)                                                                           \
-    do { if (chain) R4D_I8M_E(kw_, r4dchain); else R4D_I8M_E(kw_, R4dUnchained); } while (0)
+    do { if (wide) R4D_I8M_SB(kw_, 256u); else R4D_I8M_SB(kw_, kBlock); } while (0)
     if (ngrp >= 4u)      R4D_I8M(4u);
     else if (ngrp >= 2u) R4D_I8M(2u);
     else                 R4D_I8M(1u);
 #undef R4D_I8M
+#undef R4D_I8M_SB
+#undef R4D_I8M_NT
 #undef R4D_I8M_E
     return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_SHAPE;
 }
@@ -1241,3 +1434,94 @@ extern "C" int r4d_rad_gemm_i8a8_rb32_tiled(const RadArgs* a, RadStream s) {
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
+
+extern "C" int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs* a) {
+    const long long M = r4d_geti_or(a, "M", 0), N = r4d_geti_or(a, "N", 0);
+    if (M < 1 || M > 64 || N < 2) return 0;
+    const long long bytes = M * (N / 2) * 2;
+    return (bytes + 255LL) & ~255LL;
+}
+
+extern "C" int r4d_rad_gemm_i8a8_gated(const RadArgs* a, RadStream stream) {
+    if (!a || !a->t) return R4D_NO(RAD_E_INVAL);
+    const char* act = r4d_gets(a, "act");
+    if (act && std::strcmp(act, "silu") != 0) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long long grp = r4d_geti_or(a, "group", 0);
+    const bool wide = grp == R4D_I8_GROUP_WIDE;
+    if (grp != (long long)kBlock && !wide) return R4D_NO(RAD_E_SHAPE);
+    const RadTensor* xa = r4d_opt(a, 0);
+    const RadTensor* xs = r4d_opt(a, 1);
+    const RadTensor* wb = r4d_opt(a, 2);
+    const RadTensor* ws = r4d_opt(a, 3);
+    const RadTensor* q  = r4d_opt(a, 4);
+    const RadTensor* sc = r4d_opt(a, 5);
+    const RadTensor* yb = r4d_opt(a, 6);
+    if (!xa || !xs || !wb || !ws || !q || !sc) return R4D_NO(RAD_E_INVAL);
+    if (q->dtype != RAD_I8 || sc->dtype != RAD_F32 || (yb && yb->dtype != RAD_BF16))
+        return R4D_NO(RAD_E_DTYPE);
+    RadTensor fake_y{};
+    fake_y.data = a->scratch;
+    fake_y.dtype = RAD_BF16;
+    fake_y.rank = 2;
+    fake_y.shape[0] = xa->shape[0];
+    fake_y.shape[1] = wb->shape[0];
+    fake_y.stride[0] = wb->shape[0];
+    fake_y.stride[1] = 1;
+    RadTensor sub_t[5] = { *xa, *xs, *wb, *ws, fake_y };
+    RadArgs sub = *a;
+    sub.t = sub_t;
+    sub.n_t = 5;
+    I8GemmOps gops{};
+    const int grc = i8_gemm_ops_checked(&sub, &gops);
+    if (grc != RAD_OK) return grc;
+    const long long M = gops.M, N = gops.N, K = gops.K;
+    const long long n = N / 2;
+    if (M < 1 || M > 64 || N % (2 * grp) || K % grp) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(q) != M * n || r4d_numel(sc) != M * (n / grp) || (yb && r4d_numel(yb) != M * n))
+        return R4D_NO(RAD_E_SHAPE);
+    const long long a_ld = r4d_row_pitch(xa), sa_ld = r4d_row_pitch(xs);
+    const long long q_ld = r4d_row_pitch(q), s_ld = r4d_row_pitch(sc), y_ld = yb ? r4d_row_pitch(yb) : 0;
+    if (a_ld < 0 || sa_ld < 0 || q_ld < 0 || s_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_aligned(xa->data, 16) || !r4d_aligned(wb->data, 256) || !r4d_aligned(q->data, 4) || q_ld % 4)
+        return R4D_NO(RAD_E_ALIGN);
+    const long long need = (M * n * 2 + 255LL) & ~255LL;
+    if (!a->scratch || (long long)a->scratch_bytes < need) return R4D_NO(RAD_E_SCRATCH);
+    I8GatedOut go{};
+    go.H  = (uint16_t*)a->scratch;
+    go.Q  = (int8_t*)q->data;
+    go.S  = (float*)sc->data;
+    go.Yb = yb ? (uint16_t*)yb->data : nullptr;
+    go.cnt = split_ctr(stream, go.Q);
+    go.n = (uint32_t)n;
+    go.q_ld = (uint32_t)q_ld;
+    go.s_ld = (uint32_t)s_ld;
+    go.y_ld = (uint32_t)y_ld;
+    if (!go.cnt || (uint32_t)(n / grp) > 8192u) return R4D_NO(RAD_E_DEVICE);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const uint32_t ngrp = (uint32_t)(K / grp);
+    const uint32_t nt = ((uint32_t)M + 15u) / 16u;
+    const uint32_t blocks = (uint32_t)(n / 16);
+    int rc = RAD_OK;
+#define R4D_I8G_E(kw_, sb_, nt_, ch_)                                                          \
+    rc = R4D_EMIT(stream, (gemm_i8_kpar_gated_kernel<kw_, sb_, nt_, ch_>), dim3(blocks),       \
+                  dim3(2u * kw_ * kWave), 0, (const uint8_t*)wb->data, (const uint16_t*)ws->data, \
+                  (const int8_t*)xa->data, (const float*)xs->data, (uint32_t)N, (uint32_t)K,   \
+                  (uint32_t)M, (uint32_t)a_ld, (uint32_t)sa_ld, go)
+#define R4D_I8G_NT(kw_, sb_, ch_)                                                              \
+    do { if (nt == 4u)      R4D_I8G_E(kw_, sb_, 4u, ch_);                                      \
+         else if (nt == 3u) R4D_I8G_E(kw_, sb_, 3u, ch_);                                      \
+         else if (nt == 2u) R4D_I8G_E(kw_, sb_, 2u, ch_);                                      \
+         else               R4D_I8G_E(kw_, sb_, 1u, ch_); } while (0)
+#define R4D_I8G_SB(kw_, sb_)                                                                   \
+    do { if (chain) R4D_I8G_NT(kw_, sb_, r4dchain); else R4D_I8G_NT(kw_, sb_, R4dUnchained); } while (0)
+#define R4D_I8G(kw_)                                                                           \
+    do { if (wide) R4D_I8G_SB(kw_, 256u); else R4D_I8G_SB(kw_, kBlock); } while (0)
+    if (ngrp >= 4u)      R4D_I8G(4u);
+    else if (ngrp >= 2u) R4D_I8G(2u);
+    else                 R4D_I8G(1u);
+#undef R4D_I8G
+#undef R4D_I8G_SB
+#undef R4D_I8G_NT
+#undef R4D_I8G_E
+    return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_SHAPE;
+}

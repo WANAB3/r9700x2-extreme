@@ -541,6 +541,7 @@ extern "C" int RAD_FUSE_FN(fuse_gemm_nt_q_gated)(const RadParam* p, int n_p, uin
     const char* dt = RAD_FUSE_FN(pgets)(p, n_p, "dtype");
     if (M <= 0 || N <= 0 || K <= 0 || N % 2) return RAD_E_UNSUPPORTED;
 #if RAD_FUSE_IS_R4D
+    if (M > 16) return RAD_E_UNSUPPORTED;
     if (pi(p, n_p, "group", RAD_FUSE_SYM(I8_GROUP)) != RAD_FUSE_SYM(I8_GROUP)) return RAD_E_UNSUPPORTED;
     if (!dt || std::strcmp(dt, "i8a8h")) return RAD_E_UNSUPPORTED;
 #else
@@ -773,7 +774,7 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadPa
  * prologue left them, which is what the kernel stores. */
 extern "C" int RAD_FUSE_FN(fuse_qkv_norm_rope_kv_store)(const RadParam* p, int n_p, uint64_t present,
                                                int step, RadFuseStep* out) {
-    (void)present;
+    auto opt = [present](int i) { return opt_opd(present, i); };
     if (!out) return RAD_E_INVAL;
     switch (step) {
     case 0: {
@@ -781,9 +782,10 @@ extern "C" int RAD_FUSE_FN(fuse_qkv_norm_rope_kv_store)(const RadParam* p, int n
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
          .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "theta").mirror(p, n_p, "eps")
          .mirror_opt(p, n_p, "scale").mirror_opt(p, n_p, "mode").mirror_opt(p, n_p, "rotary_dim")
-         .mirror_opt(p, n_p, "ladder").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "v_from_k")
+         .mirror_opt(p, n_p, "ladder").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "q_mult")
+         .mirror_opt(p, n_p, "v_from_k")
          .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "v_norm");
-        return s.wire({ 0, 1, 2, 3, 4, 5 });
+        return s.wire({ 0, 1, 2, 3, opt(4), opt(5) });
     }
     case 1: {
         Step s(out, "kv_store");
@@ -1000,6 +1002,31 @@ extern "C" int RAD_FUSE_FN(fuse_ar_rmsnorm)(const RadParam* p, int n_p, uint64_t
     const int64_t world = pi(p, n_p, "world_size");
     if (M <= 0 || n <= 0 || world <= 0) return RAD_E_UNSUPPORTED;
     const bool has_res = RAD_FUSE_HAS(present, 1) != 0;
+    const int64_t post_add = pi(p, n_p, "post_add", 0);
+    if (post_add != 0) {
+        if (!has_res) return RAD_E_UNSUPPORTED;
+        switch (step) {
+        case 0: {
+            Step st(out, "all_reduce");
+            st.mirror(p, n_p, "world_size").pint("numel", (long long)(M * n))
+              .mirror(p, n_p, "dtype").pint("exact", 1);
+            return st.wire({ 0, RAD_FUSE_NONE });
+        }
+        case 1: {
+            Step st(out, "rmsnorm");
+            st.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "eps")
+              .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "wadd");
+            return st.wire({ 0, 2, 3 });
+        }
+        case 2: {
+            Step st(out, "add");
+            st.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "dtype");
+            return st.wire({ 1, 3, 3 });
+        }
+        default:
+            return RAD_E_NOTFOUND;
+        }
+    }
     /* Without a residual there is no `add`. */
     const int s = (step >= 1 && !has_res) ? step + 1 : step;
 

@@ -44,6 +44,7 @@ esac
 export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0,1}"
 export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-0,1}"
 export RADIANCE_HOME="${RADIANCE_HOME:-$DIR/build/radiance_home}"
+export RADIANCE_HEAT_LAYER_FLOOR="${RADIANCE_HEAT_LAYER_FLOOR:-0}"
 
 if [ -d /home/wana/Strata/.venv/lib/python3.14/site-packages/_rocm_sdk_core ]; then
   ROCM_BASE=/home/wana/Strata/.venv/lib/python3.14/site-packages

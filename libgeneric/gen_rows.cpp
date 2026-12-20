@@ -2308,6 +2308,7 @@ extern "C" int rad_kernel_chain(int i) {
         "qkv_norm_rope_bf16",
         "qkv_norm_rope_h128_bf16",
         "qkv_norm_rope_kv_store_bf16",
+        "qkv_norm_rope_kv_store_h128_bf16",
         "qkv_norm_rope_kv_store_i8",
         "rmsnorm_bf16",
         "rmsnorm_p_bf16",

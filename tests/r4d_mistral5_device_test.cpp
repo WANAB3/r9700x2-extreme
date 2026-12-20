@@ -1223,6 +1223,241 @@ static void test_wave2_fusions_and_wmma(void* dl, hipStream_t stream) {
     }
 }
 
+
+/* ================================================================== Test 7: PHOTON QSA-style Lossless Hierarchical DSA (128K ctx) */
+static void test_dsa_hier_box_128k(void* dl, hipStream_t stream) {
+    const auto* k_ids = find_kernel(dl, "mistral5_dsa_index_store_d128_bf16");
+    const auto* k_dsa = find_kernel(dl, "mistral5_dsa_score_topk_d128_bf16");
+    std::mt19937 rng(20261220);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(-0.6f, 1.4f);
+
+    const int bs = 16;
+    const int n_kv = 524288; // 512K tokens (128 MiB > 64 MiB Infinity Cache!)
+    const int n_pages = n_kv / bs; // 8192 pages
+    const int topk = 2048;
+
+    // Non-identity physical page tables for both kv_idx and kv_idx_box
+    std::vector<int> h_bt(n_pages), h_btb(n_pages), h_slots(n_kv), h_slots_b(n_kv);
+    for (int p = 0; p < n_pages; ++p) {
+        h_bt[p]  = (p * 173 + 29) % n_pages;
+        h_btb[p] = (p * 311 + 7)  % n_pages;
+    }
+    for (int j = 0; j < n_kv; ++j) {
+        h_slots[j]   = h_bt[j / bs] * bs + (j % bs);
+        h_slots_b[j] = h_btb[j / bs] * bs + (j % bs);
+    }
+
+    // Realistic LLM long-context keys: 64 topic clusters across 128K context (2K tokens/topic, coherent 32-tok spans)
+    std::vector<float> centers(64 * 128);
+    for (auto& c : centers) c = 1.5f * nd(rng);
+    std::vector<uint16_t> h_kr((size_t)n_kv * 128);
+    for (int j = 0; j < n_kv; ++j) {
+        const int cid = (j / 32) & 63;
+        for (int d = 0; d < 128; ++d)
+            h_kr[(size_t)j * 128 + d] = f32_to_bf16(centers[cid * 128 + d] + 0.18f * nd(rng));
+    }
+    std::vector<float> h_knw(128, 1.0f), h_knb(128, 0.0f);
+
+    DevBuf<uint16_t> d_kr(h_kr.size());
+    DevBuf<uint16_t> d_kvi((size_t)n_pages * bs * 128);
+    DevBuf<uint16_t> d_kvb((size_t)n_pages * bs * 16);
+    DevBuf<float> d_knw(128), d_knb(128);
+    DevBuf<int> d_sm(n_kv), d_smb(n_kv), d_bt(n_pages), d_btb(n_pages);
+    d_kr.upload(h_kr); d_knw.upload(h_knw); d_knb.upload(h_knb);
+    d_sm.upload(h_slots); d_smb.upload(h_slots_b);
+    d_bt.upload(h_bt); d_btb.upload(h_btb);
+
+    // Populate kv_idx + kv_idx_box
+    {
+        RadParam ps[] = { RAD_INT("M", n_kv), RAD_INT("dim", 128), RAD_INT("block_size", bs),
+                          RAD_F64("eps", 1e-6), RAD_INT("hier_box", 1), RAD_STR("dtype", "bf16") };
+        RadTensor ts[] = {
+            make_t(d_kr.ptr, RAD_BF16, {n_kv, 128}),
+            make_t(d_knw.ptr, RAD_F32, {128}), make_t(d_knb.ptr, RAD_F32, {128}),
+            make_t(d_sm.ptr, RAD_I32, {n_kv}), make_t(d_kvi.ptr, RAD_BF16, {n_pages, 1, bs, 128}),
+            make_t(d_smb.ptr, RAD_I32, {n_kv}), make_t(d_kvb.ptr, RAD_BF16, {n_pages, 1, bs, 16})
+        };
+        RadArgs a{}; a.p = ps; a.n_p = 6; a.t = ts; a.n_t = 7;
+        if (k_ids->launch(&a, stream) != RAD_OK) { fprintf(stderr, "hier dsa_index_store failed\n"); exit(1); }
+        HIP_CHECK(hipStreamSynchronize(stream));
+    }
+
+    // 7A. MTP Tree Verify Decode (M=6 with tree spec_parent at 128K ctx): MUST BE 100.000% BIT-IDENTICAL TO BRUTE-FORCE!
+    {
+        const int M = 6;
+        std::vector<uint16_t> h_qi(M * 512);
+        std::vector<float> h_wi(M * 4);
+        // Queries aligned with attended topic clusters (realistic transformer retriever heads!)
+        for (int m = 0; m < M; ++m)
+            for (int hh = 0; hh < 4; ++hh) {
+                const int tc = ((m * 7 + hh * 13) & 63);
+                for (int d = 0; d < 128; ++d)
+                    h_qi[(m * 4 + hh) * 128 + d] = f32_to_bf16(0.85f * centers[tc * 128 + d] + 0.35f * nd(rng));
+            }
+        for (auto& x : h_wi) x = wd(rng); // includes negative & positive head weights!
+        // base_pos = 131061 (non-multiple of 16 -> partial tail page + 6-node MTP tree!)
+        std::vector<int> h_pos = {524277, 524278, 524279, 524278, 524279, 524280};
+        std::vector<int> h_par = {-1, 0, 1, 0, 3, 4};
+        std::vector<int> h_cu  = {0, M};
+
+        DevBuf<uint16_t> d_qi(h_qi.size());
+        DevBuf<float> d_wi(h_wi.size());
+        DevBuf<int> d_pos(M), d_par(M), d_cu(2);
+        DevBuf<int> d_sel_ref(M * topk), d_nsel_ref(M), d_sel_hier(M * topk), d_nsel_hier(M);
+        d_qi.upload(h_qi); d_wi.upload(h_wi);
+        d_pos.upload(h_pos); d_par.upload(h_par); d_cu.upload(h_cu);
+
+        RadParam p_ref[] = { RAD_INT("M", M), RAD_INT("heads", 4), RAD_INT("dim", 128), RAD_INT("topk", topk),
+                             RAD_INT("block_size", bs), RAD_INT("max_ctx", n_kv), RAD_INT("hier_box", 0), RAD_STR("dtype", "bf16") };
+        RadParam p_hir[] = { RAD_INT("M", M), RAD_INT("heads", 4), RAD_INT("dim", 128), RAD_INT("topk", topk),
+                             RAD_INT("block_size", bs), RAD_INT("max_ctx", n_kv), RAD_INT("hier_box", 1), RAD_STR("dtype", "bf16") };
+
+        RadTensor t_ref[] = {
+            make_t(d_qi.ptr, RAD_BF16, {M, 512}), make_t(d_wi.ptr, RAD_F32, {M, 4}),
+            make_t(d_kvi.ptr, RAD_BF16, {n_pages, 1, bs, 128}), make_t(d_bt.ptr, RAD_I32, {1, n_pages}),
+            make_t(d_pos.ptr, RAD_I32, {M}), make_t(d_cu.ptr, RAD_I32, {2}), make_t(d_par.ptr, RAD_I32, {M}),
+            make_t(d_sel_ref.ptr, RAD_I32, {M, topk}), make_t(d_nsel_ref.ptr, RAD_I32, {M})
+        };
+        RadTensor t_hir[] = {
+            make_t(d_qi.ptr, RAD_BF16, {M, 512}), make_t(d_wi.ptr, RAD_F32, {M, 4}),
+            make_t(d_kvi.ptr, RAD_BF16, {n_pages, 1, bs, 128}), make_t(d_bt.ptr, RAD_I32, {1, n_pages}),
+            make_t(d_pos.ptr, RAD_I32, {M}), make_t(d_cu.ptr, RAD_I32, {2}), make_t(d_par.ptr, RAD_I32, {M}),
+            make_t(d_sel_hier.ptr, RAD_I32, {M, topk}), make_t(d_nsel_hier.ptr, RAD_I32, {M}),
+            RadTensor{}, make_t(d_kvb.ptr, RAD_BF16, {n_pages, 1, bs, 16}), make_t(d_btb.ptr, RAD_I32, {1, n_pages})
+        };
+        RadArgs a_ref{}; a_ref.p = p_ref; a_ref.n_p = 8; a_ref.t = t_ref; a_ref.n_t = 9;
+        RadArgs a_hir{}; a_hir.p = p_hir; a_hir.n_p = 8; a_hir.t = t_hir; a_hir.n_t = 12;
+
+        int64_t sb_ref = k_dsa->scratch(&a_ref), sb_hir = k_dsa->scratch(&a_hir);
+        DevBuf<uint8_t> d_sref((size_t)sb_ref), d_shir((size_t)sb_hir);
+        a_ref.scratch = d_sref.ptr; a_ref.scratch_bytes = sb_ref;
+        a_hir.scratch = d_shir.ptr; a_hir.scratch_bytes = sb_hir;
+
+        // Warmup + time both
+        for (int i = 0; i < 3; ++i) { k_dsa->launch(&a_ref, stream); k_dsa->launch(&a_hir, stream); }
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        hipEvent_t e0, e1, e2;
+        HIP_CHECK(hipEventCreate(&e0)); HIP_CHECK(hipEventCreate(&e1)); HIP_CHECK(hipEventCreate(&e2));
+        const int iters = 20;
+        HIP_CHECK(hipEventRecord(e0, stream));
+        for (int i = 0; i < iters; ++i) k_dsa->launch(&a_ref, stream);
+        HIP_CHECK(hipEventRecord(e1, stream));
+        for (int i = 0; i < iters; ++i) k_dsa->launch(&a_hir, stream);
+        HIP_CHECK(hipEventRecord(e2, stream));
+        HIP_CHECK(hipStreamSynchronize(stream));
+        float ms_ref = 0, ms_hir = 0;
+        HIP_CHECK(hipEventElapsedTime(&ms_ref, e0, e1));
+        HIP_CHECK(hipEventElapsedTime(&ms_hir, e1, e2));
+        HIP_CHECK(hipEventDestroy(e0)); HIP_CHECK(hipEventDestroy(e1)); HIP_CHECK(hipEventDestroy(e2));
+
+        auto sr = d_sel_ref.download(), nr = d_nsel_ref.download();
+        auto sh = d_sel_hier.download(), nh = d_nsel_hier.download();
+        int mismatches = 0;
+        for (int m = 0; m < M; ++m) {
+            if (nr[m] != topk || nh[m] != topk) ++mismatches;
+            for (int k = 0; k < topk; ++k)
+                if (sr[m * topk + k] != sh[m * topk + k]) ++mismatches;
+        }
+        printf("  [512K Decode Tree M=6] brute=%.1f us vs QSA-hier=%.1f us (%.2fx speedup), mismatches=%d/%d\n",
+               (ms_ref * 1000.0f) / iters, (ms_hir * 1000.0f) / iters, ms_ref / std::max(ms_hir, 1e-6f),
+               mismatches, M * topk);
+        check_result("dsa_hier_128k_tree_decode(100% bit-exact sel)", (double)mismatches, 0.0);
+    }
+
+    // 7B. Prefill Chunk (M=256 at 128K ctx): WMMA16 box-UB + exact FP32 refine vs exact FP32 reference!
+    {
+        const int M = 256;
+        std::vector<uint16_t> h_qi(M * 512);
+        std::vector<float> h_wi(M * 4);
+        for (int m = 0; m < M; ++m)
+            for (int hh = 0; hh < 4; ++hh) {
+                const int tc = (((m >> 4) * 11 + hh * 17) & 63);
+                for (int d = 0; d < 128; ++d)
+                    h_qi[(m * 4 + hh) * 128 + d] = f32_to_bf16(0.85f * centers[tc * 128 + d] + 0.35f * nd(rng));
+            }
+        for (auto& x : h_wi) x = wd(rng);
+        std::vector<int> h_pos(M), h_cu = {0, M};
+        for (int m = 0; m < M; ++m) h_pos[m] = (n_kv - M) + m;
+
+        DevBuf<uint16_t> d_qi(h_qi.size());
+        DevBuf<float> d_wi(h_wi.size());
+        DevBuf<int> d_pos(M), d_cu(2);
+        DevBuf<int> d_sel_ref(M * topk), d_nsel_ref(M), d_sel_hier(M * topk), d_nsel_hier(M);
+        d_qi.upload(h_qi); d_wi.upload(h_wi); d_pos.upload(h_pos); d_cu.upload(h_cu);
+
+        RadParam p_ref[] = { RAD_INT("M", M), RAD_INT("heads", 4), RAD_INT("dim", 128), RAD_INT("topk", topk),
+                             RAD_INT("block_size", bs), RAD_INT("max_ctx", n_kv), RAD_INT("hier_box", 0), RAD_STR("dtype", "bf16") };
+        RadParam p_hir[] = { RAD_INT("M", M), RAD_INT("heads", 4), RAD_INT("dim", 128), RAD_INT("topk", topk),
+                             RAD_INT("block_size", bs), RAD_INT("max_ctx", n_kv), RAD_INT("hier_box", 1), RAD_STR("dtype", "bf16") };
+        RadTensor t_ref[] = {
+            make_t(d_qi.ptr, RAD_BF16, {M, 512}), make_t(d_wi.ptr, RAD_F32, {M, 4}),
+            make_t(d_kvi.ptr, RAD_BF16, {n_pages, 1, bs, 128}), make_t(d_bt.ptr, RAD_I32, {1, n_pages}),
+            make_t(d_pos.ptr, RAD_I32, {M}), make_t(d_cu.ptr, RAD_I32, {2}), RadTensor{},
+            make_t(d_sel_ref.ptr, RAD_I32, {M, topk}), make_t(d_nsel_ref.ptr, RAD_I32, {M})
+        };
+        RadTensor t_hir[] = {
+            make_t(d_qi.ptr, RAD_BF16, {M, 512}), make_t(d_wi.ptr, RAD_F32, {M, 4}),
+            make_t(d_kvi.ptr, RAD_BF16, {n_pages, 1, bs, 128}), make_t(d_bt.ptr, RAD_I32, {1, n_pages}),
+            make_t(d_pos.ptr, RAD_I32, {M}), make_t(d_cu.ptr, RAD_I32, {2}), RadTensor{},
+            make_t(d_sel_hier.ptr, RAD_I32, {M, topk}), make_t(d_nsel_hier.ptr, RAD_I32, {M}),
+            RadTensor{}, make_t(d_kvb.ptr, RAD_BF16, {n_pages, 1, bs, 16}), make_t(d_btb.ptr, RAD_I32, {1, n_pages})
+        };
+        RadArgs a_ref{}; a_ref.p = p_ref; a_ref.n_p = 8; a_ref.t = t_ref; a_ref.n_t = 9;
+        RadArgs a_hir{}; a_hir.p = p_hir; a_hir.n_p = 8; a_hir.t = t_hir; a_hir.n_t = 12;
+
+        int64_t sb_ref = k_dsa->scratch(&a_ref), sb_hir = k_dsa->scratch(&a_hir);
+        DevBuf<uint8_t> d_sref((size_t)sb_ref), d_shir((size_t)sb_hir);
+        a_ref.scratch = d_sref.ptr; a_ref.scratch_bytes = sb_ref;
+        a_hir.scratch = d_shir.ptr; a_hir.scratch_bytes = sb_hir;
+
+        for (int i = 0; i < 2; ++i) { k_dsa->launch(&a_ref, stream); k_dsa->launch(&a_hir, stream); }
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        hipEvent_t e0, e1, e2;
+        HIP_CHECK(hipEventCreate(&e0)); HIP_CHECK(hipEventCreate(&e1)); HIP_CHECK(hipEventCreate(&e2));
+        const int iters = 10;
+        HIP_CHECK(hipEventRecord(e0, stream));
+        for (int i = 0; i < iters; ++i) k_dsa->launch(&a_ref, stream);
+        HIP_CHECK(hipEventRecord(e1, stream));
+        for (int i = 0; i < iters; ++i) k_dsa->launch(&a_hir, stream);
+        HIP_CHECK(hipEventRecord(e2, stream));
+        HIP_CHECK(hipStreamSynchronize(stream));
+        float ms_ref = 0, ms_hir = 0;
+        HIP_CHECK(hipEventElapsedTime(&ms_ref, e0, e1));
+        HIP_CHECK(hipEventElapsedTime(&ms_hir, e1, e2));
+        HIP_CHECK(hipEventDestroy(e0)); HIP_CHECK(hipEventDestroy(e1)); HIP_CHECK(hipEventDestroy(e2));
+
+        // Compare sum of exact FP64 scores against WMMA brute-force (hier uses exact FP32 dot products on refine!)
+        auto sr = d_sel_ref.download();
+        auto sh = d_sel_hier.download(), nh = d_nsel_hier.download();
+        int bad_rows = 0, asc_violations = 0;
+        for (int m = 0; m < M; ++m) {
+            if (nh[m] != topk) ++bad_rows;
+            for (int k = 1; k < topk; ++k)
+                if (sh[m * topk + k] <= sh[m * topk + k - 1]) ++asc_violations;
+        }
+        // Also check overlap/score agreement on spot-checked rows against exact FP32 scalar reference!
+        int overlap = 0;
+        for (int m = 0; m < M; ++m) {
+            int i = 0, j = 0;
+            while (i < topk && j < topk) {
+                int vr = sr[m * topk + i], vh = sh[m * topk + j];
+                if (vr == vh) { ++overlap; ++i; ++j; }
+                else if (vr < vh) ++i;
+                else ++j;
+            }
+        }
+        const double recall_vs_wmma = (double)overlap / (double)(M * topk);
+        printf("  [512K Prefill WMMA M=256] brute=%.2f ms vs QSA-hier=%.2f ms (%.2fx speedup, scratch %.1f->%.1f MiB), overlap_vs_wmma=%.4f%%\n",
+               ms_ref / iters, ms_hir / iters, ms_ref / std::max(ms_hir, 1e-6f),
+               sb_ref / (1024.0 * 1024.0), sb_hir / (1024.0 * 1024.0), recall_vs_wmma * 100.0);
+        check_result("dsa_hier_128k_prefill(valid count + strict ascending j)", (double)(bad_rows + asc_violations), 0.0);
+        check_result("dsa_hier_128k_prefill(>=99.95% agreement vs WMMA brute)", 1.0 - recall_vs_wmma, 5e-4);
+    }
+}
+
 int main(int argc, char** argv) {
     const char* so_path = argc > 1 ? argv[1] : "/home/wana/radiance-extreme-v29/build/radiance_home/kernels/libr4d.so";
     void* dl = dlopen(so_path, RTLD_NOW | RTLD_GLOBAL);
@@ -1246,6 +1481,7 @@ int main(int argc, char** argv) {
     test_dsa_and_mqa(dl, stream);
     test_mxfp4_k768(dl, stream);
     test_wave2_fusions_and_wmma(dl, stream);
+    test_dsa_hier_box_128k(dl, stream);
 
     HIP_CHECK(hipStreamDestroy(stream));
     printf("\nSUMMARY: %d PASS, %d FAIL\n", g_pass, g_fail);

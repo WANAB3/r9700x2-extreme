@@ -110,14 +110,15 @@ __device__ __forceinline__ void gated_tail(const GatedOut& go, uint32_t M, uint3
     __shared__ unsigned int s_last;
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
     const uint32_t g = blockIdx.x / 8u;
+    const uint32_t expected = 8u * gridDim.y - 1u;
     __threadfence();
     __syncthreads();
     if (tid == 0)
         s_last = __hip_atomic_fetch_add(&go.cnt[g], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
-    if (s_last != 7u) return;
+    if (s_last != expected) return;
     if (tid == 0) __hip_atomic_store(&go.cnt[g], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    __threadfence();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     for (uint32_t m = wave; m < M; m += nw) {
         const uint32_t c0 = g * 128u + lane * 4u;
         float v[4];
@@ -149,12 +150,21 @@ __device__ __forceinline__ void gated_tail(const GatedOut& go, uint32_t M, uint3
  *
  * The fold order differs from the WMMA tile's (per lane, then across lanes and waves), so the
  * output is the product within f32 rounding rather than the int8 tile's bytes. */
-template <class F, uint32_t MT, uint32_t KW, bool GATED, class CH>
-__global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) R4D_WAVES(6)
-void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
-                     uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld,
-                     GatedOut go) {
-    if (CH::on) r4d_chain_wait();
+constexpr uint32_t kIqrMultiMax = 5;
+struct IqrMultiSlices {
+    Ctx           c[kIqrMultiMax];
+    const int8_t* a[kIqrMultiMax];
+    const float*  as[kIqrMultiMax];
+    uint16_t*     y[kIqrMultiMax];
+    uint32_t      rows[kIqrMultiMax], a_ld[kIqrMultiMax], sa_ld[kIqrMultiMax], end[kIqrMultiMax];
+    uint32_t      n;
+};
+
+template <class F, uint32_t MT, uint32_t KW, bool GATED>
+__device__ __forceinline__ void iqr_gemv_body(
+    Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
+    uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld,
+    GatedOut go, uint32_t bidx) {
     using D = Dec<F, true>;
     constexpr uint32_t NW = (GATED ? 2u : 1u) * KW;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
@@ -168,7 +178,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 
     /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
     const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;
-    const uint32_t rt = blockIdx.x + half * (N / 32u);
+    const uint32_t rt = bidx + half * (N / 32u);
     const uint32_t myrow = rt * 16u + (lane & 15u);
 
     float acc[16][MT];
@@ -328,6 +338,27 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
             Y[(size_t)m * N + rt * 16u + q] = f32_to_bf16(v);
         }
     }
+}
+
+template <class F, uint32_t MT, uint32_t KW, bool GATED, class CH>
+__global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) R4D_WAVES(6)
+void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
+                     uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld,
+                     GatedOut go) {
+    if (CH::on) r4d_chain_wait();
+    iqr_gemv_body<F, MT, KW, GATED>(c0, X, XS, Y, N, x_ld, xs_ld, go, blockIdx.x);
+    if (CH::on) r4d_chain_done();
+}
+
+template <class F, uint32_t MT, uint32_t KW, class CH>
+__global__ __launch_bounds__(KW * kWave) R4D_WAVES(6)
+void iqr_gemv_multi_kernel(IqrMultiSlices S) {
+    if (CH::on) r4d_chain_wait();
+    const uint32_t b = blockIdx.x;
+    uint32_t s = 0, beg = 0;
+    while (s + 1u < S.n && b >= S.end[s]) beg = S.end[s++];
+    iqr_gemv_body<F, MT, KW, false>(S.c[s], S.a[s], S.as[s], S.y[s], S.rows[s],
+                                    S.a_ld[s], S.sa_ld[s], GatedOut{}, b - beg);
     if (CH::on) r4d_chain_done();
 }
 
@@ -350,24 +381,28 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
  * kRbFlush units; other scale forms fold the converted sum with their (row, block) scales. The
  * waves' partials are summed through LDS in ascending wave order, so the output is the product
  * within f32 rounding, not the int8 tile's bytes. */
-template <class F, uint32_t KW, bool GATED, uint32_t NT, class CH>
-__global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) R4D_WAVES(6)
-void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
-                    uint16_t* __restrict__ Y, uint32_t N, uint32_t M, uint32_t x_ld, uint32_t xs_ld,
-                    GatedOut go) {
-    if (CH::on) r4d_chain_wait_vec();
+template <class F, uint32_t KW, bool GATED, uint32_t NT>
+__device__ __forceinline__ void iqr_m16_body(
+    Ctx c0, const int8_t* __restrict__ X0, const float* __restrict__ XS0,
+    uint16_t* __restrict__ Y0, uint32_t N, uint32_t M_full, uint32_t x_ld, uint32_t xs_ld,
+    GatedOut go, uint32_t bidx, uint32_t m0 = 0u) {
+    const uint32_t M = min(64u, M_full - m0);
+    const int8_t* const X = X0 + (size_t)m0 * x_ld;
+    const float* const XS = XS0 + (size_t)m0 * xs_ld;
+    uint16_t* const Y = Y0 ? Y0 + (size_t)m0 * N : nullptr;
     using D = Dec<F>;
-    static_assert(!GATED || NT == 1u, "the gated form serves one token tile");
+    static_assert(NT >= 1u && NT <= 4u, "up to four 16-token tiles");
     constexpr bool BIAS = F::SC == kRowF32;
     constexpr uint32_t NW = (GATED ? 2u : 1u) * KW;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
     /* the waves' transpose tiles, then their partials (8 x 32 floats a wave): one token tile's
-     * in the wave's own transpose tile, several tiles' in s_nt */
+     * (or GATED's sequential per-tile reduction) in the wave's own transpose tile, non-GATED
+     * multi-tile partials in s_nt */
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
-    __shared__ float s_nt[NT > 1u ? NW : 1u][NT > 1u ? NT : 1u][NT > 1u ? 8u * kWave : 1u];
+    __shared__ float s_nt[(!GATED && NT > 1u) ? NW : 1u][(!GATED && NT > 1u) ? NT : 1u][(!GATED && NT > 1u) ? 8u * kWave : 1u];
     static_assert(8u * kWave * 4u <= kTrBytes, "a wave's partials in its transpose tile");
     auto red = [&](uint32_t w, uint32_t j) {
-        return NT > 1u ? &s_nt[w][j][0] : (float*)(s_tr + w * kTrBytes);
+        return (!GATED && NT > 1u) ? &s_nt[w][j][0] : (float*)(s_tr + w * kTrBytes);
     };
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave0 = __builtin_amdgcn_readfirstlane(tid / kWave);
@@ -383,7 +418,7 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
 
     /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
     const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;
-    const uint32_t rt = blockIdx.x + half * (N / 32u), row0 = rt * 16u;
+    const uint32_t rt = bidx + half * (N / 32u), row0 = rt * 16u;
     /* Token tile j is tokens 16 j .. 16 j + 15; a column past M reads token M - 1. */
     uint32_t tok[NT];
     const int8_t* xrow[NT];
@@ -484,31 +519,50 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
     /* each wave's partials in its own tile, behind its last transpose's reads */
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
     __builtin_amdgcn_wave_barrier();
-#pragma unroll
-    for (uint32_t j = 0; j < NT; ++j)
-#pragma unroll
-        for (uint32_t t = 0; t < 8; ++t)
-            red(wave0, j)[t * kWave + lane] =
-                BIAS ? __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]) : out[j][t];
-    lds_barrier();
     if constexpr (GATED) {
+        const uint32_t r0 = acc_row(lane, 0);
+        float rsg[8], rsu[8];
         if (wave0 == 0) {
-            const uint32_t col = frag_c(lane);
-            const uint32_t r0 = acc_row(lane, 0);
 #pragma unroll
             for (uint32_t t = 0; t < 8; ++t) {
-                float ag = 0.0f, au = 0.0f;
-#pragma unroll
-                for (uint32_t w = 0; w < KW; ++w) ag += red(w, 0u)[t * kWave + lane];
-#pragma unroll
-                for (uint32_t w = 0; w < KW; ++w) au += red(KW + w, 0u)[t * kWave + lane];
-                ag *= row_scale<F>(c, blockIdx.x * 16u + r0 + t);
-                au *= row_scale<F>(c, (blockIdx.x + N / 32u) * 16u + r0 + t);
-                if (col < M) gated_put(go, col, blockIdx.x * 16u + r0 + t, ag, au);
+                rsg[t] = row_scale<F>(c, bidx * 16u + r0 + t);
+                rsu[t] = row_scale<F>(c, (bidx + N / 32u) * 16u + r0 + t);
             }
         }
-        gated_tail(go, M, NW);
-    } else if (wave == 0) {
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) {
+            if (j > 0u) lds_barrier();
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t)
+                red(wave0, 0u)[t * kWave + lane] =
+                    BIAS ? __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]) : out[j][t];
+            lds_barrier();
+            if (wave0 == 0) {
+                const uint32_t col = j * 16u + frag_c(lane);
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) {
+                    float ag = 0.0f, au = 0.0f;
+#pragma unroll
+                    for (uint32_t w = 0; w < KW; ++w) ag += red(w, 0u)[t * kWave + lane];
+#pragma unroll
+                    for (uint32_t w = 0; w < KW; ++w) au += red(KW + w, 0u)[t * kWave + lane];
+                    ag *= rsg[t];
+                    au *= rsu[t];
+                    if (col < M) gated_put(go, m0 + col, bidx * 16u + r0 + t, ag, au);
+                }
+            }
+        }
+        gated_tail(go, M_full, NW);
+    } else {
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j)
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t)
+                red(wave0, j)[t * kWave + lane] =
+                    BIAS ? __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]) : out[j][t];
+        lds_barrier();
+    }
+    if constexpr (!GATED) if (wave == 0) {
         const uint32_t r0 = row0 + acc_row(lane, 0);
         float rs[8];
 #pragma unroll
@@ -530,6 +584,27 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
                                bf16x2_rne(v[4], v[5]), bf16x2_rne(v[6], v[7]));
         }
     }
+}
+
+template <class F, uint32_t KW, bool GATED, uint32_t NT, class CH>
+__global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) R4D_WAVES(6)
+void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
+                    uint16_t* __restrict__ Y, uint32_t N, uint32_t M, uint32_t x_ld, uint32_t xs_ld,
+                    GatedOut go) {
+    if (CH::on) r4d_chain_wait_vec();
+    iqr_m16_body<F, KW, GATED, NT>(c0, X, XS, Y, N, M, x_ld, xs_ld, go, blockIdx.x, blockIdx.y * 64u);
+    if (CH::on) r4d_chain_done();
+}
+
+template <class F, uint32_t KW, uint32_t NT, class CH>
+__global__ __launch_bounds__(KW * kWave) R4D_WAVES(6)
+void iqr_m16_multi_kernel(IqrMultiSlices S, uint32_t M) {
+    if (CH::on) r4d_chain_wait_vec();
+    const uint32_t b = blockIdx.x;
+    uint32_t s = 0, beg = 0;
+    while (s + 1u < S.n && b >= S.end[s]) beg = S.end[s++];
+    iqr_m16_body<F, KW, false, NT>(S.c[s], S.a[s], S.as[s], S.y[s], S.rows[s], M,
+                                   S.a_ld[s], S.sa_ld[s], GatedOut{}, b - beg, blockIdx.y * 64u);
     if (CH::on) r4d_chain_done();
 }
 
@@ -1005,11 +1080,12 @@ int m16_launch(const Operands& g, RadStream stream, const GatedOut* go = nullptr
     const Ctx c = ctx_of(g);
     const GatedOut gz = go ? *go : GatedOut{};
     uint16_t* const y = go ? nullptr : (uint16_t*)g.y->data;
-    const uint32_t nt = (M + 15u) / 16u;
-    if (nt > (go || !tiles_form<F>() ? 1u : 4u)) return R4D_NO(RAD_E_SHAPE);
+    if (M > (tiles_form<F>() ? (go ? 256u : 64u) : 16u)) return R4D_NO(RAD_E_SHAPE);
+    const uint32_t gy = (M + 63u) / 64u;
+    const uint32_t nt = gy > 1u ? 4u : (M + 15u) / 16u;
     int rc = RAD_E_SHAPE;
-#define R4D_IQR_M16_G(kw_, ch_)                                                                  \
-    rc = R4D_EMIT(stream, (iqr_m16_kernel<F, kw_, true, 1u, ch_>), dim3(N / 32u),                \
+#define R4D_IQR_M16_G(kw_, nt_, ch_)                                                             \
+    rc = R4D_EMIT(stream, (iqr_m16_kernel<F, kw_, true, nt_, ch_>), dim3(N / 32u, gy),           \
                   dim3(2u * kw_ * kWave), 0, c, (const int8_t*)g.a->data,                         \
                   (const float*)g.as->data, y, N, M, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, gz)
 #define R4D_IQR_M16_P(kw_, nt_, ch_)                                                             \
@@ -1017,8 +1093,14 @@ int m16_launch(const Operands& g, RadStream stream, const GatedOut* go = nullptr
                   dim3(kw_ * kWave), 0, c, (const int8_t*)g.a->data,                              \
                   (const float*)g.as->data, y, N, M, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, gz)
 #define R4D_IQR_M16_E(kw_, ch_)                                                                  \
-    do { if (go) R4D_IQR_M16_G(kw_, ch_);                                                        \
-         else if (nt == 1u) R4D_IQR_M16_P(kw_, 1u, ch_);                                         \
+    do { if (go) {                                                                               \
+             if (nt == 1u) R4D_IQR_M16_G(kw_, 1u, ch_);                                          \
+             else if constexpr (tiles_form<F>()) {                                               \
+                 if (nt == 2u) R4D_IQR_M16_G(kw_, 2u, ch_);                                      \
+                 else if (nt == 3u) R4D_IQR_M16_G(kw_, 3u, ch_);                                 \
+                 else R4D_IQR_M16_G(kw_, 4u, ch_);                                               \
+             }                                                                                   \
+         } else if (nt == 1u) R4D_IQR_M16_P(kw_, 1u, ch_);                                       \
          else if constexpr (tiles_form<F>()) {                                                   \
              if (nt == 2u) R4D_IQR_M16_P(kw_, 2u, ch_);                                          \
              else if (nt == 3u) R4D_IQR_M16_P(kw_, 3u, ch_);                                     \
@@ -1211,7 +1293,7 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
     g->N = g->b->shape[0];
     g->K = g->b->shape[1];
     const long long n = g->N / 2;
-    if (g->M < 1 || g->M > 16 || g->N % 256 || g->K % kFK) return R4D_NO(RAD_E_SHAPE);
+    if (g->M < 1 || g->M > 256 || g->N % 256 || g->K % kFK) return R4D_NO(RAD_E_SHAPE);
     g->nkb = g->K / kBlock;
     if (r4d_numel(g->a) != g->M * g->K || g->as->shape[0] != g->M || g->as->shape[1] != g->nkb)
         return R4D_NO(RAD_E_SHAPE);
@@ -1243,6 +1325,60 @@ int gated_launch(const Operands& g, const GatedOut& go, RadStream stream) {
     if constexpr (in_part<F>()) {
         if (g.M <= gemv_max<F>()) return gemv_launch<F>(g, stream, &go);
         return m16_launch<F>(g, stream, &go);
+    } else {
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    }
+}
+
+template <class F>
+int multi_launch(const IqrMultiSlices& S, uint32_t blocks, uint32_t total_rows, uint32_t M,
+                 bool chain, RadStream stream) {
+    if constexpr (in_part<F>()) {
+        const uint32_t kw = total_rows >= 4096u ? 4u : 8u;
+        int rc = RAD_E_SHAPE;
+        if (M <= gemv_max<F>()) {
+#define R4D_IQRM_GV_E(mt_, kw_, ch_) \
+    rc = R4D_EMIT(stream, (iqr_gemv_multi_kernel<F, mt_, kw_, ch_>), dim3(blocks), dim3(kw_ * kWave), 0, S)
+#define R4D_IQRM_GV(mt_, kw_) \
+    do { if constexpr (chained_form<F>()) { if (chain) R4D_IQRM_GV_E(mt_, kw_, r4dchain); else R4D_IQRM_GV_E(mt_, kw_, R4dUnchained); } \
+         else { R4D_IQRM_GV_E(mt_, kw_, R4dUnchained); } } while (0)
+#define R4D_IQRM_GVK(mt_) do { if (kw == 4u) R4D_IQRM_GV(mt_, 4u); else R4D_IQRM_GV(mt_, 8u); } while (0)
+            switch (M) {
+                case 1u: R4D_IQRM_GVK(1u); break;
+                case 2u: R4D_IQRM_GVK(2u); break;
+                case 3u: R4D_IQRM_GVK(3u); break;
+                case 4u: R4D_IQRM_GVK(4u); break;
+                case 5u: R4D_IQRM_GVK(5u); break;
+                case 6u: R4D_IQRM_GVK(6u); break;
+                case 7u: R4D_IQRM_GVK(7u); break;
+                case 8u: R4D_IQRM_GVK(8u); break;
+            }
+#undef R4D_IQRM_GVK
+#undef R4D_IQRM_GV
+#undef R4D_IQRM_GV_E
+            return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+        }
+        if (M > (tiles_form<F>() ? 256u : 16u)) return R4D_NO(RAD_E_SHAPE);
+        const uint32_t gy = (M + 63u) / 64u;
+        const uint32_t nt = gy > 1u ? 4u : (M + 15u) / 16u;
+#define R4D_IQRM_P(kw_, nt_, ch_) \
+    rc = R4D_EMIT(stream, (iqr_m16_multi_kernel<F, kw_, nt_, ch_>), dim3(blocks, gy), dim3(kw_ * kWave), 0, S, M)
+#define R4D_IQRM_E(kw_, ch_) \
+    do { if (nt == 1u) R4D_IQRM_P(kw_, 1u, ch_); \
+         else if constexpr (tiles_form<F>()) { \
+             if (nt == 2u) R4D_IQRM_P(kw_, 2u, ch_); \
+             else if (nt == 3u) R4D_IQRM_P(kw_, 3u, ch_); \
+             else R4D_IQRM_P(kw_, 4u, ch_); \
+         } } while (0)
+#define R4D_IQRM(kw_) \
+    do { if constexpr (chained_form<F>()) { if (chain) R4D_IQRM_E(kw_, r4dchain); else R4D_IQRM_E(kw_, R4dUnchained); } \
+         else { R4D_IQRM_E(kw_, R4dUnchained); } } while (0)
+        if (kw == 4u) R4D_IQRM(4u);
+        else          R4D_IQRM(8u);
+#undef R4D_IQRM
+#undef R4D_IQRM_E
+#undef R4D_IQRM_P
+        return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
     } else {
         return R4D_NO(RAD_E_UNSUPPORTED);
     }
@@ -1308,6 +1444,63 @@ extern "C" int R4D_IQR_CAT(r4d_iqr_tiled_p, R4D_IQR_PART)(const RadArgs* a, RadS
     return R4D_NO(RAD_E_UNSUPPORTED);
 }
 
+extern "C" int R4D_IQR_CAT(r4d_iqr_multi_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
+    static const char* const kN[kIqrMultiMax]   = { "N0", "N1", "N2", "N3", "N4" };
+    static const char* const kSrc[kIqrMultiMax] = { "src0", "src1", "src2", "src3", "src4" };
+    if (!a || !a->t) return R4D_NO(RAD_E_INVAL);
+    if (r4d_geti_or(a, "group", (long long)kBlock) != (long long)kBlock) return R4D_NO(RAD_E_SHAPE);
+    IqrMultiSlices S{};
+    long long M = -1, K = -1;
+    uint32_t blocks = 0, total_rows = 0, kw = 0;
+    bool have_kw = false, chain = false;
+    for (uint32_t i = 0; i < kIqrMultiMax; ++i) {
+        const long long Ni = r4d_geti_or(a, kN[i], 0);
+        if (Ni <= 0) break;
+        const long long src = r4d_geti_or(a, kSrc[i], 0);
+        if (src < 0 || src >= 3) return R4D_NO(RAD_E_SHAPE);
+        const int at[5] = { 2 * (int)src, 2 * (int)src + 1, 6 + 2 * (int)i, 7 + 2 * (int)i, 16 + (int)i };
+        RadTensor t[5];
+        for (int k = 0; k < 5; ++k) {
+            const RadTensor* x = r4d_opt(a, at[k]);
+            if (!x) return R4D_NO(RAD_E_INVAL);
+            t[k] = *x;
+        }
+        RadArgs sub = *a;
+        sub.t = t;
+        sub.n_t = 5;
+        Operands g{};
+        const int rc = operands(&sub, &g);
+        if (rc != RAD_OK) return rc;
+        if (g.N != Ni || (((uintptr_t)g.y->data) & 15u)) return R4D_NO(RAD_E_SHAPE);
+        if ((M >= 0 && g.M != M) || (K >= 0 && g.K != K)) return R4D_NO(RAD_E_SHAPE);
+        const uint32_t kwi = kernel_word(g.word);
+        if (have_kw && kwi != kw) return R4D_NO(RAD_E_UNSUPPORTED);
+        have_kw = true;
+        kw = kwi;
+        M = g.M;
+        K = g.K;
+        chain = g.chain;
+        S.c[i] = ctx_of(g);
+        S.a[i] = (const int8_t*)g.a->data;
+        S.as[i] = (const float*)g.as->data;
+        S.y[i] = (uint16_t*)g.y->data;
+        S.rows[i] = (uint32_t)g.N;
+        S.a_ld[i] = (uint32_t)g.a_ld;
+        S.sa_ld[i] = (uint32_t)g.sa_ld;
+        blocks += (uint32_t)(g.N / 16);
+        total_rows += (uint32_t)g.N;
+        S.end[i] = blocks;
+        S.n = i + 1;
+    }
+    if (S.n == 0 || M < 1 || M > 256) return R4D_NO(RAD_E_SHAPE);
+#define R4D_IQR_GO(...) \
+    if (in_part<R4D_IQR_T(__VA_ARGS__)>() && kw == R4D_IQR_T(__VA_ARGS__)::word()) \
+        return multi_launch<R4D_IQR_T(__VA_ARGS__)>(S, blocks, total_rows, (uint32_t)M, chain, s);
+    R4D_IQR_FORMS(R4D_IQR_GO)
+#undef R4D_IQR_GO
+    return R4D_NO(RAD_E_UNSUPPORTED);
+}
+
 #if R4D_IQR_PART == 0
 /* The rows' entry points: each call goes to the part that builds its weight's form, which parses
  * and checks the operands itself. */
@@ -1319,6 +1512,7 @@ using IqrPartFn = int (*)(const RadArgs*, RadStream);
 R4D_IQR_PARTS_OF(r4d_iqr_m64_p)
 R4D_IQR_PARTS_OF(r4d_iqr_gated_p)
 R4D_IQR_PARTS_OF(r4d_iqr_tiled_p)
+R4D_IQR_PARTS_OF(r4d_iqr_multi_p)
 #undef R4D_IQR_PARTS_OF
 static_assert(kIqrParts == 4, "the entry points below name every part");
 
@@ -1343,5 +1537,12 @@ extern "C" int r4d_rad_gemm_iqr_tiled(const RadArgs* a, RadStream s) {
     static constexpr IqrPartFn fn[] = { r4d_iqr_tiled_p0, r4d_iqr_tiled_p1, r4d_iqr_tiled_p2,
                                         r4d_iqr_tiled_p3 };
     return iqr_by_part(fn, a, s);
+}
+
+extern "C" int r4d_rad_gemm_iqr_multi(const RadArgs* a, RadStream s) {
+    static constexpr IqrPartFn fn[] = { r4d_iqr_multi_p0, r4d_iqr_multi_p1, r4d_iqr_multi_p2,
+                                        r4d_iqr_multi_p3 };
+    const RadTensor* b = r4d_opt(a, 6);
+    return fn[b ? iqr_part(kernel_word(b->dtype & kWordMask)) : 0](a, s);
 }
 #endif

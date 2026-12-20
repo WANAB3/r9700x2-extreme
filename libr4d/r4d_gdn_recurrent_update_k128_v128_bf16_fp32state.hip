@@ -292,10 +292,12 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   /* 1D flattened grid (N * H * VS): avoids reading blockIdx.y (TTMP7 on gfx12, where LLVM omits
    * the 16-bit mask when blockIdx.z is unused and upper bits from trap/CWSR state can leak into
    * `hv`, shifting conv/state addresses by +0x100000 * head_stride). */
-  const int bid = (int)blockIdx.x;
-  const int vz = VS > 1 ? (bid & (VS - 1)) : 0;
-  const int nh = VS > 1 ? (bid / VS) : bid;
-  const int n = nh / H, hv = nh - n * H;
+  const uint32_t bid = blockIdx.x;
+  const int vz = VS > 1 ? (int)(bid & (uint32_t)(VS - 1)) : 0;
+  const uint32_t nh = VS > 1 ? (bid / (uint32_t)VS) : bid;
+  const uint32_t hu = (uint32_t)H;
+  const uint32_t nu = ((hu & (hu - 1u)) == 0u) ? (nh >> __builtin_ctz(hu)) : (nh / hu);
+  const int n = (int)nu, hv = (int)(nh - nu * hu);
   constexpr int CVT = TREE ? RU_TMAX : RU_CVT;
   static_assert(!TREE || (ANC && NORM && VS == 1 && STG == 0),
                 "a tree rebuilds from the anchor's records, one workgroup a head");
@@ -313,7 +315,8 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
 
   const int tid = threadIdx.x;
   const int row = (tid >> 1) + (VS > 1 ? vz * NR : 0), half = tid & 1, k0 = half * RU_HK;
-  const int hk = hv / (H / Hg);
+  const uint32_t gr = (uint32_t)(H / Hg);
+  const int hk = (int)(((gr & (gr - 1u)) == 0u) ? ((uint32_t)hv >> __builtin_ctz(gr)) : ((uint32_t)hv / gr));
   /* Read early so their latency overlaps the prologue's loads. */
   const float a_log_h = A_log[hv], dtb = dt_bias[hv];
 

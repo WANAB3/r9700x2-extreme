@@ -288,6 +288,7 @@ static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
     if (which == 2) return (int64_t)r4d_attn_decode_h256_gqa2_scratch_bytes(r);
     if (which == 3) return (int64_t)r4d_attn_decode_h128_gqa2w_scratch_bytes(r);
     if (which == 4) return (int64_t)r4d_attn_decode_h128_gqa8w_scratch_bytes(r);
+    if (which == 5) return (int64_t)r4d_attn_decode_h128_gqa16w_scratch_bytes(r);
     return (int64_t)r4d_attn_decode_h256_gqa6_scratch_bytes(r);
 }
 
@@ -406,6 +407,90 @@ DEF_SCR(r4d_rad_attn_decode_h128_gqa8w_scratch, 128, 4)
 DEF_SCR(r4d_rad_attn_decode_h128_gqa8w_i8_scratch, 128, 4, 260)
 DEF_DEC(r4d_rad_attn_decode_h128_gqa8w_i8, r4d_attn_decode_h128_gqa8w_i8kv, false, 128, 4, 260)
 DEF_DEC(r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_attn_decode_h128_gqa8w_bf16kv, false, 128, 4)
+
+DEF_SCR(r4d_rad_attn_decode_h128_gqa16w_scratch, 128, 5)
+DEF_SCR(r4d_rad_attn_decode_h128_gqa16w_i8_scratch, 128, 5, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa16w_i8, r4d_attn_decode_h128_gqa16w_i8kv, false, 128, 5, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa16w_bf16, r4d_attn_decode_h128_gqa16w_bf16kv, false, 128, 5)
+
+static long long win_gq_row_pitch(const RadTensor* t, long long width) {
+    if (!t || t->rank < 1) return -1;
+    if (t->shape[t->rank - 1] != width) return r4d_contig(t) ? width : -1;
+    if (t->stride[t->rank - 1] != 1) return -1;
+    if (t->rank == 1) return width;
+    for (int i = (int)t->rank - 2; i >= 1; --i)
+        if (t->stride[i - 1] != t->shape[i] * t->stride[i]) return -1;
+    return t->stride[t->rank - 2];
+}
+static int win_gate_quant_args(const RadArgs* a, const R4DArgs& r, R4DGateQuant* gq, bool rot) {
+    const RadTensor* g = r4d_opt(a, AP_OUT + 1);
+    const RadTensor* q = r4d_opt(a, AP_OUT + 2);
+    const RadTensor* s = r4d_opt(a, AP_OUT + 3);
+    if (!g || !q || !s) return R4D_NO(RAD_E_INVAL);
+    if (g->dtype != RAD_BF16 || (q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8) || s->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    if (rot && q->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+    const char* act = r4d_gets(a, "act");
+    if (!act || std::strcmp(act, "sigmoid")) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (r4d_geti_or(a, "group", kGqGroup) != kGqGroup) return R4D_NO(RAD_E_SHAPE);
+    const long long n = r.head_dim;
+    if (n % kGqGroup) return R4D_NO(RAD_E_SHAPE);
+    const long long nkb = n / kGqGroup;
+    const long long rows = (long long)r4d_q_total(r) * r.q_heads;
+    if (r4d_numel(g) < rows * n || r4d_numel(q) < rows * n || r4d_numel(s) < rows * nkb)
+        return R4D_NO(RAD_E_SHAPE);
+    const long long gp = win_gq_row_pitch(g, n), qp = win_gq_row_pitch(q, n), sp = win_gq_row_pitch(s, nkb);
+    if (gp < 0 || qp < 0 || sp < 0) return R4D_NO(RAD_E_STRIDE);
+    if ((r4d_addr(g) & 15) || (gp % 8) || (r4d_addr(q) & 7) || (qp % 8))
+        return R4D_NO(RAD_E_STRIDE);
+    gq->g = (const uint16_t*)r4d_addr(g);
+    gq->q = (uint8_t*)r4d_addr(q);
+    gq->s = (float*)r4d_addr(s);
+    gq->g_ld = (unsigned)gp;
+    gq->q_ld = (unsigned)qp;
+    gq->s_ld = (unsigned)sp;
+    gq->i8  = q->dtype == RAD_I8 ? 1 : 0;
+    gq->rot = rot ? 1 : 0;
+    return RAD_OK;
+}
+extern "C" int r4d_attn_tree_decode_h128_gqa16w_bf16kv(const R4DArgs* a, hipStream_t s);
+extern "C" int r4d_attn_tree_decode_ghq_h128_gqa16w_bf16kv(const R4DArgs* a, hipStream_t s,
+                                                           const void* gq);
+static int win_tree_operand_at(const RadArgs* a, R4DArgs* r, int opd_idx) {
+    const RadTensor* tp = a->n_t > opd_idx ? r4d_opt(a, opd_idx) : nullptr;
+    if (!tp || !tp->data) return R4D_NO(RAD_E_INVAL);
+    if (tp->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+    if (r4d_numel(tp) < r4d_q_total(*r)) return R4D_NO(RAD_E_SHAPE);
+    if (r->causal != 1 || r->causal_seq) return R4D_NO(RAD_E_UNSUPPORTED);
+    r->spec_parent = (const int*)tp->data;
+    return RAD_OK;
+}
+extern "C" int r4d_rad_attn_decode_ghq_h128_gqa16w_bf16(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    const int rc = decode_common(a, &r, 128, 5);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = win_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return r4d_attn_decode_ghq_h128_gqa16w_bf16kv(&r, (hipStream_t)s, &gq);
+}
+extern "C" int r4d_rad_attn_tree_decode_h128_gqa16w_bf16(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 128, 5);
+    if (rc == RAD_OK) rc = win_tree_operand_at(a, &r, 8);
+    if (rc != RAD_OK) return rc;
+    return r4d_attn_tree_decode_h128_gqa16w_bf16kv(&r, (hipStream_t)s);
+}
+extern "C" int r4d_rad_attn_tree_decode_ghq_h128_gqa16w_bf16(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 128, 5);
+    if (rc == RAD_OK) rc = win_tree_operand_at(a, &r, 11);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = win_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return r4d_attn_tree_decode_ghq_h128_gqa16w_bf16kv(&r, (hipStream_t)s, &gq);
+}
 
 /* attn_paged_qrow: q read at its own row pitch (R4DArgs::q_ld). */
 DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_scratch, 256, 2, 0, 1, true)

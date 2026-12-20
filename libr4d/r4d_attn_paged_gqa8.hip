@@ -676,6 +676,9 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     else if (nw == 1) G8_LAUNCH(1, O_V8);
     else if (nw == 2) G8_LAUNCH(2, 0);
     else if (nw == 3) G8_LAUNCH(3, 0);
+#if G8_MAX_DECODE_ROWS > 192
+    else if (nw > 12) G8_LAUNCH(16, 0);
+#endif
 #if G8_MAX_DECODE_ROWS > 128
     else if (nw > 8)  G8_LAUNCH(12, 0);
 #endif
@@ -917,7 +920,7 @@ static int g8_decode_common(const RadArgs* a, R4DArgs* r, int head_dim, long lon
     return RAD_OK;
 }
 
-#if R4D_ATTN_H256
+#if R4D_ATTN_H256 || R4D_ATTN_H128
 /* ---- attn_paged_gate_quant: attn_paged's eight operands, then the gate, codes and scales.
  * The gate is a [T, n_head, head_dim] column view of the [q|gate] projection; its (token, head)
  * rows are one pitch apart only if the view narrowed the last axis alone. */
@@ -971,6 +974,19 @@ static int g8_gate_quant_args(const RadArgs* a, const R4DArgs& r, R4DGateQuant* 
     return RAD_OK;
 }
 
+#if defined(G8_TREE) && G8_TREE
+static int g8_tree_operand(const RadArgs* a, R4DArgs* r, int opd_idx) {
+    const RadTensor* tp = a->n_t > opd_idx ? r4d_opt(a, opd_idx) : nullptr;
+    if (!tp || !tp->data) return R4D_NO(RAD_E_INVAL);
+    if (tp->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+    if (r4d_numel(tp) < r4d_q_total(*r)) return R4D_NO(RAD_E_SHAPE);
+    if (r->causal != 1 || r->causal_seq) return R4D_NO(RAD_E_UNSUPPORTED);
+    r->spec_parent = (const int*)tp->data;
+    return RAD_OK;
+}
+#endif
+#endif
+#if R4D_ATTN_H256
 /* bf16-cache decode, plain and with the gate and quantiser in the merge (`_gq` E4M3 or int8 codes,
  * `_ghq` rotated int8 codes for an out projection stored rotated). */
 extern "C" int GQ_SYM(r4d_rad_attn_decode_h256_gqa, _bf16)(const RadArgs* a, RadStream stream) {
@@ -998,15 +1014,6 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _bf16)(const RadArgs* a,
     return g8_decode_launch<256, 1>(&r, stream, &gq);
 }
 #if defined(G8_TREE) && G8_TREE
-static int g8_tree_operand(const RadArgs* a, R4DArgs* r, int opd_idx) {
-    const RadTensor* tp = a->n_t > opd_idx ? r4d_opt(a, opd_idx) : nullptr;
-    if (!tp || !tp->data) return R4D_NO(RAD_E_INVAL);
-    if (tp->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
-    if (r4d_numel(tp) < r4d_q_total(*r)) return R4D_NO(RAD_E_SHAPE);
-    if (r->causal != 1 || r->causal_seq) return R4D_NO(RAD_E_UNSUPPORTED);
-    r->spec_parent = (const int*)tp->data;
-    return RAD_OK;
-}
 extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_h256_gqa, _bf16)(const RadArgs* a, RadStream stream) {
     R4DArgs r;
     int rc = g8_decode_common(a, &r, 256);
@@ -1033,6 +1040,34 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _bf16)(const RadArgs* a, Rad
     if (rc != RAD_OK) return rc;
     return g8_decode_launch<128, 1>(&r, s);
 }
+extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _bf16)(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    const int rc = g8_decode_common(a, &r, 128);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = g8_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return g8_decode_launch<128, 1>(&r, s, &gq);
+}
+#if defined(G8_TREE) && G8_TREE
+extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_h128_gqa, _bf16)(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = g8_decode_common(a, &r, 128);
+    if (rc == RAD_OK) rc = g8_tree_operand(a, &r, 8);
+    if (rc != RAD_OK) return rc;
+    return g8_decode_launch<128, 1, O_TREE>(&r, s);
+}
+extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_ghq_h128_gqa, _bf16)(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = g8_decode_common(a, &r, 128);
+    if (rc == RAD_OK) rc = g8_tree_operand(a, &r, 11);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = g8_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return g8_decode_launch<128, 1, O_TREE>(&r, s, &gq);
+}
+#endif
 #endif
 
 #if R4D_ATTN_H128

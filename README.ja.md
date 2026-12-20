@@ -2,10 +2,10 @@
 
 [English](README.md) | 日本語
 
-**2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** および **1× R9700（`TP=1`）AVX-512 ハイブリッド MoE** 向けに、**Qwen3.8-Flash-Next IQR-V4（113.32 GiB）**、**Qwen4-35B-A3B-FP8**、**Mistral 5 Nano / `NemoChonk-95B-A7B-Uncensored`（53.44 GiB・100% VRAM 常駐・64K & 1M コンテキスト）**、および **DeepSeek-V4.1-Flash-1214 Unbound v2（`UD-IQ1_S` 233 GB / `UD-IQ1_M` 250 GB + DSpark）** を単一コードベースへ全統合し、**完全無劣化**のまま極限まで高速化する RDNA4 最適化フォークです。Flash-Next 向けにはデフォルト（`Lv 0`）を 100% 完全無劣化に維持しつつ、任意スピードプリセット（`Lv 1` / `Lv 2`）も備えています。
+**2× AMD Radeon AI PRO R9700（`gfx1201`, 32 GiB × 2, TP=2）** および **1× R9700（`TP=1`）AVX-512 ハイブリッド MoE** 向けに、**Qwen3.8-Flash-Next IQR-V4（113.32 GiB）**、**Qwen4-35B-A3B-FP8**、**Mistral 5 Nano / `NemoChonk-95B-A7B-Uncensored`（53.44 GiB・100% VRAM 常駐・64K & 1M コンテキスト）**、**DeepSeek-V4.1-Flash-1214 Unbound v2（`UD-IQ1_S` 233 GB / `UD-IQ1_M` 250 GB + DSpark）**、および **Meta Muse Glimmer 1.5 30B Uncensored + 公式 DFlash-2（`IQ8R-V4-DF2` 33.0 GiB / `IQ4R-V4-DF2` 21.1 GiB・100% VRAM 常駐）** を単一コードベースへ全統合し、**完全無劣化**のまま極限まで高速化する RDNA4 最適化フォークです。Flash-Next 向けにはデフォルト（`Lv 0`）を 100% 完全無劣化に維持しつつ、任意スピードプリセット（`Lv 1` / `Lv 2`）も備えています。
 
 > **全統合デフォルトブランチ（`mod/r9700-extreme`、Radiance `v2.9.0` ベース）**:
-> - 上記 4 系統のモデル最適化をすべて単一の Radiance `v2.9.0` ブランチへ統合済みです（Flash-Next は `v2.5.0` 比 `5/5` Greedy SHA-256 完全一致、DeepSeek-V4.1 は `10/10` 完全一致、NemoChonk は純粋 BF16 比 PPL 比 `0.9957` で劣化ゼロ）。
+> - 上記 5 系統のモデル最適化をすべて単一の Radiance `v2.9.0` ブランチへ統合済みです（Flash-Next は `v2.5.0` 比 `5/5` Greedy SHA-256 完全一致、DeepSeek-V4.1 は `10/10` 完全一致、NemoChonk は純粋 BF16 比 PPL 比 `0.9957` で劣化ゼロ）。
 > - 過去のスナップショットタグ：`v2.5-fn-freeze`（旧 `v2.5.0` Flash-Next ブランチ）、`v2.9-ds41-freeze`（DeepSeek-V4.1 Wave 6 時点）。
 
 **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)**（`v2.9.0`）をベースとしており、**Apache License 2.0**（[`LICENSE`](LICENSE), [`NOTICE`](NOTICE)）の下で配布されています。Radiance の一般的なドキュメントや他モデル・他 GPU 向け情報については、上流リポジトリまたは [`docs/`](docs/) を参照してください。
@@ -62,6 +62,29 @@
   - `256K`（`264,201` tok）: 区間 Prefill **`4,129.4 tok/s`**（Cold 平均 `4,969.4 tok/s`, TTFT `約 53.2 秒`）· Decode **`90.0 tok/s`**（受理率 `58.6%`）
   - `512K`（`529,268` tok）: 区間 Prefill **`2,637.3 tok/s`**（Cold 平均 `3,433.2 tok/s`, TTFT `約 154.2 秒`）· Decode **`58.9 tok/s`**（受理率 `59.4%`）
   - `1M`（`1,010,267` tok）: 区間 `[528K..1.01M]` Prefill **`1,481.5 tok/s`**（0→1M Cold 平均 **`2,114.5 tok/s`**, TTFT `約 477.8 秒`）· Decode **`27.7 tok/s`**（受理率 `51.4%`）
+
+### Meta Muse Glimmer 1.5 30B Uncensored + 公式 DFlash-2（2× R9700, TP=2, 100% VRAM 常駐, CalibFull GPTQ + 15ノード木検証）
+
+2× Radeon AI PRO R9700（計 `64 GiB` VRAM、ホストオフロード `0 B`、`tp=2`、`tp-wire=exact`、非量子化 `bf16` KV キャッシュ：GQA `32:2` ＋ `39/52` 層 SWA-2048 により 2 GPU 合計わずか `13 KiB/token`、128K で `1.63 GiB`・256K で `3.25 GiB`） · `meta-models/Muse-Glimmer-1.5-30B` ＋ 公式 5 層ブロック拡散ドラフター `meta-models/Muse-Glimmer-1.5-30B-assistant`（`DFlash-2`、15ノード最良優先投機ツリー） ＋ 実行時直交拒否方向射影 `alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction`（重み無改変・拒否率 `0%`、層間 `ar_rmsnorm_had_quant_i8g` 内へ完全融合） · [`data/recipes/museglimmer-1.5-30b-iq8r-v4-df2.recipe`](data/recipes/museglimmer-1.5-30b-iq8r-v4-df2.recipe)（`33.00 GiB`）& [`data/recipes/museglimmer-1.5-30b-iq4r-v4-df2.recipe`](data/recipes/museglimmer-1.5-30b-iq4r-v4-df2.recipe)（`21.13 GiB`）。
+
+#### 公式 BetterBench 単一ストリーム（`B=1`）実測（`v26.12.2.2`, `corpus v1.0`, コールド nonce, `T=0.7, top_p=0.95, top_k=20`, `reasoning-effort: low`）
+
+| ワークロード / カテゴリ（`B=1`, `T=0.7`） | `IQ8R-V4-DF2`（`group=128` CalibFull GPTQ, `33.00 GiB`） | `IQ4R-V4-DF2`（MAD-Trellis CalibFull GPTQ, `21.13 GiB`） |
+|---|---:|---:|
+| **BetterBench 加重総合（`B=1` 単一ストリーム）** | **`214.9 tok/s`**（update p99 `28.6 ms`, TTFT p50 `103 ms`） | **`317.5 tok/s`**（update p99 `20.5 ms`, TTFT p50 `111 ms`） |
+| `file_edit` | **`283.8 tok/s`**（`7.49 tok/step`） | **`520.4 tok/s`**（`9.23 tok/step`；`--diagnose` **`714 tok/s`**） |
+| `math` | **`308.6 tok/s`**（`8.59 tok/step`） | **`432.7 tok/s`**（`8.55 tok/step`） |
+| `json` | **`289.9 tok/s`**（`7.37 tok/step`） | **`428.0 tok/s`**（`7.85 tok/step`；`--diagnose` **`648 tok/s`**） |
+| `summarization` | **`249.5 tok/s`**（`medium` 時 `267.5`） | **`347.9 tok/s`**（`6.82 tok/step`） |
+| `code` | **`236.1 tok/s`**（`6.46 tok/step`） | **`337.9 tok/s`**（`6.48 tok/step`） |
+| `chat` | **`186.0 tok/s`**（`medium` 時 `238.9`） | **`214.5 tok/s`**（`4.24 tok/step`） |
+| `prose` / `reasoning` | **`137.1 / 133.5 tok/s`**（`--diagnose` ピーク **`561 tok/s`**） | **`190.6 / 182.3 tok/s`**（`--diagnose` `404 / 462 tok/s`） |
+| Cold Prefill `2K / 8K / 16K`（`--prefill` & `--diagnose`） | **`4,019.6 / 4,529.9 / 4,800.0 tok/s`**（2レーン `rs_ag` `15/15` 0-ULP 完全一致） | **`4,448.8 / 4,636.4 / 4,825.3 tok/s`**（6K HTTP `5,010.1`） |
+
+> **Muse Glimmer 1.5 & NemoChonk 長文脈向け無劣化 RDNA4 カーネル群**:
+> - **`GQA=16` 融合デコード & 15ノード投機ツリー検証**: `r4dchain` 対応の `attn_decode_ghq_h128_gqa16{,w}_bf16kv` および `attn_tree_decode_{,_ghq}_h128_gqa16{,w}_bf16kv` により、全 52 層（SWA `window=2048` 39 層 ＋ Full NoPE 13 層）で Split-KV 結合・`sigmoid(gate) * attn_out`・FWHT-128・INT8 量子化を単一カーネルへ融合（`481` AQL records/step、`IQ4R-V4-DF2` `19.4 ms/step`、`IQ8R-V4-DF2` `27.8 ms/step`）。
+> - **`int4` ベクトル化 ＋ `16 KiB` LDS 0-ULP 層間 All-Reduce + Dual-RMSNorm + `cvec` + FWHT-128（`ar_rmsnorm_had_quant_i8g`）**: ローカル `x` のレジスタ保持・Fine-grained P2P 受信の 128-bit `int4` 化・`16 KiB` LDS での post-norm／残差加算／rank-1 拒否方向射影／pre-norm／FWHT-128 INT8 量子化の一括処理により VRAM 往復を最小化（2 GPU セルフテスト `30/30 PASS`）。Prefill では後半 PCIe 転送量を半減する 2-shot INT8+Scale All-Gather（`ar_rs_sandwich_quant_ag_i8g_kernel`）および 2レーンピンポン `step_pipelined`（`15/15` トークン完全一致）を実装。
+> - **NemoChonk 階層型 QSA-DSA（`libr4d/r4d_mistral5.hip`）**: 16 キー単位の厳密上界（max-pool）粗選別＋厳密 top-2048 Lightning Indexer により、512K Decode Tree（`M=6`）を **`7.47 倍`**（`2.28 -> 0.305 ms/call`、不一致 `0/12,288`）、512K Prefill を **`2.12 倍`**高速化（実機単体テスト `29/29 PASS`）。
 
 ### DeepSeek-V4.1-Flash-1214（2× R9700, TP=2, 完全無劣化）
 
@@ -266,6 +289,24 @@ CALIB=/path/to/radgram2_dir ./build/bin/rad-convert \
 
 # 3. 起動（2× R9700 に 100% VRAM 常駐・64K BF16 コンテキスト。1M の場合は引数に configs/r9700-x2-nemochonk-1m-lossless.yaml を指定）
 NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.sh
+```
+
+### 2× R9700 での Meta Muse Glimmer 1.5 30B Uncensored（`IQ8R-V4-DF2` / `IQ4R-V4-DF2`）
+
+```bash
+# 1. 全幅 BF16 CalibFull ヘシアンを用いて IQ8R-V4-DF2（33.00 GiB）または IQ4R-V4-DF2（21.13 GiB）へ変換
+CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-bytes 1048576 \
+  /path/to/Muse-Glimmer-1.5-30B \
+  --draft-model /path/to/Muse-Glimmer-1.5-30B-assistant \
+  --tokenizer /path/to/Muse-Glimmer-1.5-30B/tokenizer.json \
+  --chat-template /path/to/Muse-Glimmer-1.5-30B/chat_template.jinja \
+  --recipe data/recipes/museglimmer-1.5-30b-iq8r-v4-df2.recipe \
+  --set quantization_config.quant_method=compressed-tensors \
+  -o /path/to/muse-glimmer-1.5-30b-iq8r-v4-df2.rad
+
+# 2. 起動（2x R9700 100% VRAM 常駐・262K BF16 KV・実行時直交拒否方向射影 ON）
+./start-muse-glimmer15.sh          # IQ8R-V4-DF2（デフォルト・8-bit 無劣化 GPTQ）
+./start-muse-glimmer15.sh --iq4r   # IQ4R-V4-DF2（単一ストリーム最高速・file_edit 520+ tok/s）
 ```
 
 ## ライセンスと謝辞

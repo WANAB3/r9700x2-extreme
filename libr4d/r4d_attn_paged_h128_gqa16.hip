@@ -13,7 +13,8 @@
 //
 // No head_dim 256 leg (R4D_ATTN_H256 0): nothing in scope is gqa 16 at 256. Page size 16.
 #define R4D_ATTN_GQA  16
-#define G8_MAX_DECODE_ROWS 128
+#define G8_MAX_DECODE_ROWS 256
+#define G8_TREE       1
 #define R4D_ATTN_H128 1
 #define R4D_ATTN_H256 0
 

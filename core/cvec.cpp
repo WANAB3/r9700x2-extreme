@@ -259,9 +259,25 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     /* The hint is optional in llama.cpp's generator, but when a file states one it must be this
      * model's architecture: a direction is a basis vector inferred from that architecture's
      * residual stream, and nothing else. */
+    auto arch_hint_matches = [](const std::string& h, const std::string& a) {
+        if (h == a) return true;
+        auto canon = [](std::string s) {
+            for (char& ch : s)
+                if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (s.size() > 3 && (s.compare(s.size() - 3, 3, "_ct") == 0 ||
+                                 s.compare(s.size() - 3, 3, "-ct") == 0))
+                s.resize(s.size() - 3);
+            std::string out;
+            out.reserve(s.size());
+            for (char ch : s)
+                if (ch != '-' && ch != '_') out.push_back(ch);
+            return out;
+        };
+        return canon(h) == canon(a);
+    };
     std::string hint;
     if (f.get_str("controlvector.model_hint", &hint) && !hint.empty() && !arch.empty() &&
-        hint != arch)
+        !arch_hint_matches(hint, arch))
         return fail("control vector " + path + ": the vector is for architecture '" + hint +
                     "', this container is '" + arch + "' -- a direction from another model's "
                     "residual basis would move hidden states along a meaningless axis");
@@ -1027,9 +1043,25 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
         return fail("control vector " + path + ": general.architecture is '" + a +
                     "', not 'controlvector' -- this is not a control vector");
 
+    auto arch_hint_matches = [](const std::string& h, const std::string& a) {
+        if (h == a) return true;
+        auto canon = [](std::string s) {
+            for (char& ch : s)
+                if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (s.size() > 3 && (s.compare(s.size() - 3, 3, "_ct") == 0 ||
+                                 s.compare(s.size() - 3, 3, "-ct") == 0))
+                s.resize(s.size() - 3);
+            std::string out;
+            out.reserve(s.size());
+            for (char ch : s)
+                if (ch != '-' && ch != '_') out.push_back(ch);
+            return out;
+        };
+        return canon(h) == canon(a);
+    };
     std::string hint;
     if (f.get_str("controlvector.model_hint", &hint) && !hint.empty() && !arch.empty() &&
-        hint != arch)
+        !arch_hint_matches(hint, arch))
         return fail("control vector " + path + ": the vector is for architecture '" + hint +
                     "', this container is '" + arch + "' -- a direction from another model's "
                     "residual basis would move hidden states along a meaningless axis");

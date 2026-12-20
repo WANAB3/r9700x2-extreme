@@ -243,14 +243,14 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
  * per lane (8 for n_expert <= 256, 16 up to kMaxExpert), storing {e, rs, re, nruns} in `s_sel`. */
 template <uint32_t NPT>
 __device__ __forceinline__ void moe_iqr_find_run(const int32_t* __restrict__ off,
-                                                 uint32_t n_expert, uint32_t live, uint32_t r0,
+                                                 uint32_t n_expert, uint32_t r0,
                                                  uint32_t rN, uint32_t jrun, uint32_t lane,
                                                  uint32_t* __restrict__ s_sel) {
     uint32_t cv[NPT + 1];
 #pragma unroll
     for (uint32_t k = 0; k <= NPT; ++k) {
         const uint32_t x = lane * NPT + k;
-        const uint32_t o = x < n_expert ? (uint32_t)off[x] : live;
+        const uint32_t o = (uint32_t)off[x < n_expert ? x : n_expert];
         cv[k] = o < r0 ? r0 : o > rN ? rN : o;
     }
     uint32_t pm = 0;
@@ -491,22 +491,20 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
         const uint32_t r0 = NS ? 0u : (run_blk / kRows) * kRows;
         const uint32_t jrun = NS ? run_blk : (run_blk % kRows);
         if (r0 >= T) return;
-        const uint32_t live = (uint32_t)off[n_expert];
         const uint32_t rN = NS ? T : (r0 + kRows < T ? r0 + kRows : T);
-        if (live <= r0) {
-            if (jrun == 0u) zero_rows(r0, rN);
-            return;
-        }
         if (jrun >= rN - r0) return;
         if (wave == 0u) {
             if (n_expert <= 256u)
-                moe_iqr_find_run<8u>(off, n_expert, live, r0, rN, jrun, lane, s_sel);
+                moe_iqr_find_run<8u>(off, n_expert, r0, rN, jrun, lane, s_sel);
             else
-                moe_iqr_find_run<kMaxExpert / kWave>(off, n_expert, live, r0, rN, jrun, lane, s_sel);
+                moe_iqr_find_run<kMaxExpert / kWave>(off, n_expert, r0, rN, jrun, lane, s_sel);
         }
         lds_barrier();
         /* The tile's dropped slots, by one of its blocks. */
-        if (jrun == 0u && live < rN) zero_rows(live, rN);
+        if (jrun == 0u) {
+            const uint32_t live = (uint32_t)off[n_expert];
+            if (live < rN) zero_rows(r0 > live ? r0 : live, rN);
+        }
         if (jrun >= s_sel[3]) return;
         e = s_sel[0];
         rs = s_sel[1];
@@ -1283,7 +1281,7 @@ constexpr uint32_t kPackTiles = 8;
 /* The mean routed rows an expert from which a pass takes the packed map: 32, half a run-map entry
  * (16384 rows at 512 experts, a pass of 1639 tokens at top 10). A constant, so recorded and live
  * passes take the same kernels. */
-constexpr long long kPackMinRowsPerExpert = 32;
+constexpr long long kPackMinRowsPerExpert = 64;
 /* The map's token tiles, pinnable for tests: 0 the rule, 4 the run map, 8 the packed map wherever
  * the form has it. r4d_selftest compares them byte for byte. */
 static std::atomic<int> g_moe_iqr_map_tiles{0};
@@ -1407,7 +1405,7 @@ int launch_form(const Launch& g, RadStream stream) {
             }
         }
     }
-    else if (wide_k && rtb2)       R4D_MOEIQR_GO(4u, 2u, false, 1u, 1u);
+    else if (wide_k && rtb2 && g.T >= kOneWaveMinRows) R4D_MOEIQR_GO(4u, 2u, false, 1u, 1u);
     else if (wide_k)               R4D_MOEIQR_GO(4u, 1u, false, 1u, 1u);
     else if (!two)                 R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
@@ -1581,7 +1579,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         const bool split_on = split && split->data && split->dtype == RAD_I32;
         const long long capp = split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert);
         g.packed = pack_map_form(fm.bits, fm.L) &&
-                   (split_on || (pin ? pin == kPackTiles : T >= kPackMinRowsPerExpert * n_expert)) &&
+                   (split_on || (pin ? pin == kPackTiles : (T >= kPackMinRowsPerExpert * n_expert && g.nkb >= 8u))) &&
                    (unsigned long long)M * (unsigned long long)a_ld + (unsigned long long)K <
                        (1ull << 32) &&
                    (unsigned long long)Ms * (unsigned long long)as_ld < (1ull << 32) &&

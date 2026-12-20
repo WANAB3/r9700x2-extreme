@@ -1657,6 +1657,9 @@ extern "C" int RAD_SHAPES_FN(shape_ar_rmsnorm_had_quant_i8g)(const RadParam* p, 
         opd((uint32_t)RAD_I8, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
         opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I32,  M),
     };
     RAD_SHAPE_PICK(l);
 }

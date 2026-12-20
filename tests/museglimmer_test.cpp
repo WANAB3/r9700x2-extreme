@@ -1456,7 +1456,7 @@ TEST(museglimmer_ct_serves_an_iq4r_v4_trunk) {
             CHECK_EQ(m.rot_group, 128);
             CHECK(m.a_h.q8_fed);
             CHECK(m.a_ffn.q8_fed);
-            CHECK(!m.a_attn.q8_fed);
+            CHECK(m.a_attn.q8_fed);
             CHECK_EQ(count_op(b, "gemm_nt_q"), 56);
             CHECK_EQ(count_op(b, "gemm_nt"), 0);
             for (const RecOp& o : b.ops)
@@ -1468,10 +1468,14 @@ TEST(museglimmer_ct_serves_an_iq4r_v4_trunk) {
                 auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
                 auto v = step_checked(b, k.get(), rank, world);
                 const auto is = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
-                CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16);
-                CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
-                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 16 : 56);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 8 : 0);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_gated"), pass == 0 ? 8 : 0);
+                CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), world == 2 ? 8 : 16);
+                CHECK_EQ(count_issued(is, "ar_rmsnorm_had_quant_i8g"), world == 2 ? 8 : 0);
+                CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), pass == 0 ? 0 : 8);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 8);
+                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
             }
         }
 }
@@ -1494,7 +1498,7 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
             CHECK(m.iq8r);
             CHECK(m.a_h.q8_fed);
             CHECK(m.a_ffn.q8_fed);
-            CHECK(!m.a_attn.q8_fed);
+            CHECK(m.a_attn.q8_fed);
 
             const int64_t E = 256, Q = 512 / world, KV = 32 / world, F = 512 / world;
             const rad_buf hq = (rad_buf)b_h(b, "h.q8"), hs = (rad_buf)b_h(b, "h.s8");
@@ -1517,15 +1521,17 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                     CHECK_EQ(pint(&o, "group"), 256);
                 }
 
-            /* The producers: two rotating norms, one gated quantiser and o_proj's quantiser a
-             * layer, each at group 256 over its row's width. */
+            /* The producers: two rotating norms (pre-FFN folding residual add), one gated
+             * quantiser and o_proj's fused sigmoid-gate quantiser a layer, each at group 256. */
             CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 16);
-            CHECK_EQ(count_op(b, "ar_rmsnorm_had_quant_i8g"), 0);
+            CHECK_EQ(count_op(b, "ar_rmsnorm_had_quant_i8g"), world == 2 ? 8 : 0);
             CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 8);
-            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 8);
+            CHECK_EQ(count_op(b, "gemm_nt_q_gated"), 8);
+            CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 8);
+            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
             for (const char* op : { "quant_act_i8g", "quant_act_i8", "quant_act_fp8",
                                     "rmsnorm_quant_fp8", "gated_quant_fp8", "silu_mul", "cast",
-                                    "gemm_nt_q_gated" })
+                                    "sigmoid", "mul" })
                 CHECK_EQ(count_op(b, op), 0);
             const int64_t w_attn_norm = w_h(b, "blk.0.attn_norm.weight");
             const int64_t w_ffn_norm = w_h(b, "blk.0.ffn_norm.weight");
@@ -1536,12 +1542,21 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                     CHECK_EQ(pint(&o, "group"), 256);
                     CHECK(near(pflt(&o, "wadd"), 1.0, 1e-12));
                     CHECK(near(pflt(&o, "eps"), 1e-5, 1e-9));
-                    REQUIRE_EQ(o.reads.size(), (size_t)1);          /* the stream, no residual */
-                    CHECK_EQ(o.reads[0], (rad_buf)b_h(b, "x"));
-                    REQUIRE_EQ(o.writes.size(), (size_t)3);
-                    CHECK_EQ(o.writes[0], hq);
-                    CHECK_EQ(o.writes[1], hs);
-                    CHECK_EQ(o.writes[2], (rad_buf)b_h(b, "h"));
+                    if ((norms & 1) == 0) {
+                        REQUIRE_EQ(o.reads.size(), (size_t)1);      /* attention pre-norm: stream */
+                        CHECK_EQ(o.reads[0], (rad_buf)b_h(b, "x"));
+                        REQUIRE_EQ(o.writes.size(), (size_t)2);     /* codes only */
+                        CHECK_EQ(o.writes[0], hq);
+                        CHECK_EQ(o.writes[1], hs);
+                    } else {
+                        REQUIRE_EQ(o.reads.size(), (size_t)2);      /* FFN pre-norm: delta + stream */
+                        CHECK_EQ(o.reads[0], (rad_buf)b_h(b, "h"));
+                        CHECK_EQ(o.reads[1], (rad_buf)b_h(b, "x"));
+                        REQUIRE_EQ(o.writes.size(), (size_t)3);     /* codes + updated stream */
+                        CHECK_EQ(o.writes[0], hq);
+                        CHECK_EQ(o.writes[1], hs);
+                        CHECK_EQ(o.writes[2], (rad_buf)b_h(b, "x"));
+                    }
                     if (norms == 0) CHECK_EQ((int64_t)o.w[0], w_attn_norm);
                     if (norms == 1) CHECK_EQ((int64_t)o.w[0], w_ffn_norm);
                     ++norms;
@@ -1555,12 +1570,15 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                     CHECK_EQ(o.writes[0], fq);
                     CHECK_EQ(o.writes[1], fs);
                 }
-                if (o.op == "had_quant_act_i8g") {
+                if (o.op == "gate_had_quant_i8g") {
                     CHECK_EQ(pint(&o, "n"), Q);
                     CHECK_EQ(pint(&o, "group"), 256);
+                    CHECK_EQ(pstr(&o, "act"), std::string("sigmoid"));
+                    CHECK(in(o.reads, (rad_buf)b_h(b, "attn_gate")));
                     CHECK(in(o.reads, (rad_buf)b_h(b, "attn_out")));
-                    CHECK(in(o.writes, aq));
-                    CHECK(in(o.writes, as));
+                    REQUIRE_EQ(o.writes.size(), (size_t)2);         /* codes only */
+                    CHECK_EQ(o.writes[0], aq);
+                    CHECK_EQ(o.writes[1], as);
                 }
             }
             CHECK_EQ(norms, 16);
@@ -1604,11 +1622,22 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                 auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
                 auto v = step_checked(b, k.get(), rank, world);
                 const std::vector<std::string> is = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16);
-                CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
-                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
-                CHECK_EQ(count_issued(is, "all_reduce"), world > 1 ? 1 + 16 : 0);
+                CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), world == 2 ? 8 : 16);
+                CHECK_EQ(count_issued(is, "ar_rmsnorm_had_quant_i8g"), world == 2 ? 8 : 0);
+                CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), pass == 0 ? 0 : 8);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 8);
+                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 16 : 56);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 8 : 0);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_gated"), pass == 0 ? 8 : 0);
+                if (world == 2) CHECK_EQ(count_issued(is, "add"), 0);
+                CHECK_EQ(count_issued(is, "all_reduce") + count_issued(is, "ar_rmsnorm") +
+                         count_issued(is, "ar_rmsnorm_had_quant_i8g"),
+                         world > 1 ? 1 + 16 : 0);
+                if (world == 2 && pass == 0) {
+                    CHECK_EQ(count_issued(is, "ar_rmsnorm"), 8);
+                    CHECK_EQ(count_issued(is, "ar_rmsnorm_had_quant_i8g"), 8);
+                }
             }
         }
 }
@@ -1620,7 +1649,7 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
 TEST(museglimmer_ct_iq8r_quantises_its_inputs_without_the_rotating_producers) {
     for (int world : { 1, 2 }) {
         RadBuilder b;
-        b.undeclared = { "rmsnorm_had_quant_i8g", "gated_had_quant_i8g" };
+        b.undeclared = { "rmsnorm_had_quant_i8g", "gated_had_quant_i8g", "gate_had_quant_i8g" };
         b.encs = muse_iq8r_encs();
         RadBuildCtx ctx = muse_ctx(world - 1, world);
         REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iq8r().meta(), &ctx), RAD_OK);
@@ -1852,8 +1881,11 @@ TEST(muse_dflash2_serves_a_rotated_iqr_drafter) {
     CHECK_EQ(count_issued(issued_ops(b, *v[2]), "had_quant_act_i8g") +
              count_issued(issued_ops(b, *v[2]), "rmsnorm_had_quant_i8g") +
              count_issued(issued_ops(b, *v[2]), "dflash_conv_had_quant_i8g"), 6);
-    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gated_had_quant_i8g"), 2);
-    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q"), 12);
+    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gated_had_quant_i8g"), 0);
+    CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q_multi"), 2);
+    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q"), 4);
+    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q_multi"), 2);
+    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q_gated"), 2);
 
     /* Exercise the same rotated drafter next to the actual compressed-tensors trunk path. */
     RadBuilder ct;
@@ -1867,8 +1899,13 @@ TEST(muse_dflash2_serves_a_rotated_iqr_drafter) {
     CHECK_EQ(cm.df2.cfg.act_g8, 128);
     auto cv = run_draft_step(ct, 1, 0, 1);
     for (const auto& pass : cv) CHECK(pass->step_fail.empty());
-    CHECK_EQ(count_issued(issued_ops(ct, *cv[0]), "gemm_nt_q"), 56);
-    CHECK_EQ(count_issued(issued_ops(ct, *cv[2]), "gemm_nt_q"), 12);
+    CHECK_EQ(count_issued(issued_ops(ct, *cv[0]), "gemm_nt_q"), 16);
+    CHECK_EQ(count_issued(issued_ops(ct, *cv[0]), "gemm_nt_q_multi"), 8);
+    CHECK_EQ(count_issued(issued_ops(ct, *cv[0]), "gemm_nt_q_gated"), 8);
+    CHECK_EQ(count_issued(issued_ops(ct, *cv[1]), "gemm_nt_q_multi"), 2);
+    CHECK_EQ(count_issued(issued_ops(ct, *cv[2]), "gemm_nt_q"), 4);
+    CHECK_EQ(count_issued(issued_ops(ct, *cv[2]), "gemm_nt_q_multi"), 2);
+    CHECK_EQ(count_issued(issued_ops(ct, *cv[2]), "gemm_nt_q_gated"), 2);
 }
 
 /* A drafter converted to block fp8 attention and MXFP4 MLPs (the grid of the NVFP4 release's
@@ -1935,6 +1972,110 @@ TEST(the_muse_dflash_drafter_reads_its_own_yarn_keys) {
         const RecOp* tr = find_op(b, "rope", 0);
         REQUIRE(tr != nullptr);
         CHECK_EQ(pflt(tr, "yarn_factor"), -12345.0);   /* absent: the trunk is unscaled */
+    }
+}
+
+TEST(museglimmer_steers_control_vector_before_drafter_taps) {
+    MetaKV mk = muse_draft_meta();
+    RadArchProbe pb{};
+    REQUIRE_EQ(museglimmer::probe(mk.meta(), &pb), RAD_OK);
+    CHECK_EQ(pb.control_vector_ok, 1);
+
+    std::vector<float> dirs(8 * 128, 0.0f);
+    std::vector<float> scales(8, 0.0f);
+    for (int l = 1; l < 8; ++l) {
+        dirs[(size_t)(l * 128)] = 1.0f;
+        scales[(size_t)l] = 1.0f;
+    }
+    RadControlVector cv{};
+    cv.dir = dirs.data();
+    cv.scales = scales.data();
+    cv.n_layers = 8;
+    cv.n_embd = 128;
+    cv.mode = RAD_CVEC_MODE_PROJECT;
+
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(world - 1, world, 3);
+        ctx.cvec = &cv;
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "hc_project"), 7);   /* layers 1..7; layer 0 stays unsteered */
+
+        auto k = kit(b, { 1, 1 }, {});
+        k->b.control_vector = 1;
+        auto v = step_checked(b, k.get(), world - 1, world);
+        const std::vector<std::string> is = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(is, "hc_project"), 7);
+    }
+}
+
+TEST(museglimmer_ct_fuses_interlayer_ar_cvec_and_pipelines_prefill_on_iq8r_v4) {
+    MetaKV mk = muse_dflash2_meta();
+    RadModelMeta mm = *mk.meta();
+    mm.n_embd = 512;
+    mm.n_head = 32;
+    mm.n_head_kv = 2;   /* per rank at TP=2: 16 query heads / 1 KV head -> GQA 16, head_dim 128 */
+    mm.head_dim = 128;
+    mm.n_ff = 1024;
+    mk = MetaKV(mm);
+    set_layer_sched(mk);
+    mk.set("draft.hidden_size", "512")
+      .set("draft.num_attention_heads", "8")
+      .set("draft.num_key_value_heads", "4");
+
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+
+    std::vector<float> dirs(8 * 512, 0.0f);
+    std::vector<float> scales(8, 0.0f);
+    for (int l = 1; l < 8; ++l) {
+        dirs[(size_t)(l * 512)] = 1.0f;
+        scales[(size_t)l] = 1.0f;
+    }
+    RadControlVector cv{};
+    cv.dir = dirs.data();
+    cv.scales = scales.data();
+    cv.n_layers = 8;
+    cv.n_embd = 512;
+    cv.mode = RAD_CVEC_MODE_PROJECT;
+
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        b.encs = muse_dflash2_iqr_encs(false);
+        const auto trunk_i8h = muse_linears(i8h);
+        b.encs.insert(b.encs.end(), trunk_i8h.begin(), trunk_i8h.end());
+        RadBuildCtx ctx = spec_ctx(rank, 2, 3);
+        ctx.max_tok = 2048;
+        ctx.cvec = &cv;
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+        CHECK(m.iq8r_v4);
+        CHECK(m.pipe_on);
+        CHECK_EQ(m.rot_group, 128);
+
+        /* Decode step (4 tokens, cvec on): layers 0..6 fuse end-of-layer AR + post-norm + add +
+         * cvec + next layer's pre-norm+FWHT+quant, so rmsnorm_had_quant_i8g runs once (layer 0),
+         * ar_rmsnorm_had_quant_i8g runs 8 (mid) + 7 (interlayer) = 15 times, hc_project runs once
+         * (layer 7), and attn_paged_gate_had_quant runs on all 8 layers (0 gate_had_quant_i8g). */
+        auto dec = kit(b, { 1, 1, 1, 1 }, {});
+        dec->b.control_vector = 1;
+        auto vd = step_checked(b, dec.get(), rank, 2);
+        const auto isd = issued_ops(b, *vd[0]);
+        CHECK_EQ(count_issued(isd, "attn_paged_gate_had_quant"), 8);
+        CHECK_EQ(count_issued(isd, "gate_had_quant_i8g"), 0);
+        CHECK_EQ(count_issued(isd, "rmsnorm_had_quant_i8g"), 1);
+        CHECK_EQ(count_issued(isd, "ar_rmsnorm_had_quant_i8g"), 15);
+        CHECK_EQ(count_issued(isd, "hc_project"), 1);
+
+        /* 2048-row single-sequence prefill step: runs 2-lane pipelined with 2 pieces per block! */
+        auto pf = kit(b, {}, { 2048 });
+        pf->b.control_vector = 1;
+        for (int i = 0; i < pf->b.n_kv_groups; ++i)
+            const_cast<RadKVGroupBatch*>(pf->b.kv)[i].seqused_h = pf->b.kv[i].seqused;
+        auto vp = step_checked(b, pf.get(), rank, 2);
+        const auto isp = issued_ops(b, *vp[0]);
+        CHECK(!vp[0]->joins.empty());
+        CHECK_EQ(count_issued(isp, "ar_rmsnorm_had_quant_i8g"), 30); /* (8 mid + 7 end) x 2 pieces */
     }
 }
 

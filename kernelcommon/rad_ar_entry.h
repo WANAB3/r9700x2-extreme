@@ -1901,7 +1901,7 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_ti8)(const RadArgs* a, RadStream s
 
 /* ------------------------------------------------------------------ the fused all-reduce + norm */
 
-enum { AL_X = 0, AL_RESID, AL_W, AL_Q, AL_SCALE, AL_OUTBF16, AL_WPOST };
+enum { AL_X = 0, AL_RESID, AL_W, AL_Q, AL_SCALE, AL_OUTBF16, AL_WPOST, AL_CVEC_V, AL_CVEC_ON };
 
 extern "C" int RAD_AR_FN(rad_ar_ln_had_quant_i8)(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
@@ -2015,12 +2015,30 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     /* ar_rmsnorm_quant_fp8's optional post-norm (Gemma 3's sandwich); ar_ln_had_quant_i8 has no
      * seventh operand, and this function serves only the fp8 op and its rotated int8 twin. */
     const RadTensor* wpo = RAD_AR_FN(opt)(a, AL_WPOST);
+#if RAD_AR_EXTENDED
+    const RadTensor* cv_v  = hi8 ? RAD_AR_FN(opt)(a, AL_CVEC_V)  : nullptr;
+    const RadTensor* cv_on = hi8 ? RAD_AR_FN(opt)(a, AL_CVEC_ON) : nullptr;
+#endif
     if (!x || !w || !q || !sc) return RAD_E_INVAL;
     if (hi8 && q->dtype != RAD_I8) return RAD_E_DTYPE;
+#if !RAD_AR_EXTENDED
     if (hi8 && wpo) return RAD_E_UNSUPPORTED;
+#else
+    if (hi8 && wpo && RAD_AR_FN(geti_or)(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+#endif
     if (!RAD_AR_FN(contig)(w)) return RAD_E_STRIDE;
     if (wpo && (!rs || !RAD_AR_FN(contig)(wpo) || RAD_AR_FN(numel)(wpo) != RAD_AR_FN(numel)(w) || wpo->dtype != w->dtype))
         return RAD_E_SHAPE;
+#if RAD_AR_EXTENDED
+    if ((cv_v != nullptr) != (cv_on != nullptr)) return RAD_E_INVAL;
+    if (cv_v) {
+        if (!hi8 || !wpo || !rs || RAD_AR_FN(geti_or)(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+        if (cv_v->dtype != RAD_F32 || cv_on->dtype != RAD_I32) return RAD_E_DTYPE;
+        if (!RAD_AR_FN(contig)(cv_v) || !RAD_AR_FN(contig)(cv_on)) return RAD_E_STRIDE;
+        if (RAD_AR_FN(numel)(cv_v) < RAD_AR_FN(numel)(w) || RAD_AR_FN(numel)(cv_on) != x->shape[0])
+            return RAD_E_SHAPE;
+    }
+#endif
 
     /* Rank 2 everywhere, as in rmsnorm_quant_fp8: a norm has a gain per channel, so flattening
      * everything after dim 0 into the row would put one gain across several heads. */
@@ -2076,7 +2094,11 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     RAD_AR_CFG_T cfgv;
     RAD_AR_FN(cfg_ar)(a, &cfgv);
     const int nthreads = 0;
-    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
+    static const int kDecodeNb = []() {
+        const char* e = std::getenv("RADIANCE_ARQ_DECODE_NB");
+        return e ? std::atoi(e) : 0;
+    }();
+    int nblocks = (M <= 64 && kDecodeNb > 0) ? kDecodeNb : (cfgv.nblocks > 0 ? cfgv.nblocks : (int)M);
     if (nblocks > (int)M) nblocks = (int)M;
     constexpr int kNbCap = 256;
     if (nblocks > kNbCap) nblocks = kNbCap;
@@ -2103,6 +2125,30 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
         int nbw = nblocks;
         if (nbw > (int)mm) nbw = (int)mm;
         const int e = hi8
+#if RAD_AR_EXTENDED
+            ? RAD_AR_FN(ar_rmsnorm_had_quant_i8g_ex)(
+                  in->peer_scratch[0], in->my_scratch,
+                  in->peer_flags[0], in->my_flags, in->my_seq,
+                  in->slot16,
+                  RAD_AR_FN(addr)(x) + r0 * K * rad_dtype_bytes(x->dtype, 1),
+                  rs ? RAD_AR_FN(addr)(rs) + r0 * rp * rad_dtype_bytes(rs->dtype, 1) : 0L,
+                  RAD_AR_FN(addr)(w),
+                  ob ? RAD_AR_FN(addr)(ob) + r0 * yp * rad_dtype_bytes(ob->dtype, 1) : 0L,
+                  RAD_AR_FN(addr)(q) + r0 * qp, RAD_AR_FN(addr)(sc) + r0 * sp * 4, (int)mm, (int)K,
+                  eps, wadd, w_f32, (int)rp, (int)yp, (int)qp, (int)sp,
+                  (long)(uintptr_t)s, nbw, nthreads, cfgv.drain, cfgv.acq, wire,
+                  in->locpack, in->slot_bytes / 2, in->my_stage, (int)grp,
+                  RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0,
+                  wpo ? RAD_AR_FN(addr)(wpo) : 0L,
+                  (float)RAD_AR_FN(getf)(a, "post_eps", eps),
+                  in->rank,
+                  (r0 == 0 && mm == M) ? (int)RAD_AR_FN(geti_or)(a, "rs_ag", 0) : 0,
+                  (int)RAD_AR_FN(geti_or)(a, "overlap", 0),
+                  cv_v ? RAD_AR_FN(addr)(cv_v) : 0L,
+                  cv_v ? (long)RAD_AR_FN(numel)(cv_v) : 0L,
+                  cv_on ? RAD_AR_FN(addr)(cv_on) + r0 * 4 : 0L,
+                  (float)RAD_AR_FN(getf)(a, "cvec_scale", cv_v ? 1.0 : 0.0))
+#else
             ? RAD_AR_FN(ar_rmsnorm_had_quant_i8g)(
                   in->peer_scratch[0], in->my_scratch,
                   in->peer_flags[0], in->my_flags, in->my_seq,
@@ -2114,10 +2160,6 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
                   RAD_AR_FN(addr)(q) + r0 * qp, RAD_AR_FN(addr)(sc) + r0 * sp * 4, (int)mm, (int)K,
                   eps, wadd, w_f32, (int)rp, (int)yp, (int)qp, (int)sp,
                   (long)(uintptr_t)s, nbw, nthreads, cfgv.drain, cfgv.acq, wire,
-#if RAD_AR_EXTENDED
-                  in->locpack, in->slot_bytes / 2, in->my_stage, (int)grp,
-                  RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0)
-#else
                   in->locpack, in->slot_bytes / 2, (int)grp)
 #endif
             : RAD_AR_FN(ar_rmsnorm_quant_fp8)(
@@ -2191,12 +2233,14 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm)(const RadArgs* a, RadStream s) {
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
 
+    const long long post_add = RAD_AR_FN(geti_or)(a, "post_add", 0);
+    if (post_add != 0 && !rs) return RAD_E_INVAL;
     const int e = RAD_AR_FN(ar_rmsnorm_bf16)(
         in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
         in->slot16, RAD_AR_FN(addr)(x), rs ? RAD_AR_FN(addr)(rs) : 0, RAD_AR_FN(addr)(w), RAD_AR_FN(addr)(y), (int)M, (int)K,
         (float)RAD_AR_FN(getf)(a, "eps", 1e-6), (float)RAD_AR_FN(getf)(a, "wadd", 0.0), w->dtype == RAD_F32,
         (int)rp, (int)yp, (long)(uintptr_t)s, nblocks, 0, cfgv.drain, cfgv.acq, in->my_stage,
-        RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0);
+        RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0, post_add != 0 ? 1 : 0);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 #endif
 }

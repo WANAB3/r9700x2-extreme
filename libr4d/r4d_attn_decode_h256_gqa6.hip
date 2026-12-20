@@ -1405,13 +1405,14 @@ static inline long r4d_decode_scratch(const R4DArgs* a, int splits, int opt) {
 // LDS-tree form; both give identical bytes. Tile 16, paged block 16, at most 64 query rows, and
 // the full-attention legs' merge constants (two rows a block, the wave form from 256 rows).
 // Returns 0, a negative code for a shape it does not serve, or -100 - hipError_t.
-template <int HEAD_DIM, int GQA, int OPT, int KVP>
-static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
+template <int HEAD_DIM, int GQA, int OPT, int KVP, int MAX_ROWS = 64>
+static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s,
+                                 const R4DGateQuant* gq = nullptr) {
     constexpr int TILE = 16, BS = 16, JPB = 2, VECMIN = 256, PF16 = (OPT & O_PF16) ? 1 : 0;
     if (a->head_dim != HEAD_DIM || a->block_size != BS) return -1;
     if (a->q_heads / a->kv_heads != GQA) return -2;
     const int rows = a->q_len * GQA;
-    if (rows > 64) return -4;
+    if (rows > MAX_ROWS) return -4;
     const int nw = (rows + 15) / 16;
     const int splits = r4d_decode_splits_win(a, TILE);
 #define R4D_WIN_LAUNCH(NW) do { if (a->chain)                                                  \
@@ -1424,13 +1425,45 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     if      (nw == 1) R4D_WIN_LAUNCH(1);
     else if (nw == 2) R4D_WIN_LAUNCH(2);
     else if (nw == 3) R4D_WIN_LAUNCH(3);
-    else              R4D_WIN_LAUNCH(4);
+    else if constexpr (MAX_ROWS > 64) {
+        if      (nw == 4)  R4D_WIN_LAUNCH(4);
+        else if (nw <= 8)  R4D_WIN_LAUNCH(8);
+        else if (nw <= 12) R4D_WIN_LAUNCH(12);
+        else               R4D_WIN_LAUNCH(16);
+    } else {
+        R4D_WIN_LAUNCH(4);
+    }
 #undef R4D_WIN_LAUNCH
     hipError_t e = hipGetLastError();
     if (e != hipSuccess) return -100 - (int)e;
 
     const int jobs3 = r4d_q_total(*a) * a->q_heads;
-    if (splits <= 64 && jobs3 >= VECMIN && a->chain)
+    if (gq) {
+        const bool i8 = gq->i8 != 0, rot = gq->rot != 0;
+        if (splits <= 64) {
+            const dim3 b_vec((jobs3 + JPB - 1) / JPB), t_vec(32 * JPB);
+            if (a->chain) {
+                if (rot)      hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec_gq<HEAD_DIM, 4, PF16, JPB, 1, 3>), b_vec, t_vec, 0, s, *a, splits, TILE, *gq);
+                else if (i8)  hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec_gq<HEAD_DIM, 4, PF16, JPB, 1, 2>), b_vec, t_vec, 0, s, *a, splits, TILE, *gq);
+                else          hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec_gq<HEAD_DIM, 4, PF16, JPB, 1, 1>), b_vec, t_vec, 0, s, *a, splits, TILE, *gq);
+            } else {
+                if (rot)      hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, 1, 3>), b_vec, t_vec, 0, s, *a, splits, TILE, *gq);
+                else if (i8)  hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, 1, 2>), b_vec, t_vec, 0, s, *a, splits, TILE, *gq);
+                else          hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, 1, 1>), b_vec, t_vec, 0, s, *a, splits, TILE, *gq);
+            }
+        } else {
+            const size_t sh = splits * sizeof(float);
+            if (a->chain) {
+                if (rot)      hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_gq<HEAD_DIM, 4, PF16, 1, 3>), dim3(jobs3), dim3(HEAD_DIM), sh, s, *a, splits, TILE, *gq);
+                else if (i8)  hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_gq<HEAD_DIM, 4, PF16, 1, 2>), dim3(jobs3), dim3(HEAD_DIM), sh, s, *a, splits, TILE, *gq);
+                else          hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_gq<HEAD_DIM, 4, PF16, 1, 1>), dim3(jobs3), dim3(HEAD_DIM), sh, s, *a, splits, TILE, *gq);
+            } else {
+                if (rot)      hipLaunchKernelGGL((r4d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, 1, 3>), dim3(jobs3), dim3(HEAD_DIM), sh, s, *a, splits, TILE, *gq);
+                else if (i8)  hipLaunchKernelGGL((r4d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, 1, 2>), dim3(jobs3), dim3(HEAD_DIM), sh, s, *a, splits, TILE, *gq);
+                else          hipLaunchKernelGGL((r4d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, 1, 1>), dim3(jobs3), dim3(HEAD_DIM), sh, s, *a, splits, TILE, *gq);
+            }
+        }
+    } else if (splits <= 64 && jobs3 >= VECMIN && a->chain)
         hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec<HEAD_DIM, 4, PF16, JPB, 1>),
                            dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE);
     else if (splits <= 64 && jobs3 >= VECMIN)

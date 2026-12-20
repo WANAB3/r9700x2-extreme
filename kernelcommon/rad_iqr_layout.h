@@ -1047,6 +1047,60 @@ int moe_params(const RadParam* p, int n_p, int operand, bool mod4, MoeParams* v)
                             : RAD_IQR_FN(rad_unrelayout_iqr)(v.p, v.n, v.operand, enc, sel, src,   \
                                                              src_bytes, pl, n);                    \
     }
+namespace {
+inline int iqr_multi_args(const RadParam* p, int n_p, int operand, std::vector<RadParam>* pp, int* opd) {
+    static const char* const kN[5] = { "N0", "N1", "N2", "N3", "N4" };
+    const int i = (operand - 6) / 2;
+    if (operand < 6 || i >= 5) return RAD_E_UNSUPPORTED;
+    long long Ni = 0;
+    for (int j = 0; j < n_p; ++j)
+        if (p[j].key && std::strcmp(p[j].key, kN[i]) == 0 && p[j].kind == RAD_P_INT) Ni = p[j].ival;
+    if (Ni <= 0) return RAD_E_SHAPE;
+    pp->assign(p, p + n_p);
+    bool set = false;
+    for (RadParam& q : *pp)
+        if (q.key && std::strcmp(q.key, "N") == 0) { q.kind = RAD_P_INT; q.ival = Ni; set = true; }
+    if (!set) {
+        RadParam q{};
+        q.key = "N";
+        q.kind = RAD_P_INT;
+        q.ival = Ni;
+        pp->push_back(q);
+    }
+    *opd = (operand - 6) % 2 ? 3 : 2;
+    return RAD_OK;
+}
+}  // namespace
+
+extern "C" int RAD_IQR_FN(rad_layout_iqr_multi)(const RadParam* p, int n_p, int operand,
+                                                const RadEncoding* enc, const int* sel,
+                                                const RadTensor* pl, int n, RadLayout* out) {
+    std::vector<RadParam> pp;
+    int opd = 0;
+    const int rc = iqr_multi_args(p, n_p, operand, &pp, &opd);
+    return rc != RAD_OK ? rc : RAD_IQR_FN(rad_layout_iqr)(pp.data(), (int)pp.size(), opd, enc, sel, pl, n, out);
+}
+
+extern "C" int RAD_IQR_FN(rad_relayout_iqr_multi)(const RadParam* p, int n_p, int operand,
+                                                  const RadEncoding* enc, const int* sel,
+                                                  const RadTensor* pl, int n, void* dst,
+                                                  int64_t dst_bytes) {
+    std::vector<RadParam> pp;
+    int opd = 0;
+    const int rc = iqr_multi_args(p, n_p, operand, &pp, &opd);
+    return rc != RAD_OK ? rc : RAD_IQR_FN(rad_relayout_iqr)(pp.data(), (int)pp.size(), opd, enc, sel, pl, n, dst, dst_bytes);
+}
+
+extern "C" int RAD_IQR_FN(rad_unrelayout_iqr_multi)(const RadParam* p, int n_p, int operand,
+                                                    const RadEncoding* enc, const int* sel,
+                                                    const void* src, int64_t src_bytes,
+                                                    const RadTensor* pl, int n) {
+    std::vector<RadParam> pp;
+    int opd = 0;
+    const int rc = iqr_multi_args(p, n_p, operand, &pp, &opd);
+    return rc != RAD_OK ? rc : RAD_IQR_FN(rad_unrelayout_iqr)(pp.data(), (int)pp.size(), opd, enc, sel, src, src_bytes, pl, n);
+}
+
 RAD_IQR_MOE_HOOKS(moe_iqr, false)
 RAD_IQR_MOE_HOOKS(moe_iqr_mod4, true)
 #undef RAD_IQR_MOE_HOOKS

@@ -169,6 +169,14 @@ int     r4d_rad_attn_decode_h128_gqa8w_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8w_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h128_gqa16w_i8  (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa16w_bf16 (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa16w_i8   (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16w_bf16  (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h128_gqa16w_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h128_gqa16_bf16 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_scratch(const RadArgs*);
 /* attn_paged_qrow on the split-KV decode kernel: the h256/gqa2 decode with q at its own pitch, and
  * head_dim 128 at gqa 8 as the gqa-4 kernel with two query groups a kv head (R4DArgs::kv_rep). */
 int     r4d_rad_attn_qrow_decode_h256_gqa2_i8   (const RadArgs*, RadStream);
@@ -577,6 +585,16 @@ int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int  r4d_ar_rmsnorm_had_quant_i8g_ex(long peer_scratch, long my_scratch, long peer_flags,
+                                     long my_flags, long seq_ctrs, long slot_stride16,
+                                     long x, long res, long w, long y, long q, long s,
+                                     int M, int n, float eps, float wadd, int w_f32,
+                                     int r_ld, int y_ld, int q_ld, int s_ld, long stream,
+                                     int nblocks, int nthreads, int drain, int acq,
+                                     int wire, long loc_pack, long loc_scale_off,
+                                     long stage, int group, int chain, long wp,
+                                     float post_eps, int rank, int rs_ag, int overlap,
+                                     long cvec_v, long cvec_v_len, long cvec_on, float cvec_scale);
 int  r4d_rad_ar_hc_write(const RadArgs*, RadStream);
 /* ar_hc_write at four ranks, exact wire only, on an instance of the wide family keyed by its own
  * M bound. */
@@ -686,6 +704,8 @@ int64_t r4d_rad_gemm_fp8a8_m16_scratch(const RadArgs*);
 int r4d_rad_gemm_fp8a8_tiled(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 /* `gemm_nt_q_multi`: up to five int8 linears at one M and K, one K-parallel launch. */
+int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs*);
+int r4d_rad_gemm_i8a8_gated(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_multi(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_i8(const RadArgs*, RadStream);
@@ -699,6 +719,7 @@ int r4d_rad_gemm_i8a8_row(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_rb8_tiled(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_rb32_tiled(const RadArgs*, RadStream);
 /* The IQR weights, decoded from their codes where they are read (r4d_gemm_iqr.hip). */
+int r4d_rad_gemm_iqr_multi(const RadArgs*, RadStream);
 int r4d_rad_gemm_iqr_m64(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_iqr_m64_scratch(const RadArgs*);
 int r4d_rad_gemm_iqr_gated(const RadArgs*, RadStream);
@@ -763,6 +784,9 @@ R4D_HOOKS(bf16x12)
  * table's hooks and gather (r4d_iqr_layout.cpp, r4d_iqr_embed.hip). */
 int r4d_rad_layout_embed_bf16(const RadParam*, int, int, const RadEncoding*, const int*,
                               const RadTensor*, int, RadLayout*);
+int r4d_rad_layout_iqr_multi(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int r4d_rad_relayout_iqr_multi(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int r4d_rad_unrelayout_iqr_multi(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 int r4d_rad_layout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*,
                              const RadTensor*, int, RadLayout*);
 int r4d_rad_relayout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*,

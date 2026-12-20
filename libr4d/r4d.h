@@ -138,6 +138,12 @@ int  r4d_attn_prefill_h128_gqa8w_bf16kv(const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h128_gqa8w_i8kv   (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h128_gqa8w_bf16kv (const R4DArgs* a, hipStream_t stream);
 long r4d_attn_decode_h128_gqa8w_scratch_bytes(const R4DArgs* a);
+int  r4d_attn_prefill_h128_gqa16w_i8kv  (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_prefill_h128_gqa16w_bf16kv(const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h128_gqa16w_i8kv   (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h128_gqa16w_bf16kv (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_ghq_h128_gqa16w_bf16kv(const R4DArgs* a, hipStream_t stream, const void* gq);
+long r4d_attn_decode_h128_gqa16w_scratch_bytes(const R4DArgs* a);
 // ...with q at R4DArgs::q_ld (attn_paged_qrow).
 int  r4d_attn_decode_h256_gqa2_qld_i8kv   (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h256_gqa2_qld_bf16kv (const R4DArgs* a, hipStream_t stream);
@@ -760,7 +766,8 @@ int  r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_
                                   int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                                   int nblocks, int nthreads, int drain, int acq, int wire,
                                   long loc_pack, long loc_scale_off, long stage = 0,
-                                  int group = 128, int chain = 0);
+                                  int group = 128, int chain = 0, long wp = 0,
+                                  float post_eps = 0.0f);
 // And with no quantiser (ar_rmsnorm): the reduction, the residual add and the norm into `y`
 // (required), bf16 only, the exact wire only, no post-norm. `chain`: the chained form at the decode
 // width (1024 threads), as r4d_ar_rmsnorm_had_quant_i8g's.
@@ -769,7 +776,7 @@ int  r4d_ar_rmsnorm_bf16(long peer_scratch, long my_scratch, long peer_flags, lo
                          long x, long res, long w, long y, int M, int n, float eps, float wadd,
                          int w_f32, int r_ld, int y_ld, long stream,
                          int nblocks, int nthreads, int drain, int acq, long stage = 0,
-                         int chain = 0);
+                         int chain = 0, int post_add = 0);
 
 // The same IPC with the sandwich-norm junction after it (r4d_rmsnorm_quant_i8.hip): post-norm of
 // the reduced `x` (`wp`), the residual add, the [1] scalar (`sc`), the norm (`w`) and the w4a8
