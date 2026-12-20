@@ -1003,7 +1003,7 @@ int Ctx::lane_init() {
     RAD_TRY(rad_dev_set(device_));
     static const int l1_hi = []() -> int {
         const char* e = std::getenv("RADIANCE_LANE1_HI_PRIO");
-        return (e && *e) ? std::atoi(e) : 0;
+        return (e && *e) ? std::atoi(e) : 1;
     }();
     RAD_TRY(rad_stream_create(&lane1_, l1_hi ? 1 : 0));
     own_lane1_ = true;

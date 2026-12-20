@@ -39,7 +39,7 @@ __device__ __forceinline__ void gen_dflash_tree_body(
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok_out, int* __restrict__ par_out, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride)
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, float step_decay)
 {
   const int s    = blockIdx.x;
   const int tid  = threadIdx.x;
@@ -117,7 +117,8 @@ __device__ __forceinline__ void gen_dflash_tree_body(
         int f = n_front;
         for (int c = 0; c < K && f < DTR_FRONT; ++c) {
           if (!(ssc[c] > -INFINITY)) continue;
-          f_lp[f]  = n_lp[n] + (ssc[c] - lse);
+          f_lp[f]  = step_decay > 0.0f ? (n_lp[n] + (ssc[c] - lse) - step_decay)
+                                       : (n_lp[n] + (ssc[c] - lse));
           f_tok[f] = cand[row * cand_ld + c];
           f_par[f] = (short)n;
           f_l[f]   = (short)l;
@@ -177,19 +178,19 @@ __global__ __launch_bounds__(DTR_THREADS) void gen_dflash_tree_kernel(
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok, int* __restrict__ par, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride) {
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, float step_decay) {
   gen_dflash_tree_body(cand, unary, hp, anchor, pred, succ, tok, par, steps, K, R, V, N, inv_temp,
-                       cand_ld, hp_ld, out_ld, anchor_stride);
+                       cand_ld, hp_ld, out_ld, anchor_stride, step_decay);
 }
 __global__ __launch_bounds__(DTR_THREADS) void r4dchain_dflash_tree(
     const int* __restrict__ cand, const float* __restrict__ unary,
     const gen_u16* __restrict__ hp, const int* __restrict__ anchor,
     const gen_u16* __restrict__ pred, const gen_u16* __restrict__ succ,
     int* __restrict__ tok, int* __restrict__ par, int steps, int K, int R, int V, int N,
-    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride) {
+    float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride, float step_decay) {
   gen_chain_wait();
   gen_dflash_tree_body(cand, unary, hp, anchor, pred, succ, tok, par, steps, K, R, V, N, inv_temp,
-                       cand_ld, hp_ld, out_ld, anchor_stride);
+                       cand_ld, hp_ld, out_ld, anchor_stride, step_decay);
   gen_chain_done();
 }
 
@@ -246,6 +247,12 @@ extern "C" int gen_rad_dflash_tree(const RadArgs* a, RadStream st) {
     if (astr < 1 || !gen_contig(anc)) return GEN_NO(RAD_E_SHAPE);
     if (gen_numel(anc) < (M - 1) * astr + 1) return GEN_NO(RAD_E_SHAPE);
 
+    static const float kStepDecay = []() {
+        const char* e = std::getenv("RADIANCE_DFLASH_TREE_DECAY");
+        if (!e || !*e) return 0.0f;
+        const float v = std::strtof(e, nullptr);
+        return (v >= 0.0f && v <= 4.0f) ? v : 0.0f;
+    }();
     const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     hipLaunchKernelGGL((ch ? r4dchain_dflash_tree : gen_dflash_tree_kernel), dim3((unsigned)M),
                        dim3(DTR_THREADS), 0, (hipStream_t)st,
@@ -253,6 +260,7 @@ extern "C" int gen_rad_dflash_tree(const RadArgs* a, RadStream st) {
                        has_hp ? (const gen_u16*)hp->data : nullptr, (const int*)anc->data,
                        (const gen_u16*)pr->data, (const gen_u16*)sc->data,
                        (int*)tok->data, (int*)par->data, (int)steps, (int)K, (int)R, (int)V, (int)N,
-                       (float)(1.0 / temp), (int)cand_ld, (int)hp_ld, (int)out_ld, (int)astr);
+                       (float)(1.0 / temp), (int)cand_ld, (int)hp_ld, (int)out_ld, (int)astr,
+                       kStepDecay);
     return GEN_RAW((int)hipGetLastError());
 }

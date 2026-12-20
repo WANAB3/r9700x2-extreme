@@ -109,7 +109,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint16_t* __restrict__ Sw, uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
     uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, const Pre& pre,
     const float* __restrict__ Rs = nullptr, const float* __restrict__ Cf = nullptr,
-    uint32_t w_ld = 0) {
+    uint32_t w_ld = 0, uint32_t bm_in = 0xFFFFFFFFu, uint32_t bn_in = 0) {
     static_assert(!ROWM || (RB == 0 && !ROWF && SB == kBlock),
                   "the container-form tile is the per-row int8 one");
     static_assert(!ROWF || RB == 0 || RB == 32,
@@ -135,7 +135,10 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     // sweep and the weight is read once per group. With kGroupM bands or fewer the plain order is
     // used and the division skipped.
     uint32_t bm = blockIdx.x, bn = blockIdx.y;
-    if (gridDim.x > kGroupM) {
+    if (bm_in != 0xFFFFFFFFu) {
+        bm = bm_in;
+        bn = bn_in;
+    } else if (gridDim.x > kGroupM) {
         const uint32_t per = kGroupM * gridDim.y;
         const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
         const uint32_t first = (lin / per) * kGroupM, r = lin % per;

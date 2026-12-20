@@ -3001,21 +3001,74 @@ const RadBatch* Scheduler::step(int* status) {
              * committed text alone, so the choice never reads a draw; the rows it verifies carry no
              * coupled state (Request::draft_suffix below), so each is the target's plain draw. */
             const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
-            if (cfg_.draft_suffix && can_spec) {
+            if (cfg_.draft_suffix && can_spec && s.suffix_cool <= 0) {
                 int32_t buf[RAD_SCHED_MAX_SPEC];
                 float exp_acc = 0.0f;
-                const int np = suffix_propose(s, buf, nullptr, &exp_acc);
+                int match_len = 0;
+                const int np = suffix_propose(s, buf, &match_len, &exp_acc);
                 const int smax = std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC);
                 const int use_n = std::min(np, smax);
                 const float min_exp = suffix_min_expect();
-                if ((use_n >= 4 && exp_acc >= min_exp) || (use_n >= 2 && s.n_draft <= 1)) {
-                    std::copy(buf, buf + use_n, s.draft);
-                    s.n_draft = use_n;
-                    s.draft_tree = false;
+                if ((use_n >= 4 && (exp_acc >= min_exp || match_len >= 8)) ||
+                    (use_n >= 2 && s.n_draft <= 1)) {
+                    const bool strong_chain = !tree_ || cfg_.draft_coupling || !s.draft_tree ||
+                                              s.n_draft <= 0 ||
+                                              (s.suffix_streak >= 1 && match_len >= 8 && use_n >= 10);
+                    if (strong_chain) {
+                        std::copy(buf, buf + use_n, s.draft);
+                        s.n_draft = use_n;
+                        s.draft_tree = false;
+                    } else {
+                        /* Hybrid Suffix x DFlash-2 Tree Graft: keep up to `suf_keep` suffix tokens
+                         * as the primary spine and graft DFlash-2's best-first neural branches into
+                         * the remaining tree slots, deduplicating any shared prefix nodes. */
+                        const int tree_cap = std::min(std::max((int)s.n_draft, smax),
+                                                      std::min(cfg_.n_spec, (int)RAD_SCHED_MAX_SPEC));
+                        const int suf_keep = (match_len >= 8)
+                                                 ? std::min(use_n, std::max(12, (tree_cap * 2) / 3))
+                                                 : std::min(use_n, std::max(6, tree_cap / 2));
+                        int32_t old_tok[RAD_SCHED_MAX_SPEC], old_par[RAD_SCHED_MAX_SPEC];
+                        const int old_n = std::min((int)s.n_draft, (int)RAD_SCHED_MAX_SPEC);
+                        std::copy(s.draft, s.draft + old_n, old_tok);
+                        std::copy(s.draft_par, s.draft_par + old_n, old_par);
+                        int mn = 0;
+                        for (int m = 0; m < suf_keep && mn < tree_cap; ++m) {
+                            s.draft[mn] = buf[m];
+                            s.draft_par[mn] = m;
+                            ++mn;
+                        }
+                        int32_t map_node[1 + RAD_SCHED_MAX_SPEC];
+                        for (int j = 0; j <= RAD_SCHED_MAX_SPEC; ++j) map_node[j] = -1;
+                        map_node[0] = 0;
+                        for (int j = 0; j < old_n; ++j) {
+                            const int op = old_par[j];
+                            if (op < 0 || op > j) continue;
+                            const int mp = map_node[op];
+                            if (mp < 0) continue;
+                            int found = -1;
+                            for (int c = 0; c < mn; ++c) {
+                                if (s.draft_par[c] == mp && s.draft[c] == old_tok[j]) {
+                                    found = c + 1;
+                                    break;
+                                }
+                            }
+                            if (found >= 0) {
+                                map_node[j + 1] = found;
+                            } else if (mn < tree_cap) {
+                                s.draft[mn] = old_tok[j];
+                                s.draft_par[mn] = mp;
+                                ++mn;
+                                map_node[j + 1] = mn;
+                            }
+                        }
+                        s.n_draft = mn;
+                        s.draft_tree = true;
+                    }
                     suffix = true;
-                    /* Lookahead: keep suffix_hot (skipping MTP rounds 2..9 behind this step) ONLY
-                     * if the verbatim run continues past this verify window (+4 tokens). */
-                    s.suffix_hot = (np >= smax + 4 && exp_acc >= min_exp + 2.0f);
+                    /* Lookahead: keep suffix_hot (skipping MTP rounds 2..9 or DFlash-2 query pass
+                     * behind this step) when the verbatim run extends past the window (or >= 12 on tree). */
+                    const int hot_need = tree_ ? std::min(smax, 12) : (smax + 4);
+                    s.suffix_hot = (np >= hot_need && (exp_acc >= min_exp + 2.0f || match_len >= 10));
                 } else {
                     s.suffix_hot = false;
                 }
@@ -3028,6 +3081,7 @@ const RadBatch* Scheduler::step(int* status) {
                 int match = -1;
                 s.n_draft = (int32_t)draft_ngram(s, lookup_adapt_ ? cap : draft_.step_window(),
                                                  &match);
+                if (s.n_draft > 0) s.draft_tree = false;
                 ngram = s.n_draft > 0;
                 /* The verify gate (lookup.h). Every proposal is offered, so a held one is still
                  * scored against the text; the --debug-draft-oracle harness (match < 0) is a
@@ -3055,6 +3109,7 @@ const RadBatch* Scheduler::step(int* status) {
                 if (k > 0 && match >= hybrid_match_) {
                     for (int j = 0; j < k; ++j) s.draft[j] = look[j];
                     s.n_draft = k;
+                    s.draft_tree = false;
                     ngram = true;
                     ++hybrid_lookup_;
                 } else {
@@ -3181,8 +3236,8 @@ const RadBatch* Scheduler::step(int* status) {
          * draft for these positions left. */
         r.draft_suffix = e.suffix;
         r.draft_ngram  = e.ngram;
-        /* A tree drafter's parents, unless prompt lookup replaced its proposal with a chain. */
-        e.draft_parent = (!prefill && s.draft_tree && !e.ngram) ? s.draft_par : nullptr;
+        /* A tree drafter's parents (including hybrid suffix-grafted trees); pure chains cleared draft_tree. */
+        e.draft_parent = (!prefill && s.draft_tree) ? s.draft_par : nullptr;
         r.draft_parent = e.n_spec ? e.draft_parent : nullptr;
         if (tree_ && e.draft_parent && e.n_spec > 0) plan_.spec_is_tree = true;
         e.produces_token = (r.n_computed + want >= target);
@@ -4169,11 +4224,13 @@ int Scheduler::commit(StepResult& res) {
                                   draft_.yield(s.adapt, now), est);
                     }
                 }
+                if (s.suffix_cool > 0) --s.suffix_cool;
                 if (e.suffix) {
                     ++m_.suffix_steps;
                     m_.suffix_rows += e.n_spec;
                     m_.suffix_accepted += a;
                     s.suffix_streak = (a >= 6) ? (s.suffix_streak + 1) : 0;
+                    if (tree_ && a <= 2) s.suffix_cool = 8;
                 } else {
                     s.suffix_streak = 0;
                 }
@@ -4221,12 +4278,25 @@ int Scheduler::commit(StepResult& res) {
         r.draft_ngram  = false;
         s.entry = -1;
         /* --draft-suffix: does the history now end in a pattern that recurred? (step_next_locked) */
-        if (cfg_.draft_suffix && e.produces_token && r.state == ReqState::Running) {
+        if (cfg_.draft_suffix && e.produces_token && r.state == ReqState::Running && s.suffix_cool <= 0) {
             int32_t buf[RAD_SCHED_MAX_SPEC];
             float exp_acc = 0.0f;
-            const int np = r.may_speculate ? suffix_propose(s, buf, nullptr, &exp_acc) : 0;
+            int match_len = 0;
+            const int np = r.may_speculate ? suffix_propose(s, buf, &match_len, &exp_acc) : 0;
             const int smax = std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC);
-            s.suffix_hot = np >= smax + 3 && exp_acc >= suffix_min_expect() + 2.0f;
+            if (tree_) {
+                /* When a step is already carried ahead (DFlash-2 verifying ~6-10 tokens in flight),
+                 * only hold the FOLLOWING issue_ahead if the suffix continuation is long enough
+                 * (np >= 16) to survive the carried step; otherwise (!will_carry) feed immediately. */
+                const bool will_carry = next_open_ && s.entry_next >= 0;
+                const int use_n = std::min(np, smax);
+                s.suffix_hot = will_carry
+                    ? ((s.suffix_streak >= 1 && use_n >= 8 && (match_len >= 8 || exp_acc >= 5.5f)) ||
+                       (np >= 20 && use_n >= 12 && match_len >= 12))
+                    : (use_n >= 8 && (match_len >= 8 || exp_acc >= std::max(suffix_min_expect(), 5.5f)));
+            } else {
+                s.suffix_hot = np >= smax + 3 && exp_acc >= suffix_min_expect() + 2.0f;
+            }
         } else {
             s.suffix_hot = false;
         }
@@ -4875,6 +4945,21 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
     /* Not the drafter's declared `depth`: whether the draft policy wants any tokens this step
      * (0 when it has backed off, or depth 0 holds D at 0: then the context pass runs alone). */
     bool may_draft = draft_.head_runs();
+    /* --draft-suffix on a block drafter (DFlash-2): when every active decoding sequence is on a
+     * confirmed verbatim suffix streak (e.suffix && s.suffix_hot && s.suffix_streak >= 1), skip
+     * DFlash-2's 5-layer query forward pass while still running block_context below so DFlash-2's
+     * KV cache stays 100% hole-free for instant resumption when the verbatim span ends. */
+    if (may_draft && cfg_.draft_suffix) {
+        bool any_prod = false, all_hot = true;
+        for (const StepEntry& e : plan_.e) {
+            if (!e.produces_token) continue;
+            const SchedReq* sp = draft_slot_locked(e.slot, e.seq);
+            if (!sp || !sp->req || !sp->req->may_speculate) continue;
+            any_prod = true;
+            if (!e.suffix || !sp->suffix_hot || sp->suffix_streak < 1) { all_hot = false; break; }
+        }
+        if (any_prod && all_hot) may_draft = false;
+    }
     /* --draft-max-lanes: above K decoding sequences the drafter sits this step out, which is the
      * existing no-draft path (the same as a controller that has backed off): no query pass, no
      * set_draft, no expect_draft, so the step issued ahead verifies nothing and every sequence

@@ -17,7 +17,7 @@ using std::max;
 #define B_BLOCK_SIZE  16
 #define B_TILE        16
 #define B_OPT         20207163
-#define B_MAX_ROWS    256
+#define B_MAX_ROWS    1024
 
 extern "C" long r4d_attn_decode_h128_gqa16w_scratch_bytes(const R4DArgs* a) {
     return r4d_decode_scratch(a, r4d_decode_splits_win(a, B_TILE), B_OPT);
@@ -65,6 +65,19 @@ extern "C" int r4d_attn_prefill_h128_gqa16w_i8kv(const R4DArgs* a, hipStream_t s
 }
 extern "C" int r4d_attn_prefill_h128_gqa16w_bf16kv(const R4DArgs* a, hipStream_t s) {
     return prefill_launch_h128_gqa16w<1>(a, s);
+}
+extern "C" int r4d_attn_prefill_ghq_h128_gqa16w_bf16kv(const R4DArgs* a, hipStream_t s,
+                                                       const void* gq_ptr) {
+    if (a->head_dim != B_HEAD_DIM || a->block_size != B_BLOCK_SIZE) return -1;
+    if (a->q_heads / a->kv_heads != B_GQA) return -2;
+    constexpr int BQ = (P_NWARPS * 16) / B_GQA;
+    dim3 grid((a->q_len + BQ - 1) / BQ, a->kv_heads, a->num_seqs);
+    const R4DGateQuant gq = *(const R4DGateQuant*)gq_ptr;
+    hipLaunchKernelGGL((r4d_attn_prefill_ghq_kernel<P_NWARPS, P_TILE, B_HEAD_DIM, B_GQA,
+                                                    B_BLOCK_SIZE, 1, P_OPT, 1>),
+                       grid, dim3(P_NWARPS * 32), 0, s, *a, gq);
+    CHK16W();
+    return 0;
 }
 
 extern "C" int r4d_rad_attn_prefill_h128_gqa16w_i8(const RadArgs* a, RadStream s) {

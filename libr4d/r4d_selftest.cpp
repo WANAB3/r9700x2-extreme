@@ -1688,7 +1688,12 @@ static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dt
         TF32({ 1, kv_heads }, 1.0f),
         T(nullptr, RAD_I32,  { 2 }),
         T(d_out, RAD_BF16, { q_len, q_heads, head_dim }),
-        TI32({ q_len }, std::vector<int32_t>(kTreeParents16, kTreeParents16 + q_len)),
+        TI32({ q_len }, [&]{
+            std::vector<int32_t> pv((size_t)q_len);
+            for (int64_t i = 0; i < q_len; ++i)
+                pv[(size_t)i] = (i < 16) ? kTreeParents16[i] : (int32_t)((i * 7 + 3) % 16);
+            return pv;
+        }()),
     };
     if (kvdt == RAD_BF16) { absent(ts[4]); absent(ts[5]); }
     absent(ts[6]);
@@ -1709,7 +1714,7 @@ static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dt
     for (int64_t row = 0; row < q_len; ++row) {
         /* the row's root path, root first, laid behind the committed keys */
         std::vector<int64_t> path;
-        for (int64_t a = row; a >= 0; a = kTreeParents16[a]) path.insert(path.begin(), a);
+        for (int64_t a = row; a >= 0; a = (a < 16 ? kTreeParents16[a] : ((a * 7 + 3) % 16))) path.insert(path.begin(), a);
         for (size_t i = 0; i < path.size(); ++i)
             for (int64_t h = 0; h < kv_heads; ++h)
                 std::memcpy(at(pk, base + (int64_t)i, h), at(kv, base + path[i], h), tokb);
@@ -1737,19 +1742,18 @@ static void attn_tree_case(const Plugin& pl, const char* name, const char* kv_dt
 }
 
 
-static void attn_gqa16_ghq_case(const Plugin& pl, bool tree, int64_t window, bool chain) {
+static void attn_gqa16_ghq_case(const Plugin& pl, bool tree, int64_t window, bool chain, int64_t q_len_arg = 0) {
     const std::string suf = window > 0 ? "h128_gqa16w_bf16kv" : "h128_gqa16_bf16kv";
     const std::string fold = (tree ? "attn_tree_decode_ghq_" : "attn_decode_ghq_") + suf;
     const std::string pair = (tree ? "attn_tree_decode_" : "attn_decode_") + suf;
     if (!sel(fold.c_str())) return;
-    const std::string name = fold + " is byte-identical to " + pair + " + gate_had_quant_i8g" +
+    const int64_t q_len = q_len_arg > 0 ? q_len_arg : (tree ? 16 : 8), nkv = 1, nq = 16, hd = 128, bs = 16;
+    const std::string name = fold + " (q=" + std::to_string((long long)q_len) + ") is byte-identical to " + pair + " + gate_had_quant_i8g" +
                              (chain ? " (chained)" : "");
     const RadKernelInfo* rk = find(pl, fold.c_str());
     const RadKernelInfo* ra = find(pl, pair.c_str());
     const RadKernelInfo* rg = find(pl, "gate_had_quant_i8g");
     if (!rk || !ra || !rg) { ok(name.c_str(), false, "row absent"); return; }
-
-    const int64_t q_len = tree ? 16 : 8, nkv = 1, nq = 16, hd = 128, bs = 16;
     const int64_t ctx = (window > 0 ? window + 73 : 537);
     const int64_t maxb = (ctx + bs - 1) / bs;
     StLcg32 rng(0x51a71600u ^ (uint32_t)(tree * 17 + (window > 0) * 5 + chain));
@@ -1768,7 +1772,7 @@ static void attn_gqa16_ghq_case(const Plugin& pl, bool tree, int64_t window, boo
     void* d_oA = dalloc(ob);  void* d_oB = dalloc(ob);
     void* d_qA = dalloc(q8b); void* d_qB = dalloc(q8b);
     void* d_sA = dalloc(sb);  void* d_sB = dalloc(sb);
-    const std::vector<int32_t> par(kTreeParents16, kTreeParents16 + q_len);
+    std::vector<int32_t> par((size_t)q_len); for (int64_t i = 0; i < q_len; ++i) par[(size_t)i] = (i < 16) ? kTreeParents16[i] : (int32_t)((i * 7 + 3) % 16);
 
     auto base_ts = [&](void* out) {
         std::vector<RadTensor> ts = {
@@ -8421,7 +8425,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
      * the product within f32 rounding, so bf16 outputs a rounding apart. The computed trellis
      * under a bf16 scale a (row, 128) takes that tile to 64 tokens. Above, the int8 tiles' bytes. */
     /* kRowF32 scales its sums in the epilogue, not a block at a time: to a rounding too. */
-    const bool tiles = f.kind == 6 && f.rb <= 1 && !f.two;
+    const bool tiles = (f.kind == 6 && f.rb <= 1 && !f.two) || (f.kind == 3 && (f.B == 4 || f.B == 5) && !f.two);
     const bool exact = M > (tiles ? 64 : 16) && !f.rowf;
     /* An output's rounding is bounded by its sum's magnitude, not its own: a row that cancels to
      * near zero keeps the error of its terms. The bound is a bf16 step of the output plus 2^-8 of
@@ -17369,6 +17373,8 @@ static void dflash_conv_add_rmsnorm_numeric(const Plugin& pl) {
     const RadKernelInfo* cv = find(pl, "dflash_conv_t2_g16_bf16");
     const RadKernelInfo* an = find(pl, "add_rmsnorm_bf16");
     const RadKernelInfo* fz = find(pl, "dflash_conv_add_rmsnorm_bf16");
+    const RadKernelInfo* hq128 = find(pl, "had_quant_act_i8g");
+    const RadKernelInfo* hq256 = find(pl, "had_quant_act_iq8r");
     if (!cv || !an || !fz) {
         ok("dflash_conv_add_rmsnorm vs dflash_conv + add_rmsnorm", false, "rows absent");
         return;
@@ -17461,6 +17467,43 @@ static void dflash_conv_add_rmsnorm_numeric(const Plugin& pl) {
                 ok((what + " is byte-identical to dflash_conv + add_rmsnorm").c_str(),
                    ndx == 0 && ndy == 0 && moved > 0,
                    "x differs " + std::to_string(ndx) + ", y differs " + std::to_string(ndy));
+            }
+            if (form == 2 && hq128 && hq256 && (c.H % 256) == 0) {
+                for (int64_t qg : { (int64_t)128, (int64_t)256 }) {
+                    const RadKernelInfo* hqr = (qg == 256) ? hq256 : hq128;
+                    const int64_t nkb = c.H / qg;
+                    void *dq0 = dalloc((size_t)(c.T * c.H)), *ds0 = dalloc((size_t)(c.T * nkb) * 4);
+                    void *dx2 = dalloc(nb), *dy2 = dalloc(nb);
+                    void *dq1 = dalloc((size_t)(c.T * c.H)), *ds1 = dalloc((size_t)(c.T * nkb) * 4);
+                    if (!dq0 || !ds0 || !dx2 || !dy2 || !dq1 || !ds1) continue;
+                    st_memcpy(dx2, hx.data(), nb, hipMemcpyHostToDevice);
+                    int qrc = launch_row(hqr,
+                        { T(dy0, RAD_BF16, { c.T, c.H }), T(dq0, RAD_I8, { c.T, c.H }),
+                          T(ds0, RAD_F32, { c.T, nkb }) },
+                        { PI("M", c.T), PI("n", c.H), PI("group", qg), PS("dtype", "bf16") });
+                    std::vector<RadParam> qps = {
+                        PI("T", c.T), PI("hidden_size", c.H), PI("taps", taps),
+                        PI("group_size", group), PI("NG", NG), PI("block_size", c.bsz),
+                        PF("eps", eps), PS("dtype", "bf16"), PF("wadd", wadd), PF("mult", mult),
+                        PI("q_group", qg), PI("chain", 1),
+                    };
+                    if (qrc == RAD_OK)
+                        qrc = launch_row(fz,
+                            { T(dsrc, RAD_BF16, { c.T, c.H }), T(dd, RAD_BF16, { c.T, dpitch }),
+                              T(db, RAD_BF16, { taps, c.H }), T(dx2, RAD_BF16, { c.T, c.H }),
+                              T(dw, wdt, { c.H }), T(dy2, RAD_BF16, { c.T, c.H }),
+                              T(dq1, RAD_I8, { c.T, c.H }), T(ds1, RAD_F32, { c.T, nkb }) }, qps);
+                    std::vector<uint8_t> uq0((size_t)(c.T * c.H)), uq1((size_t)(c.T * c.H));
+                    std::vector<uint32_t> us0((size_t)(c.T * nkb)), us1((size_t)(c.T * nkb));
+                    if (qrc == RAD_OK) {
+                        dget_into(dq0, uq0); dget_into(dq1, uq1);
+                        dget_into(ds0, us0); dget_into(ds1, us1);
+                    }
+                    const std::string qwhat = "dflash_conv_add_rmsnorm q_group=" + std::to_string(qg) +
+                        " T=" + std::to_string(c.T) + " H=" + std::to_string(c.H) + " byte-identical";
+                    ok(qwhat.c_str(), qrc == RAD_OK && uq0 == uq1 && us0 == us1,
+                       "qrc=" + std::to_string(qrc));
+                }
             }
         }
     }
@@ -18635,15 +18678,96 @@ static void iqr_gated_case(const Plugin& pl, int B, int64_t M, int64_t n, int64_
     ok(nm, dq == 0 && ds == 0 && dy == 0, fmt("%zu codes, %zu scales, %zu products differ", dq, ds, dy));
 }
 
+static void iqr_multi_tiled_case(const Plugin& pl, bool bf16s) {
+    if (!sel("gemm_iqr_multi_tiled") && !sel("gemm_iqr")) return;
+    const RadKernelInfo* rm = find(pl, "gemm_iqr_multi_tiled");
+    const RadKernelInfo* rt = find(pl, "gemm_iqr_tiled");
+    const std::string nm = std::string("gemm_iqr_multi_tiled 4-slice ") + (bf16s ? "bf16" : "row-f32");
+    if (!rm || !rt || !rm->layout || !rm->relayout || !rt->layout || !rt->relayout) {
+        ok(nm.c_str(), false, "rows or hooks absent");
+        return;
+    }
+    const int64_t M = 300, K = 512, nkb = K / 128;
+    const int64_t Ns[4] = { 256, 256, 256, 256 };
+    StXorShift64 rnd(bf16s ? 0x51A1C0DEu : 0x51A1F320u);
+    std::vector<int8_t> ha((size_t)(M * K));
+    std::vector<float> has((size_t)(M * nkb));
+    for (auto& v : ha) v = (int8_t)((int)(rnd() % 255) - 127);
+    for (auto& v : has) v = std::ldexp(1.0f + (float)(rnd() % 256) / 256.0f, -5);
+    void* d_a = dput(ha), *d_as = dput(has);
+    if (!d_a || !d_as) { ok(nm.c_str(), false, "hipMalloc failed"); return; }
+
+    void *dw[4] = {}, *ds[4] = {}, *dy[4] = {}, *dy_ref[4] = {};
+    RadLayout lw[4] = {}, ls[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        Planes pln = iqr_v4_planes(Ns[i], K, 4, rnd.s + (uint64_t)i * 97u, bf16s);
+        std::vector<RadParam> lp = { PI("N", Ns[i]), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") };
+        std::vector<uint8_t> wq, wsc;
+        if (stored(rt, lp, 2, pln, { "codes", "trellis", "trellis.mad" }, &wq, &lw[i]) != RAD_OK ||
+            (bf16s ? stored(rt, lp, 3, pln, { "scale" }, &wsc, &ls[i])
+                   : stored(rt, lp, 3, pln, { "scale", "scale.col" }, &wsc, &ls[i])) != RAD_OK) {
+            ok(nm.c_str(), false, "relayout refused");
+            return;
+        }
+        dw[i] = dput(wq); ds[i] = dput(wsc);
+        dy[i] = dalloc((size_t)(M * Ns[i]) * 2);
+        dy_ref[i] = dalloc((size_t)(M * Ns[i]) * 2);
+        if (!dw[i] || !ds[i] || !dy[i] || !dy_ref[i]) { ok(nm.c_str(), false, "hipMalloc failed"); return; }
+        std::vector<RadTensor> t1 = {
+            T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M, nkb }),
+            T(dw[i], lw[i].dtype, { Ns[i], K }), T(ds[i], ls[i].dtype, { Ns[i], nkb }),
+            T(dy_ref[i], RAD_BF16, { M, Ns[i] }), T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_U8, { 1 })
+        };
+        absent(t1[5]); absent(t1[6]);
+        if (st_r4d_launch(rt, std::move(t1),
+                          { PI("M", M), PI("N", Ns[i]), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") }) != RAD_OK) {
+            ok(nm.c_str(), false, "gemm_iqr_tiled failed");
+            return;
+        }
+    }
+    std::vector<RadTensor> tm(21);
+    for (int k = 0; k < 21; ++k) { tm[k] = T(nullptr, RAD_BF16, { 1 }); absent(tm[k]); }
+    tm[0] = T(d_a, RAD_I8, { M, K });
+    tm[1] = T(d_as, RAD_F32, { M, nkb });
+    for (int i = 0; i < 4; ++i) {
+        tm[6 + 2 * i]     = T(dw[i], lw[i].dtype, { Ns[i], K });
+        tm[6 + 2 * i + 1] = T(ds[i], ls[i].dtype, { Ns[i], nkb });
+        tm[16 + i]        = T(dy[i], RAD_BF16, { M, Ns[i] });
+    }
+    std::vector<RadParam> pm = {
+        PI("M", M), PI("K", K), PI("group", 128), PS("dtype", "i8a8h"),
+        PI("N0", Ns[0]), PI("N1", Ns[1]), PI("N2", Ns[2]), PI("N3", Ns[3]),
+        PI("src0", 0), PI("src1", 0), PI("src2", 0), PI("src3", 0),
+    };
+    int rc = RAD_OK;
+    for (int rep = 0; rep < 2 && rc == RAD_OK; ++rep) {
+        auto tcopy = tm;
+        auto pcopy = pm;
+        rc = st_r4d_launch(rm, std::move(tcopy), std::move(pcopy));
+    }
+    size_t diff = 0;
+    if (rc == RAD_OK) {
+        for (int i = 0; i < 4; ++i) {
+            std::vector<uint16_t> got((size_t)(M * Ns[i])), want((size_t)(M * Ns[i]));
+            dget_into(dy[i], got); dget_into(dy_ref[i], want);
+            for (size_t j = 0; j < got.size(); ++j) diff += got[j] != want[j];
+        }
+    }
+    ok((nm + " byte-identical to 4x gemm_iqr_tiled").c_str(), rc == RAD_OK && diff == 0,
+       "rc=" + std::to_string(rc) + " diff=" + std::to_string(diff));
+}
+
 /* --perfiqr: the IQR row at one shape over the V4 trunk's form (a 2^16-state computed trellis of
  * B-bit codes in 256-row runs, one f32 scale a row, fwht128) with random codes, the weight streamed
  * from DRAM (rotated copies), then the MXFP4 rows at the same shape (--perfmxd). Timing only. */
 static void iqr_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int B, int iters) {
-    /* B >= 10: the head-fed form (V4's v4h grids), B - 10 bits under a bf16 scale a (row, 128). */
+    /* B >= 20: kTable (B - 20 bits, bf16 scale per 128); B >= 10: trellis bf16 scale. */
+    const bool tbl = B >= 20;
     const bool bf16s = B >= 10;
-    if (bf16s) B -= 10;
+    if (tbl) B -= 20;
+    else if (bf16s) B -= 10;
     if (N % 256 || K % 256 || M < 1 || B < 2 || B > 8) {
-        std::printf("--perfiqr: N and K multiples of 256, M >= 1, 2 <= B <= 8 (+10: bf16 scales)\n");
+        std::printf("--perfiqr: N and K multiples of 256, M >= 1, 2 <= B <= 8 (+10: bf16, +20: table)\n");
         return;
     }
     const char* row = M <= 64 ? "gemm_iqr_nt_m64" : "gemm_iqr_tiled";
@@ -18651,13 +18775,31 @@ static void iqr_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int B, i
     if (!r || !r->layout || !r->relayout) { std::printf("  %-22s row or hooks absent\n", row); return; }
     const int64_t nkb = K / 128;
     StSplitMix64 rnd(0x51ED2701u + (uint64_t)B);
-    Planes p = iqr_v4_planes(N, K, B, rnd.z, bf16s);
+    Planes p;
+    if (tbl) {
+        static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7, RAD_U8 };
+        rad_enc_clear(&p.enc);
+        rad_enc_copy_str(p.enc.scheme, "table");
+        rad_enc_add_plane(&p.enc, "codes", kU[B], 1, 1);
+        rad_enc_add_plane(&p.enc, "scale", RAD_BF16, 1, 128);
+        rad_enc_add_table(&p.enc, "table", RAD_I8, (int64_t)1 << B, 1);
+        rad_enc_copy_str(p.enc.transform, "fwht128");
+        p.size(N, K);
+        for (auto& v : p.data[(size_t)p.find("codes")]) v = (uint8_t)rnd();
+        auto& tb = p.data[(size_t)p.find("table")];
+        for (size_t i = 0; i < tb.size(); ++i) tb[i] = (uint8_t)(int8_t)((int)i * 8 - 60);
+        uint16_t* sp = (uint16_t*)p.data[(size_t)p.find("scale")].data();
+        for (size_t i = 0; i < (size_t)(N * nkb); ++i) sp[i] = 0x3C00u;
+    } else {
+        p = iqr_v4_planes(N, K, B, rnd.z, bf16s);
+    }
     std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") };
     std::vector<uint8_t> wq, wsc;
     RadLayout lw, ls;
-    if (stored(r, lp, 2, p, { "codes", "trellis", "trellis.mad" }, &wq, &lw) != RAD_OK ||
-        (bf16s ? stored(r, lp, 3, p, { "scale" }, &wsc, &ls)
-               : stored(r, lp, 3, p, { "scale", "scale.col" }, &wsc, &ls)) != RAD_OK) {
+    if ((tbl ? stored(r, lp, 2, p, { "codes", "table" }, &wq, &lw)
+             : stored(r, lp, 2, p, { "codes", "trellis", "trellis.mad" }, &wq, &lw)) != RAD_OK ||
+        ((tbl || bf16s) ? stored(r, lp, 3, p, { "scale" }, &wsc, &ls)
+                        : stored(r, lp, 3, p, { "scale", "scale.col" }, &wsc, &ls)) != RAD_OK) {
         std::printf("  %-22s relayout refused\n", row);
         return;
     }
@@ -38092,12 +38234,15 @@ static void device_phase(const Plugin& pl) {
     attn_tree_case(pl, "attn_tree_decode_h256_gqa12_bf16kv", "bf16", 12, 4, 10, 1);
     attn_tree_case(pl, "attn_tree_decode_h256_gqa12_bf16kv", "bf16", 12, 4, 16, 1);
     attn_tree_case(pl, "attn_tree_decode_h256_gqa12_i8",     "i8",   12, 4, 16, 1);
-    attn_tree_case(pl, "attn_tree_decode_h128_gqa16_bf16kv",  "bf16", 16, 16, 16, 1, 128, 0);
-    attn_tree_case(pl, "attn_tree_decode_h128_gqa16w_bf16kv", "bf16", 16, 16, 16, 1, 128, 2048);
+    for (int64_t ql : { (int64_t)16, (int64_t)32, (int64_t)48 }) {
+        attn_tree_case(pl, "attn_tree_decode_h128_gqa16_bf16kv",  "bf16", 16, 16, ql, 1, 128, 0);
+        attn_tree_case(pl, "attn_tree_decode_h128_gqa16w_bf16kv", "bf16", 16, 16, ql, 1, 128, 2048);
+    }
     for (bool tr : { false, true })
         for (int64_t win : { (int64_t)0, (int64_t)2048 })
             for (bool ch : { false, true })
-                attn_gqa16_ghq_case(pl, tr, win, ch);
+                for (int64_t ql : { (int64_t)(tr ? 16 : 8), (int64_t)32, (int64_t)48 })
+                    attn_gqa16_ghq_case(pl, tr, win, ch, ql);
     if (sel("attn_vit_h72_bf16")) {
         if (const RadKernelInfo* r = require_row(pl, "attn_vit_h72_bf16")) {
             const int64_t total = 64, heads = 4, hd = 72;
@@ -39222,6 +39367,8 @@ static void device_phase(const Plugin& pl) {
             for (const IqrCase& f : fs)
                 for (const auto& s : kIqrShapes) iqr_gemm_case(pl, f, s[0], s[1], s[2]);
             iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 3584, 18944);
+            iqr_multi_tiled_case(pl, false);
+            iqr_multi_tiled_case(pl, true);
         }
         struct BiasSpec { int64_t M, N, K; int act; bool bias, pitch; bool f32 = false; };
         for (const BiasSpec& s : {

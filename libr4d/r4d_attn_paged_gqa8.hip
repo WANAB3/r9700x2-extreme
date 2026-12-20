@@ -663,10 +663,11 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
         }
     }
 #endif
+    const int qblocks = (nw > 16) ? ((nw + 15) / 16) : 1;
 #define G8_LAUNCH_K(K_, NW, OPT_)                                                              \
     emit_rc = R4D_EMIT(stream, (K_<NW, G8_D_TILE, HEAD_DIM, G8_GQA, G8_BLOCK_SIZE, KVP,        \
                                    G8_D_OPT | OPT_ | XOPT>),                                   \
-                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, *a, splits)
+                       dim3(splits, a->kv_heads * qblocks, a->num_seqs), dim3(NW * 32), 0, *a, splits)
 #define G8_LAUNCH(NW, OPT_)                                                                    \
     do { if (chain) G8_LAUNCH_K(r4dchain_attn_decode, NW, OPT_);                            \
          else          G8_LAUNCH_K(r4d_attn_decode_kernel, NW, OPT_); } while (0)
@@ -1048,6 +1049,23 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _bf16)(const RadArgs* a,
     const int gc = g8_gate_quant_args(a, r, &gq, true);
     if (gc != RAD_OK) return gc;
     return g8_decode_launch<128, 1>(&r, s, &gq);
+}
+extern "C" int GQ_SYM(r4d_rad_attn_prefill_ghq_h128_gqa, _bf16)(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    const int rc = fill_paged(a, &r, 128);
+    if (rc != RAD_OK) return rc;
+    if (r.head_dim != 128 || r.block_size != G8_BLOCK_SIZE) return -1;
+    if (r.q_heads / r.kv_heads != G8_GQA) return -2;
+    R4DGateQuant gq{};
+    const int gc = g8_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    constexpr int BQ = G8_P_BQ;
+    dim3 grid((r.q_len + BQ - 1) / BQ, r.kv_heads, r.num_seqs);
+    hipLaunchKernelGGL((r4d_attn_prefill_ghq_kernel<G8_P_NWARPS, G8_P_TILE, 128, G8_GQA,
+                                                    G8_BLOCK_SIZE, 1, G8_P_OPT_128>),
+                       grid, dim3(G8_P_NWARPS * 32), 0, (hipStream_t)s, r, gq);
+    CHK8();
+    return 0;
 }
 #if defined(G8_TREE) && G8_TREE
 extern "C" int GQ_SYM(r4d_rad_attn_tree_decode_h128_gqa, _bf16)(const RadArgs* a, RadStream s) {

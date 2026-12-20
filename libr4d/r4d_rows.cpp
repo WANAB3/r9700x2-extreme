@@ -1164,48 +1164,53 @@ static const RadConstraint cAttnPrefillH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+static const RadConstraint cAttnPrefillGqH128G16Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_GE("q_len", 65), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
 static const RadConstraint cAttnDecodeH128G16I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnDecodeH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnDecodeGqH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnDecodeH128Gqa16wI8[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnDecodeH128Gqa16wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnDecodeGqH128Gqa16wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnTreeDecodeH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("causal", 1), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnTreeDecodeGqH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("causal", 1), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnTreeDecodeH128Gqa16wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("causal", 1), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnTreeDecodeGqH128Gqa16wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("causal", 1), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 extern "C" int r4d_rad_attn_tree_decode_h128_gqa16_bf16(const RadArgs*, RadStream);
@@ -1219,6 +1224,11 @@ static const RadConstraint cAttnPrefillH128Gqa16wI8[] = {
 static const RadConstraint cAttnPrefillH128Gqa16wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillGqH128Gqa16wBf16[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_GE("q_len", 65), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 /* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
  * `attn_dense` has one `dtype`. The predicate is unchanged.
@@ -1941,6 +1951,14 @@ static const RadConstraint cGemmNtQMultiIq8r[] = {
     C_GE("M", 1), C_LE("M", 64), C_DIV("K", 256), C_DIV("N0", 16), C_EQ("group", R4D_I8_GROUP_WIDE),
     C_IN("dtype", "i8a8 i8a8h"),
 };
+static const RadConstraint cGemmNtI8A8MultiTiled[] = {
+    C_GE("M", 65), C_DIV("K", 128), C_DIV("N0", 128), C_EQ("group", R4D_I8_GROUP),
+    C_IN("dtype", "i8a8 i8a8h"),
+};
+static const RadConstraint cGemmNtIq8rMultiTiled[] = {
+    C_GE("M", 65), C_DIV("K", 256), C_DIV("N0", 128), C_EQ("group", R4D_I8_GROUP_WIDE),
+    C_IN("dtype", "i8a8 i8a8h"),
+};
 static const RadConstraint cGemmNtI8A8Tiled[] = {
     C_DIV("K", R4D_I8_GROUP), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
@@ -1976,6 +1994,10 @@ static const RadConstraint cGemmNtI8A8Rb32Tiled[] = {
  * K a multiple of 256, the narrow tile's K step, which both rows check so they serve one band. */
 static const RadConstraint cGemmNtQMultiIqr[] = {
     C_GE("M", 1), C_LE("M", 256), C_DIV("K", 256), C_DIV("N0", 16), C_EQ("group", R4D_I8_GROUP),
+    C_IN("dtype", "i8a8 i8a8h"),
+};
+static const RadConstraint cGemmNtIqrMultiTiled[] = {
+    C_GE("M", 257), C_DIV("K", 256), C_DIV("N0", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
 };
 static const RadConstraint cGemmNtIqrM64[] = {
@@ -3357,6 +3379,12 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa16w_bf16kv", "attn_paged", "attn",
     "bf16 query, bf16 kv cache, bf16 out",
     R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128Gqa16wBf16, r4d_rad_attn_prefill_h128_gqa16w_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
 
+ROW_DEV_NOTUNE("attn_prefill_ghq_h128_gqa16w_bf16kv", "attn_paged_gate_had_quant", "attn",
+    "windowed paged attention prefill with output gate and rotated int8 quantiser in the epilogue",
+    "attn_prefill_h128_gqa16w_bf16kv's geometry (q_len >= 65); gate_had_quant_i8g over each (token, head) row: sigmoid only, group 128",
+    "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillGqH128Gqa16wBf16, r4d_rad_attn_prefill_ghq_h128_gqa16w_bf16, nullptr, nullptr, nullptr, nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant),
+
 ROW_DEV("attn_decode_h128_gqa16w_i8", "attn_paged", "attn",
     "windowed split-KV WMMA decode/verify attention, 16 queries per kv head at head_dim 128",
     "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, window >= 1",
@@ -4367,6 +4395,12 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_bf16kv", "attn_paged", "attn",
     "bf16 query, bf16 kv cache, bf16 out",
     R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16Bf16, r4d_rad_attn_prefill_h128_gqa16_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
 
+ROW_DEV_NOTUNE("attn_prefill_ghq_h128_gqa16_bf16kv", "attn_paged_gate_had_quant", "attn",
+    "paged attention prefill with output gate and rotated int8 quantiser in the epilogue",
+    "attn_prefill_h128_gqa16_bf16kv's geometry (q_len >= 65); gate_had_quant_i8g over each (token, head) row: sigmoid only, group 128",
+    "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillGqH128G16Bf16, r4d_rad_attn_prefill_ghq_h128_gqa16_bf16, nullptr, nullptr, nullptr, nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant),
+
 ROW_DEV("attn_decode_h128_gqa16_i8", "attn_paged", "attn",
     D_16,
     "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, no window",
@@ -4905,6 +4939,18 @@ ROW_DEV_NOTUNE("gemm_iq8r_multi_m64", "gemm_nt_q_multi", "gemm",
     "gemm_iq8r_nt_m16's: i8 A with an f32 scale per (row, 256 K), rotated i8 W with a bf16 scale per ROW per 256 K, bf16 C",
     R4D_PRIO_ONLY, cGemmNtQMultiIq8r, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
 
+ROW_DEV_NOTUNE("gemm_i8a8_multi_tiled", "gemm_nt_q_multi", "gemm",
+    "up to five gemm_i8a8_tiled 128x128 prefill GEMMs in one kGroupM-swizzled launch",
+    "M >= 65; K and every N multiples of 128; every y 16-byte aligned",
+    "gemm_i8a8_tiled's: each slice byte-identical to gemm_i8a8_tiled",
+    R4D_PRIO_GEMM_I8_TILED, cGemmNtI8A8MultiTiled, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
+
+ROW_DEV_NOTUNE("gemm_iq8r_multi_tiled", "gemm_nt_q_multi", "gemm",
+    "up to five gemm_iq8r_tiled 128x128 prefill GEMMs in one kGroupM-swizzled launch at IQ8R's 256-wide scale group",
+    "M >= 65; K a multiple of 256; every N a multiple of 128; every y 16-byte aligned",
+    "gemm_iq8r_tiled's: each slice byte-identical to gemm_iq8r_tiled",
+    R4D_PRIO_GEMM_I8_TILED, cGemmNtIq8rMultiTiled, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
+
 ROW_DEV_NOTUNE("gemm_i8a8_tiled", "gemm_nt_q", "gemm",
     "the int8 prefill GEMM: a 128x128 tile with the iu8 WMMA and the weight's scale per row, eight a lane a tile in the fold",
     "any M; K and N multiples of 128",
@@ -4946,6 +4992,12 @@ ROW_DEV_NOTUNE("gemm_iqr_multi_m64", "gemm_nt_q_multi", "gemm",
     "M <= 64; K a multiple of 256; each N a multiple of 16 and of its trellis run; every y 16-byte aligned; all slices of one IQR kernel form",
     "gemm_iqr_nt_m64: i8 A with f32 scale per (row, 128 K), IQR W, bf16 C",
     R4D_PRIO_ONLY, cGemmNtQMultiIqr, r4d_rad_gemm_iqr_multi, nullptr, r4d_rad_layout_iqr_multi, r4d_rad_relayout_iqr_multi, nullptr, r4d_rad_unrelayout_iqr_multi),
+
+ROW_DEV_NOTUNE("gemm_iqr_multi_tiled", "gemm_nt_q_multi", "gemm",
+    "up to five gemm_iqr_tiled 128x128 prefill GEMMs of one IQR kernel form in one swizzled launch",
+    "M >= 257; K a multiple of 256; every N a multiple of 128; every y 16-byte aligned; all slices of one IQR kernel form",
+    "gemm_iqr_tiled: each slice byte-identical to gemm_iqr_tiled",
+    R4D_PRIO_GEMM_I8_TILED, cGemmNtIqrMultiTiled, r4d_rad_gemm_iqr_multi, r4d_rad_gemm_iqr_multi_tiled_scratch, r4d_rad_layout_iqr_multi, r4d_rad_relayout_iqr_multi, nullptr, r4d_rad_unrelayout_iqr_multi),
 
 ROW_DEV_NOTUNE("gemm_iqr_nt_m64", "gemm_nt_q", "gemm",
     "gemm_i8a8_nt_m16 over an IQR weight (r4d_iqr.h) kept at its codes' width: each wave fetches its 16 rows' codes a K tile ahead and decodes each 64-K supertile into its int8 fragments just before the supertile's WMMA steps (tables and trellis states from LDS)",

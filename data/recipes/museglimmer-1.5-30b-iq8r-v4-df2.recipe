@@ -29,12 +29,12 @@ blk.*.ffn_down.weight                gptq codes=i8 group=128 scale=bf16 transfor
 output.weight                        gptq codes=i8 group=128 scale=bf16 clamp=sym rule=search calib=$CALIB
 
 dflash.draft_head.weight             rtn  codes=u2 zero=u8 group=128 scale=f16 rule=search
-dflash.fc.weight                     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
-dflash.blk.*.attn_q.weight           gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
-dflash.blk.*.attn_k.weight           gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
-dflash.blk.*.attn_v.weight           gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
-dflash.blk.*.attn_output.weight      gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
-dflash.blk.*.ffn_gate_up.weight      gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
-dflash.blk.*.ffn_down.weight         gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.fc.weight                     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_q.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
 dflash.blk.*.attn_conv_proj.weight   rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
 dflash.blk.*.ffn_conv_proj.weight    rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search

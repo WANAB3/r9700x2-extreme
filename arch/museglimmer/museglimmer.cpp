@@ -311,8 +311,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.iq8r = known && linear_is_iq8r(e0);
         m.iq8r_v4 = known && !m.iq8r && form == W8hForm::I8 &&
                     linear_w8h_group(e0) == RAD_SCALE_GROUP;
-        m.iqr_v4 = known && !m.iq8r && !m.iq8r_v4 && form == W8hForm::Trellis &&
-                   linear_w8h_mad(e0);
+        m.iqr_v4 = known && !m.iq8r && !m.iq8r_v4 &&
+                   ((form == W8hForm::Trellis && linear_w8h_mad(e0)) ||
+                    (form == W8hForm::Table && linear_w8h_group(e0) == RAD_SCALE_GROUP));
         m.rotated_i8 = m.iq8r || m.iq8r_v4 || m.iqr_v4;
         if (m.rotated_i8) m.rot_group = linear_w8h_group(e0);
     }
@@ -414,7 +415,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                  !ctx->cvec->per_stream &&
                                  (ctx->cvec->rank <= 1));
     const char* pipe_env = std::getenv("RADIANCE_MUSE_PIPE");
-    const bool want_pipe = pipe_env ? (std::strcmp(pipe_env, "0") != 0) : (!m.iqr_v4);
+    const bool want_pipe = !pipe_env || std::strcmp(pipe_env, "0") != 0;
     m.pipe_on = want_pipe &&
                 want_far && cvec_simple_ok && !m.calib.on &&
                 g.wire_exact && g.max_tok >= 1024;
@@ -577,7 +578,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 !lay.rq.op_q && !lay.rgate.op_q && !lay.rk.op_q && !lay.rv.op_q &&
                 !lay.rq.viewed && !lay.rgate.viewed && !lay.rk.viewed && !lay.rv.viewed &&
                 rad_op_declared(b, "gemm_nt_q_multi")) {
-                const int64_t m_cap_qkv = m.iqr_v4 ? 256 : 64;
+                const bool qkv_128 = (q_dim % 128) == 0 && (kv_dim % 128) == 0;
+                const int64_t m_cap_qkv = ((m.iq8r_v4 || m.iq8r || m.iqr_v4) && qkv_128) ? g.max_tok
+                                        : (m.iqr_v4 ? 256 : 64);
                 const int64_t m_hi = g.max_tok < m_cap_qkv ? g.max_tok : m_cap_qkv;
                 const rad_op hm = RAD_OP_OPT(
                     b, "gemm_nt_q_multi",
@@ -702,7 +705,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (want_ghq && !rec_l && lay.op_gq && m.rot_group == RAD_SCALE_GROUP &&
                 g.head_dim == 128 && g.gqa() == 16 &&
                 rad_op_declared(b, "attn_paged_gate_had_quant")) {
-                const int64_t qhi = g.max_tok < 16 ? g.max_tok : 16;
+                const int64_t qhi = g.max_tok;
                 const rad_op hghq = RAD_OP_OPT(
                     b, "attn_paged_gate_had_quant",
                     RAD_PARAMS(RAD_RANGE("q_len", 1, qhi),
@@ -732,7 +735,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                muse_draft_is_dflash2(meta) && !rec_l &&
                                rad_op_declared(b, "attn_paged_tree") != 0;
         if (want_tree) {
-            const int64_t qhi = g.max_tok < 16 ? g.max_tok : 16;
+            const int64_t qhi = g.max_tok < 64 ? g.max_tok : 64;
             const rad_op htr = RAD_OP_OPT(
                 b, "attn_paged_tree",
                 RAD_PARAMS(RAD_RANGE("q_len", 1, qhi),
@@ -1248,10 +1251,43 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const char* pf_env = std::getenv("RADIANCE_MUSE_DFLASH_PREFETCH");
             o.prefetch     = (pf_env && std::atoll(pf_env) > 0) ? (int64_t)std::atoll(pf_env) : 0;
             const char* rp_env = std::getenv("RADIANCE_MUSE_REPL_DFLASH");
-            o.repl_layers  = g.world > 1 && rp_env && std::strcmp(rp_env, "1") == 0;
+            if (!rp_env) rp_env = std::getenv("RADIANCE_MUSE_DF2_REPL");
+            /* Default OFF for rotated-i8 DFlash-2: sharding halves 8-bit drafter weight reads per card
+             * (-1.72 ms/step at M=16 with register-handshake P2P AR); opt in via =1. */
+            o.repl_layers  = g.world > 1 && (rp_env && std::strcmp(rp_env, "1") == 0);
             o.src_buf      = m.taps.src;
             o.tok_embd     = m.w_tok;
             o.head_w       = m.w_lm_head;
+            const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
+            const char* th_env = std::getenv("RADIANCE_MUSE_DF2_THEAD");
+            /* Default OFF: 2-bit u2 coarse screen + 32-row exact i8 logit_rerank is 1.2 ms/step
+             * faster and higher-acceptance on TP=2 than unreranked w_thead; opt in via =1. */
+            o.share_head   = (th_env && std::strcmp(th_env, "1") == 0) &&
+                             (hd == RAD_I8 || hd == RAD_F8E4M3);
+            const char* ls_env = std::getenv("RADIANCE_MUSE_DF2_LOGIT_SCALE");
+            if (ls_env && std::strcmp(ls_env, "1") == 0) {
+                o.dflt_omul = (double)m.out_mult;
+                o.dflt_scap = (double)m.softcap;
+            } else if (const char* sc_env = std::getenv("RADIANCE_MUSE_DF2_SCAP_ONLY");
+                       sc_env && std::strcmp(sc_env, "1") == 0) {
+                o.dflt_scap = (double)m.softcap;
+            }
+            const char* pe_env = std::getenv("RADIANCE_MUSE_DF2_POST_EMBED");
+            if (pe_env && std::strcmp(pe_env, "1") == 0) {
+                o.on_wire_ctx = const_cast<Geom*>(&g);
+                o.on_wire = [](RadBuilder* wb, const Geom&, int64_t qr, int64_t,
+                               Dflash2& wdf, Dflash2::Wire& wdw, void* uctx) -> int {
+                    const Geom* tg = static_cast<const Geom*>(uctx);
+                    wdf.op_post_embed = rw(wb, RAD_OP(wb, "rmsnorm",
+                                               RAD_PARAMS(RAD_RANGE("M", 1, qr),
+                                                          RAD_INT("n", tg->n_embd),
+                                                          RAD_F64("eps", tg->eps),
+                                                          RAD_STR("dtype", tg->dtype)),
+                                               RAD_NOWEIGHTS),
+                                           {wdw.x}, {wdw.x});
+                    return wdf.op_post_embed ? RAD_OK : RAD_E_INVAL;
+                };
+            }
             o.kv_repl_ok   = true;
             o.check_embd   = true;
             o.short_block  = true;
@@ -1353,7 +1389,8 @@ static void muse_pipe_taps(RadCtx* c, const Model& m, int64_t li, int64_t r0, in
 
 static const int32_t* muse_pipe_ready(RadCtx* c, const RadBatch* batch, Model& m, bool* failed) {
     const int64_t T = batch->n_tok;
-    if (!m.pipe_on || !m.b_pipe_cu || T < kMusePipeMinRows || T > m.g.max_tok ||
+    const int64_t min_rows = kMusePipeMinRows;
+    if (!m.pipe_on || !m.b_pipe_cu || T < min_rows || T > m.g.max_tok ||
         batch->phase != RAD_PHASE_PREFILL)
         return nullptr;
     auto serial = [&](const char* why) -> const int32_t* {
@@ -1444,10 +1481,27 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         const int32_t* used  = p == 0 ? (pcu + (l.full ? 3 : 4)) : kvb->seqused;
         const int32_t* pos   = (batch->rope_pos ? batch->rope_pos : batch->positions) + r0;
 
-        l.rq.step(c, m.a_h, m.b_q, T, r0, n);
-        l.rgate.step(c, m.a_h, m.b_gate, T, r0, n);
-        l.rk.step(c, m.a_h, m.b_k, T, r0, n);
-        l.rv.step(c, m.a_h, m.b_v, T, r0, n);
+        if (l.op_qkvg_multi && n <= l.multi_rows && !l.rq.op_q && !l.rq.viewed) {
+            RAD_ISSUE_N(c, l.op_qkvg_multi, n,
+                        brow_slice(m.a_h.q8, r0, n, g.n_embd),
+                        brow_slice(m.a_h.s8, r0, n, g.n_embd / m.rot_group),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(l.rq.w), RAD_W(l.rq.ws),
+                        RAD_W(l.rgate.w), RAD_W(l.rgate.ws),
+                        RAD_W(l.rk.w), RAD_W(l.rk.ws),
+                        RAD_W(l.rv.w), RAD_W(l.rv.ws),
+                        RAD_NONE, RAD_NONE,
+                        brow_slice(m.b_q, r0, n, q_dim),
+                        brow_slice(m.b_gate, r0, n, q_dim),
+                        brow_slice(m.b_k, r0, n, kv_dim),
+                        brow_slice(m.b_v, r0, n, kv_dim),
+                        RAD_NONE);
+        } else {
+            l.rq.step(c, m.a_h, m.b_q, T, r0, n);
+            l.rgate.step(c, m.a_h, m.b_gate, T, r0, n);
+            l.rk.step(c, m.a_h, m.b_k, T, r0, n);
+            l.rv.step(c, m.a_h, m.b_v, T, r0, n);
+        }
         if (l.op_qkr_kv) {
             RAD_ISSUE_N(c, l.op_qkr_kv, n,
                         brow_slice(m.b_q, r0, n, q_dim),
@@ -1470,19 +1524,32 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                         brow_slice(m.b_k, r0, n, kv_dim), brow_slice(m.b_v, r0, n, kv_dim),
                         praw(slot + r0, RAD_I32, n), kv_cache(kg, (int)li));
         }
-        RAD_ISSUE_N(c, l.op_attn, n,
-                    brows(m.b_q, T), kv_cache(kg, (int)li),
-                    praw2(table, RAD_I32, 1, kvb->block_table_pitch),
-                    praw(used, RAD_I32, 1),
-                    RAD_NONE, RAD_NONE,
-                    praw(pcu + p, RAD_I32, 2),
-                    brows(m.b_attn, T));
-        RAD_ISSUE_N(c, l.op_gq, n,
-                    brow_slice(m.b_gate, r0, n, q_dim),
-                    brow_slice(m.b_attn, r0, n, q_dim),
-                    brow_slice(m.a_attn.q8, r0, n, q_dim),
-                    brow_slice(m.a_attn.s8, r0, n, q_dim / m.rot_group),
-                    RAD_NONE);
+        if (l.op_attn_ghq && l.cs_o < 0) {
+            RAD_ISSUE_N(c, l.op_attn_ghq, n,
+                        brows(m.b_q, T), kv_cache(kg, (int)li),
+                        praw2(table, RAD_I32, 1, kvb->block_table_pitch),
+                        praw(used, RAD_I32, 1),
+                        RAD_NONE, RAD_NONE,
+                        praw(pcu + p, RAD_I32, 2),
+                        brows(m.b_attn, T),
+                        brows(m.b_gate, T),
+                        brows(m.a_attn.q8, T),
+                        brows(m.a_attn.s8, T));
+        } else {
+            RAD_ISSUE_N(c, l.op_attn, n,
+                        brows(m.b_q, T), kv_cache(kg, (int)li),
+                        praw2(table, RAD_I32, 1, kvb->block_table_pitch),
+                        praw(used, RAD_I32, 1),
+                        RAD_NONE, RAD_NONE,
+                        praw(pcu + p, RAD_I32, 2),
+                        brows(m.b_attn, T));
+            RAD_ISSUE_N(c, l.op_gq, n,
+                        brow_slice(m.b_gate, r0, n, q_dim),
+                        brow_slice(m.b_attn, r0, n, q_dim),
+                        brow_slice(m.a_attn.q8, r0, n, q_dim),
+                        brow_slice(m.a_attn.s8, r0, n, q_dim / m.rot_group),
+                        RAD_NONE);
+        }
         l.ro.step(c, m.a_attn, m.b_h, T, r0, n);
     };
 
@@ -1623,7 +1690,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     RAD_ISSUE(c, m.op_embed_norm, brows(m.b_x, batch->n_tok), RAD_NONE, brows(m.b_x, batch->n_tok));
 
     const int64_t T = batch->n_tok;
-    bool use_serial_rs = !m.calib.on && T >= 256 && (T & 1) == 0 &&
+    bool use_serial_rs = !m.calib.on && T >= 256 &&
                          ((batch->control_vector & 3) != 3) &&
                          (m.g.wire_exact || ar_wire_is_exact(m.g, T));
     if (use_serial_rs) {
@@ -1657,7 +1724,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         prev_fused_anorm = false;
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
         if (m.rotated_i8) {
-            if (l.op_qkvg_multi && T <= l.multi_rows && (T <= 64 || batch->max_q_len <= 16)) {
+            if (l.op_qkvg_multi && T <= l.multi_rows && !l.rq.op_q && !l.rq.viewed) {
                 RAD_ISSUE_N(c, l.op_qkvg_multi, T,
                             brows(m.a_h.q8, T), brows(m.a_h.s8, T),
                             RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
@@ -1708,7 +1775,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const int64_t bt_pitch = kvb ? kvb->block_table_pitch : 0;
         bool fused_ghq_ran = false;
         if (tree_step && D_dec == batch->n_seq) {
-            if (l.op_attn_tree_ghq && qd_dec <= 16 && l.cs_o < 0) {
+            if (l.op_attn_tree_ghq && qd_dec <= 64 && l.cs_o < 0) {
                 RAD_ISSUE_N(c, l.op_attn_tree_ghq, qd_dec,
                             brows(m.b_q, DT_dec), kv_cache(kg, (int)li),
                             praw2(table, RAD_I32, D_dec, bt_pitch),
@@ -1730,7 +1797,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             brows(m.b_attn, DT_dec),
                             praw(batch->spec_parent, RAD_I32, DT_dec));
             }
-        } else if (!tree_step && l.op_attn_ghq && batch->max_q_len <= 16 && l.cs_o < 0) {
+        } else if (!tree_step && l.op_attn_ghq && l.cs_o < 0) {
             RAD_ISSUE_N(c, l.op_attn_ghq, batch->max_q_len,
                         brows(m.b_q, T), kv_cache(kg, (int)li),
                         praw2(table, RAD_I32, batch->n_seq, bt_pitch),
@@ -1896,6 +1963,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (muse_draft_is_dflash2(meta)) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 16);
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 15;
+        if (const char* tn_env = std::getenv("RADIANCE_MUSE_TREE_NODES"); tn_env && *tn_env) {
+            const int tn = std::atoi(tn_env);
+            if (tn > 0 && tn <= 63) out->draft_depth = tn;
+        }
         out->draft_depth_fixed = 1;
         const char* tree_env = std::getenv("RADIANCE_MUSE_TREE");
         out->tree_pays = (!tree_env || std::strcmp(tree_env, "0") != 0) ? 1 : 0;

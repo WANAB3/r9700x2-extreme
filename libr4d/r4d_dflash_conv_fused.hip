@@ -160,7 +160,9 @@ __device__ __forceinline__ void dflash_conv_add_rmsnorm_body(
     const void* __restrict__ w, uint16_t* __restrict__ y,
     uint32_t T, uint32_t H, uint32_t dpitch, uint32_t NG, uint32_t gshift,
     uint32_t blockmask, float eps, float wadd, float mult,
-    uint32_t s_ld, uint32_t x_ld, uint32_t y_ld) {
+    uint32_t s_ld, uint32_t x_ld, uint32_t y_ld,
+    uint8_t* __restrict__ q_out, float* __restrict__ sc_out,
+    uint32_t q_ld, uint32_t sc_ld, uint32_t q_sub) {
     __shared__ float lds[THR / kWave];
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
@@ -210,6 +212,52 @@ __device__ __forceinline__ void dflash_conv_add_rmsnorm_body(
         const float g = WF32 ? ((const float*)w)[i] : bf16_to_f32(((const uint16_t*)w)[i]);
         yr[i] = f32_to_bf16(bf16_to_f32(xr[i]) * inv_rms * (g + wadd) * mult);
     }
+    if (q_out && sc_out) {
+        __syncthreads();
+        const uint32_t lane = threadIdx.x & (kWave - 1u);
+        const uint32_t wave = threadIdx.x >> 5;
+        constexpr uint32_t NW = THR / kWave;
+        uint8_t* __restrict__ qrow = q_out + (size_t)t * q_ld;
+        float* __restrict__ srow   = sc_out + (size_t)t * sc_ld;
+        if (q_sub == 2u) {
+            const uint32_t nkb = H / 256u;
+            for (uint32_t kb = wave; kb < nkb; kb += NW) {
+                float v[2][4];
+                float m = 0.0f;
+#pragma unroll
+                for (uint32_t sub = 0; sub < 2u; ++sub) {
+                    load4_bf16(yr + (kb * 2u + sub) * kHadGrp + lane * 4u, v[sub]);
+                    r4d_fwht_wave<(int)kHadGrp>(v[sub], (int)lane);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[sub][j]));
+                }
+                m = r4d_wave_max(m);
+                const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+                if (lane == 0) srow[kb] = sc;
+                const float inv = 1.0f / sc;
+#pragma unroll
+                for (uint32_t sub = 0; sub < 2u; ++sub)
+                    *(uint32_t*)(qrow + (kb * 2u + sub) * kHadGrp + lane * 4u) =
+                        q8_pack4<true>(v[sub][0], v[sub][1], v[sub][2], v[sub][3], inv);
+            }
+        } else {
+            const uint32_t nkb = H / kHadGrp;
+            for (uint32_t kb = wave; kb < nkb; kb += NW) {
+                float v[4];
+                load4_bf16(yr + kb * kHadGrp + lane * 4u, v);
+                r4d_fwht_wave<(int)kHadGrp>(v, (int)lane);
+                float m = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[j]));
+                m = r4d_wave_max(m);
+                const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+                if (lane == 0) srow[kb] = sc;
+                const float inv = 1.0f / sc;
+                *(uint32_t*)(qrow + kb * kHadGrp + lane * 4u) =
+                    q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
+            }
+        }
+    }
 }
 
 #define R4D_DFCAN_PARAMS                                                                        \
@@ -218,14 +266,17 @@ __device__ __forceinline__ void dflash_conv_add_rmsnorm_body(
     const void* __restrict__ w, uint16_t* __restrict__ y,                                       \
     uint32_t T, uint32_t H, uint32_t dpitch, uint32_t NG, uint32_t gshift,                      \
     uint32_t blockmask, float eps, float wadd, float mult,                                      \
-    uint32_t s_ld, uint32_t x_ld, uint32_t y_ld
+    uint32_t s_ld, uint32_t x_ld, uint32_t y_ld,                                                \
+    uint8_t* __restrict__ q_out, float* __restrict__ sc_out,                                    \
+    uint32_t q_ld, uint32_t sc_ld, uint32_t q_sub
 
 template <int TAPS, bool WF32, uint32_t THR, class CH>
 __global__ __launch_bounds__(THR) void dflash_conv_add_rmsnorm_kernel(R4D_DFCAN_PARAMS) {
     if constexpr (CH::on) r4d_chain_wait();
     dflash_conv_add_rmsnorm_body<TAPS, WF32, THR>(src, delta, base, x, w, y, T, H, dpitch, NG,
                                                   gshift, blockmask, eps, wadd, mult,
-                                                  s_ld, x_ld, y_ld);
+                                                  s_ld, x_ld, y_ld,
+                                                  q_out, sc_out, q_ld, sc_ld, q_sub);
     if constexpr (CH::on) r4d_chain_done();
 }
 #undef R4D_DFCAN_PARAMS
@@ -312,7 +363,7 @@ extern "C" int r4d_rad_dflash_conv_had_quant_i8g(const RadArgs* a, RadStream str
 #undef R4D_DFCQ_EMIT
 }
 
-enum { DFCAN_SRC = 0, DFCAN_DELTA, DFCAN_BASE, DFCAN_X, DFCAN_W, DFCAN_Y };
+enum { DFCAN_SRC = 0, DFCAN_DELTA, DFCAN_BASE, DFCAN_X, DFCAN_W, DFCAN_Y, DFCAN_Q, DFCAN_SCALE };
 
 extern "C" int r4d_rad_dflash_conv_add_rmsnorm(const RadArgs* a, RadStream stream) {
     if (!a) return R4D_NO(RAD_E_INVAL);
@@ -365,6 +416,34 @@ extern "C" int r4d_rad_dflash_conv_add_rmsnorm(const RadArgs* a, RadStream strea
     if (sp < H || dp < taps * NG || xp < H || yp < H) return R4D_NO(RAD_E_STRIDE);
     if (w->dtype == RAD_F32 && !r4d_aligned(w->data, 4)) return R4D_NO(RAD_E_ALIGN);
 
+    const RadTensor* q  = r4d_opt(a, DFCAN_Q);
+    const RadTensor* sc = r4d_opt(a, DFCAN_SCALE);
+    const bool has_q = (q && q->data) || (sc && sc->data);
+    long long qp = 0, scp = 0;
+    uint32_t q_sub = 1u;
+    if (has_q) {
+        if (!q || !q->data || !sc || !sc->data) return R4D_NO(RAD_E_INVAL);
+        if (q->dtype != RAD_I8 || sc->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+        if (q->rank != 2 || sc->rank != 2) return R4D_NO(RAD_E_SHAPE);
+        const long long qgrp = r4d_geti_or(a, "q_group", 128);
+        if (qgrp != 128 && qgrp != 256) return R4D_NO(RAD_E_SHAPE);
+        if ((H % qgrp) != 0) return R4D_NO(RAD_E_SHAPE);
+        const long long nkb = H / qgrp;
+        if (q->shape[0] != T || q->shape[1] != H || sc->shape[0] != T || sc->shape[1] != nkb)
+            return R4D_NO(RAD_E_SHAPE);
+        if (q->data == src->data || q->data == x->data || q->data == y->data ||
+            sc->data == src->data || sc->data == x->data || sc->data == y->data ||
+            q->data == sc->data)
+            return R4D_NO(RAD_E_INVAL);
+        qp  = r4d_row_pitch(q);
+        scp = r4d_row_pitch(sc);
+        if (qp < H || scp < nkb || (qp & 3) != 0 || (yp & 3) != 0) return R4D_NO(RAD_E_STRIDE);
+        if (!r4d_aligned(y->data, 8) || !r4d_aligned(q->data, 4)) return R4D_NO(RAD_E_ALIGN);
+        q_sub = (qgrp == 256) ? 2u : 1u;
+    } else if (r4d_geti_or(a, "q_group", 0) != 0) {
+        return R4D_NO(RAD_E_INVAL);
+    }
+
     const float eps  = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
@@ -383,7 +462,9 @@ extern "C" int r4d_rad_dflash_conv_add_rmsnorm(const RadArgs* a, RadStream strea
              (const uint16_t*)r4d_p(src), (const uint16_t*)r4d_p(d),                            \
              (const uint16_t*)r4d_p(bs), (uint16_t*)r4d_wp(x), r4d_p(w), (uint16_t*)r4d_wp(y),  \
              (uint32_t)T, (uint32_t)H, (uint32_t)dp, (uint32_t)NG, gshift, blockmask,           \
-             eps, wadd, mult, (uint32_t)sp, (uint32_t)xp, (uint32_t)yp)
+             eps, wadd, mult, (uint32_t)sp, (uint32_t)xp, (uint32_t)yp,                         \
+             has_q ? (uint8_t*)r4d_wp(q) : nullptr, has_q ? (float*)r4d_wp(sc) : nullptr,       \
+             (uint32_t)qp, (uint32_t)scp, q_sub)
 #define R4D_DFCAN_CH(TAPS_, WF_, THR_)                                                          \
     (chain ? R4D_DFCAN_EMIT(TAPS_, WF_, THR_, r4dchain)                                         \
            : R4D_DFCAN_EMIT(TAPS_, WF_, THR_, R4dUnchained))

@@ -8,6 +8,10 @@ cd "$DIR"
 export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0,1}"
 export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-0,1}"
 export RADIANCE_HOME="${RADIANCE_HOME:-$DIR/build/radiance_home}"
+# Prevent Linux 6.17 kcompactd0 / KFD SVM userptr queue-eviction stalls (2-3.5s) on all-VRAM R9700 runs
+export HSA_USERPTR_FOR_PAGED_MEM="${HSA_USERPTR_FOR_PAGED_MEM:-0}"
+export HSA_SVM_FOR_PAGED_MEM="${HSA_SVM_FOR_PAGED_MEM:-0}"
+export HSA_USE_SVM="${HSA_USE_SVM:-0}"
 
 for PYVER in python3.12 python3.14; do
   if [ -d "$HOME/Strata/.venv/lib/$PYVER/site-packages/_rocm_sdk_core" ]; then

@@ -1748,9 +1748,12 @@ int Engine::issue_ahead(const RadBatch** out) {
     for (int i = 0; i < block_rows_; ++i) {
         const bool cut_ok = (depth_cfg_.on && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0) ||
                             (dspark_cutoff_ > 0.0 && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] >= 0);
+        const int tree_k = (tree_ && (size_t)i < block_k_exp_.size() && block_k_exp_[(size_t)i] > 0)
+                               ? std::min(block_k_exp_[(size_t)i], block_steps_)
+                               : block_steps_;
         const int k_exp = (!tree_ && cut_ok)
                               ? std::min((int)depth_of_[(size_t)i], block_steps_)
-                              : block_steps_;
+                              : tree_k;
         sched_.expect_draft(block_row_[(size_t)i].seq, k_exp, tree_);
     }
     const RadBatch* nb = sched_.step_next();

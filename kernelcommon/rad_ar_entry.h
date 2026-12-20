@@ -1173,9 +1173,20 @@ static int ar_setup(const RadArgs* a, ArCall* c, int shard_nb) {
      * flag rounds cost more than the added reduce bandwidth (8 against 16 blocks measured up to 3 %
      * faster from 2097152 elements on). */
     if (shard_nb && in->world == 8 && cap > 8) cap = 8;
-    /* a decode-sized shard takes the decode rule (nb_for_shard), a prompt-sized one nb_for's */
-    c->nblocks = cfgv.nblocks > 0 ? cfgv.nblocks
-               : (shard_nb && basis <= kTsDecodeShard) ? nb_for_shard(basis, cap) : nb_for(basis, cap);
+    /* a decode-sized shard takes the decode rule (nb_for_shard), a prompt-sized one nb_for's.
+     * For 2-rank exact decode/drafter messages (<= 1 MiB, e.g. DFlash-2 16x6656), scale up to 32
+     * blocks so PCIe Gen5 x8 P2P and local BF16 reduce use 32 WGPs instead of 9. */
+    if (!shard_nb && in->world == 2 && cfgv.nblocks <= 0 && basis > 0 && basis <= 65536) {
+        const int cap2 = 32 < in->max_blocks ? 32 : in->max_blocks;
+        long nb2 = basis / 256;
+        if (nb2 < 4) nb2 = 4;
+        if (nb2 > cap2) nb2 = cap2;
+        if (nb2 > basis) nb2 = basis;
+        c->nblocks = (int)nb2;
+    } else {
+        c->nblocks = cfgv.nblocks > 0 ? cfgv.nblocks
+                   : (shard_nb && basis <= kTsDecodeShard) ? nb_for_shard(basis, cap) : nb_for(basis, cap);
+    }
     if (c->nblocks > in->max_blocks) c->nblocks = in->max_blocks;
     return RAD_OK;
 }

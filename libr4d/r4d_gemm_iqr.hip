@@ -35,6 +35,20 @@
 uint32_t r4d_8a8_narrow_mw(uint32_t n, uint32_t m);
 uint32_t r4d_8a8_narrow_ksplit(uint32_t N, uint32_t K, uint32_t M, uint32_t* ck, uint32_t target);
 unsigned int* r4d_8a8_split_ctr(RadStream s, const void* out);
+struct R4dIqrUnpackReq {
+    RadStream stream;
+    uint32_t word;
+    uint32_t n;
+    uint32_t K;
+    uint32_t rows[5];
+    const void* w[5];
+    const void* ws[5];
+    const void* a0;
+    const void* y0;
+    long long need_bytes;
+    bool is_multi;
+};
+void* r4d_iqr_unpack_cache_acquire(const R4dIqrUnpackReq& req, bool* hit_out);
 
 
 namespace {
@@ -381,7 +395,7 @@ void iqr_gemv_multi_kernel(IqrMultiSlices S) {
  * kRbFlush units; other scale forms fold the converted sum with their (row, block) scales. The
  * waves' partials are summed through LDS in ascending wave order, so the output is the product
  * within f32 rounding, not the int8 tile's bytes. */
-template <class F, uint32_t KW, bool GATED, uint32_t NT>
+template <class F, uint32_t KW, bool GATED, uint32_t NT, uint32_t NR = 1u>
 __device__ __forceinline__ void iqr_m16_body(
     Ctx c0, const int8_t* __restrict__ X0, const float* __restrict__ XS0,
     uint16_t* __restrict__ Y0, uint32_t N, uint32_t M_full, uint32_t x_ld, uint32_t xs_ld,
@@ -392,17 +406,18 @@ __device__ __forceinline__ void iqr_m16_body(
     uint16_t* const Y = Y0 ? Y0 + (size_t)m0 * N : nullptr;
     using D = Dec<F>;
     static_assert(NT >= 1u && NT <= 4u, "up to four 16-token tiles");
+    static_assert(!GATED || NR == 1u, "gated path pairs its own two halves");
     constexpr bool BIAS = F::SC == kRowF32;
-    constexpr uint32_t NW = (GATED ? 2u : 1u) * KW;
+    constexpr uint32_t NW = (GATED ? 2u : NR) * KW;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
     /* the waves' transpose tiles, then their partials (8 x 32 floats a wave): one token tile's
      * (or GATED's sequential per-tile reduction) in the wave's own transpose tile, non-GATED
      * multi-tile partials in s_nt */
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
-    __shared__ float s_nt[(!GATED && NT > 1u) ? NW : 1u][(!GATED && NT > 1u) ? NT : 1u][(!GATED && NT > 1u) ? 8u * kWave : 1u];
-    static_assert(8u * kWave * 4u <= kTrBytes, "a wave's partials in its transpose tile");
+    __shared__ float s_nt[(!GATED && NT > 2u) ? NW : 1u][(!GATED && NT > 2u) ? NT : 1u][(!GATED && NT > 2u) ? 8u * kWave : 1u];
+    static_assert(2u * 8u * kWave * 4u <= kTrBytes, "two token tiles' partials fit in a wave's transpose tile");
     auto red = [&](uint32_t w, uint32_t j) {
-        return (!GATED && NT > 1u) ? &s_nt[w][j][0] : (float*)(s_tr + w * kTrBytes);
+        return (!GATED && NT > 2u) ? &s_nt[w][j][0] : ((float*)(s_tr + w * kTrBytes) + j * (8u * kWave));
     };
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave0 = __builtin_amdgcn_readfirstlane(tid / kWave);
@@ -416,9 +431,13 @@ __device__ __forceinline__ void iqr_m16_body(
         c.tab = nullptr;
     }
 
-    /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
-    const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;
-    const uint32_t rt = bidx + half * (N / 32u), row0 = rt * 16u;
+    /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'.
+     * Non-gated with NR > 1 packs NR consecutive 16-row tiles in one 8-wave workgroup so all NR
+     * tiles share X in the WGP's 32 KB GL0 cache in lockstep across kb. */
+    const uint32_t half = (GATED || NR > 1u) ? (wave0 / KW) : 0u;
+    const uint32_t wave = (GATED || NR > 1u) ? (wave0 % KW) : wave0;
+    const uint32_t rt = GATED ? (bidx + half * (N / 32u)) : (bidx * NR + half);
+    const uint32_t row0 = rt * 16u;
     /* Token tile j is tokens 16 j .. 16 j + 15; a column past M reads token M - 1. */
     uint32_t tok[NT];
     const int8_t* xrow[NT];
@@ -445,19 +464,24 @@ __device__ __forceinline__ void iqr_m16_body(
             b[ks][1] = (int)v.y;
         }
     };
-    /* The weight and the first token tile are asked for a unit ahead of their WMMA steps, each
-     * further tile's fragments a tile ahead (gemm_i8_kpar_kernel's order). */
-    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
-    i2v bc[8], bn[8], bq[2][8];
+    /* Decode `cur` into LDS and issue `frag_load` first, then overlap the next K-unit's weight
+     * and activation VMEM loads directly into `cur` / `bc` (saving `nxt` + `bn` VGPRs) while hiding
+     * `frag_load` LDS latency before WMMA. */
+    const uint32_t rp = D::prev_tile(c, rt);
+    const typename D::MadConst mc = D::mad_const(c);
+    typename D::Raw cur = D::fetch_rp(c, rt, rp, wave, lane, wave < c.nkb);
+    i2v bc[8], bq[2][8];
     bload(0u, wave, bc, wave < c.nkb);
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
-        if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, rt, kb + KW, lane, true);
-            bload(0u, kb + KW, bn, true);
-        }
-        D::rows_to_tr(cur, c, rb_ratio<F>(c, row0 + (lane & 15u), kb), tr, lane, rt, kb);
+        D::rows_to_tr(cur, c, mc, rb_ratio<F>(c, row0 + (lane & 15u), kb), tr, lane, rt, kb);
         Stage8 a8[2];
         frag_load(tr, lane, a8);
+#pragma unroll
+        for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bc[ks];
+        if (kb + KW < c.nkb) {
+            cur = D::fetch_rp(c, rt, rp, kb + KW, lane, true);
+            bload(0u, kb + KW, bc, true);
+        }
         float wsr[8];   /* the lane's eight rows' (row, block) scales, where the form has them */
         if constexpr (!BIAS) {
             if constexpr (F::SC == kBf16 && F::LRB == 0) {
@@ -478,8 +502,6 @@ __device__ __forceinline__ void iqr_m16_body(
         }
         float sbw = 0.0f;   /* BIAS: the unit's fold factor before the token's scale */
         if constexpr (BIAS) sbw = fold_f32<F>(c, row0, kb);
-#pragma unroll
-        for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bc[ks];
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) {
             if (j + 1u < NT) bload(j + 1u, kb, bq[(j + 1u) & 1u], true);
@@ -512,9 +534,6 @@ __device__ __forceinline__ void iqr_m16_body(
                 nflush = 0;
             }
         }
-        cur = nxt;
-#pragma unroll
-        for (uint32_t ks = 0; ks < 8; ++ks) bc[ks] = bn[ks];
     }
     /* each wave's partials in its own tile, behind its last transpose's reads */
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
@@ -575,7 +594,7 @@ __device__ __forceinline__ void iqr_m16_body(
             for (uint32_t t = 0; t < 8; ++t) {
                 float a = 0.0f;
 #pragma unroll
-                for (uint32_t w = 0; w < KW; ++w) a += red(w, j)[t * kWave + lane];
+                for (uint32_t w = 0; w < KW; ++w) a += red(half * KW + w, j)[t * kWave + lane];
                 v[t] = a * rs[t];
             }
             if (col < M)
@@ -586,25 +605,25 @@ __device__ __forceinline__ void iqr_m16_body(
     }
 }
 
-template <class F, uint32_t KW, bool GATED, uint32_t NT, class CH>
-__global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) R4D_WAVES(6)
+template <class F, uint32_t KW, bool GATED, uint32_t NT, class CH, uint32_t NR = 1u>
+__global__ __launch_bounds__((GATED ? 2u : NR) * KW * kWave) R4D_WAVES(((GATED ? 2u : NR) * KW >= 8u) ? 4u : 6u)
 void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                     uint16_t* __restrict__ Y, uint32_t N, uint32_t M, uint32_t x_ld, uint32_t xs_ld,
                     GatedOut go) {
     if (CH::on) r4d_chain_wait_vec();
-    iqr_m16_body<F, KW, GATED, NT>(c0, X, XS, Y, N, M, x_ld, xs_ld, go, blockIdx.x, blockIdx.y * 64u);
+    iqr_m16_body<F, KW, GATED, NT, NR>(c0, X, XS, Y, N, M, x_ld, xs_ld, go, blockIdx.x, blockIdx.y * 64u);
     if (CH::on) r4d_chain_done();
 }
 
-template <class F, uint32_t KW, uint32_t NT, class CH>
-__global__ __launch_bounds__(KW * kWave) R4D_WAVES(6)
+template <class F, uint32_t KW, uint32_t NT, class CH, uint32_t NR = 1u>
+__global__ __launch_bounds__(NR * KW * kWave) R4D_WAVES((NR * KW >= 8u) ? 4u : 6u)
 void iqr_m16_multi_kernel(IqrMultiSlices S, uint32_t M) {
     if (CH::on) r4d_chain_wait_vec();
-    const uint32_t b = blockIdx.x;
+    const uint32_t b16 = blockIdx.x * NR;
     uint32_t s = 0, beg = 0;
-    while (s + 1u < S.n && b >= S.end[s]) beg = S.end[s++];
-    iqr_m16_body<F, KW, false, NT>(S.c[s], S.a[s], S.as[s], S.y[s], S.rows[s], M,
-                                   S.a_ld[s], S.sa_ld[s], GatedOut{}, b - beg, blockIdx.y * 64u);
+    while (s + 1u < S.n && b16 >= S.end[s]) beg = S.end[s++];
+    iqr_m16_body<F, KW, false, NT, NR>(S.c[s], S.a[s], S.as[s], S.y[s], S.rows[s], M,
+                                       S.a_ld[s], S.sa_ld[s], GatedOut{}, (b16 - beg) / NR, blockIdx.y * 64u);
     if (CH::on) r4d_chain_done();
 }
 
@@ -939,6 +958,11 @@ struct IqrPre {
     }
 };
 
+struct IqrPreCached {
+    __device__ void begin(uint32_t, uint32_t, uint8_t*) const {}
+    __device__ void end(uint32_t) const {}
+};
+
 template <class F, int RB>
 __global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
 void iqr_prefill_kernel(IqrPre<F> pre, const uint8_t* __restrict__ A, const float* __restrict__ Sa,
@@ -953,6 +977,107 @@ void iqr_prefill_kernel(IqrPre<F> pre, const uint8_t* __restrict__ A, const floa
             (const float*)(sb + cf_off(f, N, K)));
     } else {
         gemm_8a8_prefill_body<RB>(A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, pre);
+    }
+}
+
+template <class F, int RB>
+__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
+void iqr_prefill_cached_kernel(const uint8_t* __restrict__ sb,
+                               const uint8_t* __restrict__ A, const float* __restrict__ Sa,
+                               const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
+                               uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
+                               uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld) {
+    IqrPreCached nop{};
+    if constexpr (F::SC == kRowF32) {
+        constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+        gemm_8a8_prefill_body<0, IqrPreCached, true>(
+            A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, nop, (const float*)sb,
+            (const float*)(sb + cf_off(f, N, K)));
+    } else {
+        gemm_8a8_prefill_body<RB>(A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, nop);
+    }
+}
+
+struct IqrPreMultiCompact {
+    const uint8_t*  a[kIqrMultiMax];
+    const float*    as[kIqrMultiMax];
+    const uint8_t*  W[kIqrMultiMax];
+    const uint8_t*  S[kIqrMultiMax];
+    uint16_t*       y[kIqrMultiMax];
+    uint8_t*        frag_base;
+    unsigned int*   ctl_base;
+    uint32_t        frag_off256[kIqrMultiMax];
+    uint32_t        rows[kIqrMultiMax];
+    uint32_t        a_ld[kIqrMultiMax];
+    uint32_t        sa_ld[kIqrMultiMax];
+    uint16_t        end_bn[kIqrMultiMax];
+    uint16_t        run_tiles[kIqrMultiMax];
+    uint32_t        nbm;
+    uint8_t         n;
+    uint8_t         own_sc;
+    uint8_t         skip_unpack;
+    uint8_t         pad0;
+};
+static_assert(sizeof(IqrPreMultiCompact) <= 352, "fits inside 768-byte AQL kernarg slot");
+
+template <class F, int RB>
+__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
+void iqr_prefill_multi_kernel(IqrPreMultiCompact S, uint32_t M, uint32_t K, uint32_t nkb) {
+    uint32_t bm = blockIdx.x, bn = blockIdx.y;
+    if (gridDim.x > kGroupM) {
+        const uint32_t per = kGroupM * gridDim.y;
+        const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
+        const uint32_t gm = min(gridDim.x - first, kGroupM);
+        bm = first + r % gm;
+        bn = r / gm;
+    }
+    uint32_t s = 0, beg = 0;
+    while (s + 1u < S.n && bn >= S.end_bn[s]) beg = S.end_bn[s++];
+    const uint32_t lbn = bn - beg;
+    const uint32_t N_s = S.rows[s];
+    uint8_t* const fragp = S.frag_base + ((size_t)S.frag_off256[s] << 8);
+    uint16_t* const sc_buf = S.own_sc ? nullptr : (uint16_t*)(fragp + (((size_t)N_s * K + 255u) & ~size_t(255u)));
+    const uint16_t* const ws = sc_buf ? sc_buf : (const uint16_t*)S.S[s];
+    if (S.skip_unpack) {
+        IqrPreCached nop{};
+        if constexpr (F::SC == kRowF32) {
+            constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+            const uint8_t* const sb = S.S[s];
+            gemm_8a8_prefill_body<0, IqrPreCached, true>(
+                S.a[s], S.as[s], (const uint8_t*)fragp, ws, S.y[s],
+                M, K, N_s, S.a_ld[s], S.sa_ld[s], nkb, nop,
+                (const float*)sb, (const float*)(sb + cf_off(f, N_s, K)), 0u, bm, lbn);
+        } else {
+            gemm_8a8_prefill_body<RB>(
+                S.a[s], S.as[s], (const uint8_t*)fragp, ws, S.y[s],
+                M, K, N_s, S.a_ld[s], S.sa_ld[s], nkb, nop,
+                nullptr, nullptr, 0u, bm, lbn);
+        }
+        return;
+    }
+    IqrPre<F> pre{};
+    pre.c.W = S.W[s];
+    pre.c.S = S.S[s];
+    pre.c.N = N_s;
+    pre.c.nkb = nkb;
+    pre.c.run_tiles = S.run_tiles[s];
+    pre.fragp = fragp;
+    pre.sc = sc_buf;
+    pre.ctl = S.ctl_base + 3u * beg;
+    pre.nbm = S.nbm;
+    if constexpr (F::SC == kRowF32) {
+        constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+        const uint8_t* const sb = pre.c.S;
+        gemm_8a8_prefill_body<0, IqrPre<F>, true>(
+            S.a[s], S.as[s], (const uint8_t*)fragp, ws, S.y[s],
+            M, K, N_s, S.a_ld[s], S.sa_ld[s], nkb, pre,
+            (const float*)sb, (const float*)(sb + cf_off(f, N_s, K)), 0u, bm, lbn);
+    } else {
+        gemm_8a8_prefill_body<RB>(
+            S.a[s], S.as[s], (const uint8_t*)fragp, ws, S.y[s],
+            M, K, N_s, S.a_ld[s], S.sa_ld[s], nkb, pre,
+            nullptr, nullptr, 0u, bm, lbn);
     }
 }
 
@@ -973,7 +1098,7 @@ struct Operands {
 template <class F>
 constexpr bool chained_form() {
     return F::KIND == kTrellisMad ||
-           (F::KIND == kTable && F::B == 4 && F::LV == 0 && F::L == 0 && F::LRB == 0 && F::SC == 0);
+           (F::KIND == kTable && (F::B == 4 || F::B == 5) && F::LV == 0 && F::L == 0 && F::LRB == 0 && F::SC == kBf16);
 }
 
 int operands(const RadArgs* a, Operands* g) {
@@ -1026,10 +1151,11 @@ template <class F>
 int gemv_launch(const Operands& g, RadStream stream, const GatedOut* go = nullptr) {
     const uint32_t N = (uint32_t)g.N, M = (uint32_t)g.M;
     const Ctx c = ctx_of(g);
-    /* Four waves a tile where the tiles alone nearly fill the card, eight on narrow weights (M = 1,
-     * 4 bits: gate_up 146.6 / 147.1 us, down 76.0 / 78.4, the 5120 x 6144 outputs 31.4 / 31.9,
-     * attn_k 9.5 / 8.8). */
-    const uint32_t kw = N >= 4096u ? 4u : 8u;
+    /* Wave count per 16-row tile: 8 up to 3072 rows (<= 192 blocks, 1 wave at 3 blocks/WGP);
+     * 2 for N in (6144, 8192] with short K <= 3072 (416 blocks fit in 1 wave with 8 KiB LDS at M=32);
+     * 4 elsewhere (e.g. dflash.fc N=3328 -> 208 <= 384 blocks in 1 wave). */
+    const uint32_t kw = (N > 6144u && N <= 8192u && g.K >= 256 && g.K <= 3072) ? 2u
+                      : (N > 3072u ? 4u : 8u);
     const GatedOut gz = go ? *go : GatedOut{};
     uint16_t* const y = go ? nullptr : (uint16_t*)g.y->data;
     int rc = RAD_E_SHAPE;
@@ -1047,7 +1173,7 @@ int gemv_launch(const Operands& g, RadStream stream, const GatedOut* go = nullpt
          } else {                                                                                \
              R4D_IQR_GV_E(mt_, kw_, R4dUnchained);                                               \
          } } while (0)
-#define R4D_IQR_GVK(mt_) do { if (kw == 4u) R4D_IQR_GV(mt_, 4u); else R4D_IQR_GV(mt_, 8u); } while (0)
+#define R4D_IQR_GVK(mt_) do { if (kw == 2u) R4D_IQR_GV(mt_, 2u); else if (kw == 4u) R4D_IQR_GV(mt_, 4u); else R4D_IQR_GV(mt_, 8u); } while (0)
     switch (M) {
         case 1u: R4D_IQR_GVK(1u); break;
         case 2u: R4D_IQR_GVK(2u); break;
@@ -1069,7 +1195,8 @@ int gemv_launch(const Operands& g, RadStream stream, const GatedOut* go = nullpt
  * trellis under one f32 scale a row or a bf16 scale a (row, 128), the trunk's two. */
 template <class F>
 constexpr bool tiles_form() {
-    return F::KIND == kTrellisMad && F::LRB == 0 && (F::SC == kRowF32 || F::SC == kBf16);
+    return (F::KIND == kTrellisMad && F::LRB == 0 && (F::SC == kRowF32 || F::SC == kBf16)) ||
+           (F::KIND == kTable && (F::B == 4 || F::B == 5) && F::LV == 0 && F::L == 0 && F::LRB == 0 && F::SC == kBf16);
 }
 
 /* The 16-token tile, plain into `g.y` or gated as gemv_launch; plain, a tiles_form serves up to 64
@@ -1088,10 +1215,11 @@ int m16_launch(const Operands& g, RadStream stream, const GatedOut* go = nullptr
     rc = R4D_EMIT(stream, (iqr_m16_kernel<F, kw_, true, nt_, ch_>), dim3(N / 32u, gy),           \
                   dim3(2u * kw_ * kWave), 0, c, (const int8_t*)g.a->data,                         \
                   (const float*)g.as->data, y, N, M, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, gz)
-#define R4D_IQR_M16_P(kw_, nt_, ch_)                                                             \
-    rc = R4D_EMIT(stream, (iqr_m16_kernel<F, kw_, false, nt_, ch_>), dim3(N / 16u),              \
-                  dim3(kw_ * kWave), 0, c, (const int8_t*)g.a->data,                              \
+#define R4D_IQR_M16_PNR(kw_, nt_, ch_, nr_)                                                      \
+    rc = R4D_EMIT(stream, (iqr_m16_kernel<F, kw_, false, nt_, ch_, nr_>), dim3(N / (16u * nr_)), \
+                  dim3(nr_ * kw_ * kWave), 0, c, (const int8_t*)g.a->data,                        \
                   (const float*)g.as->data, y, N, M, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, gz)
+#define R4D_IQR_M16_P(kw_, nt_, ch_) R4D_IQR_M16_PNR(kw_, nt_, ch_, 1u)
 #define R4D_IQR_M16_E(kw_, ch_)                                                                  \
     do { if (go) {                                                                               \
              if (nt == 1u) R4D_IQR_M16_G(kw_, 1u, ch_);                                          \
@@ -1113,11 +1241,15 @@ int m16_launch(const Operands& g, RadStream stream, const GatedOut* go = nullptr
          } else {                                                                                \
              R4D_IQR_M16_E(kw_, R4dUnchained);                                                   \
          } } while (0)
-    if (N >= 4096u) R4D_IQR_M16(4u);
-    else R4D_IQR_M16(8u);
+    const uint32_t kw_m16 = (N > 6144u && N <= 8192u && g.K >= 256 && g.K <= 3072) ? 2u
+                          : (N > 3072u ? 4u : 8u);
+    if (kw_m16 == 2u)      R4D_IQR_M16(2u);
+    else if (kw_m16 == 4u) R4D_IQR_M16(4u);
+    else                   R4D_IQR_M16(8u);
 #undef R4D_IQR_M16
 #undef R4D_IQR_M16_E
 #undef R4D_IQR_M16_P
+#undef R4D_IQR_M16_PNR
 #undef R4D_IQR_M16_G
     return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
@@ -1198,19 +1330,50 @@ long long tiled_scratch(const Form& f, long long N, long long K) {
 template <class F>
 int tiled_launch(const Operands& g, void* scratch, long long scratch_bytes, RadStream stream) {
     const Form f = form(g.word);
-    if (!scratch || scratch_bytes < tiled_scratch(f, g.N, g.K)) return R4D_NO(RAD_E_SHAPE);
+    const long long need = tiled_scratch(f, g.N, g.K);
+    if (!scratch || scratch_bytes < need) return R4D_NO(RAD_E_SHAPE);
     if (g.N % kPBN || (uintptr_t)g.y->data & 15u) return R4D_NO(RAD_E_SHAPE);
     unsigned int* const ctl = r4d_8a8_split_ctr(stream, g.y->data);
     if (!ctl || 3u * (uint32_t)(g.N / kPBN) > 8192u) return R4D_NO(RAD_E_DEVICE);
+    R4dIqrUnpackReq req{};
+    req.stream = stream;
+    req.word = g.word;
+    req.n = 1u;
+    req.K = (uint32_t)g.K;
+    req.rows[0] = (uint32_t)g.N;
+    req.w[0] = g.b->data;
+    req.ws[0] = g.bs->data;
+    req.a0 = g.a->data;
+    req.y0 = g.y->data;
+    req.need_bytes = need;
+    req.is_multi = false;
+    bool hit = false;
+    void* const cbuf = r4d_iqr_unpack_cache_acquire(req, &hit);
+    uint8_t* const use_sc = cbuf ? (uint8_t*)cbuf : (uint8_t*)scratch;
+
+    const dim3 grid((uint32_t)((g.M + kPBM - 1) / kPBM), (uint32_t)(g.N / kPBN), 1);
+    uint16_t* const sc_buf = own_scales_serve(f) ? nullptr : (uint16_t*)(use_sc + align256(g.N * g.K));
+    const uint16_t* const ws = sc_buf ? sc_buf : (const uint16_t*)g.bs->data;
+    int rc;
+    if (hit) {
+#define R4D_IQR_PFC(rb_)                                                                         \
+        rc = R4D_EMIT(stream, (iqr_prefill_cached_kernel<F, rb_>), grid, dim3(kPWaves * kWave),  \
+                      0, (const uint8_t*)g.bs->data, (const uint8_t*)g.a->data,                  \
+                      (const float*)g.as->data, (const uint8_t*)use_sc, ws,                      \
+                      (uint16_t*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N,         \
+                      (uint32_t)g.a_ld, (uint32_t)g.sa_ld, (uint32_t)g.nkb)
+        if constexpr (F::LRB >= 5) R4D_IQR_PFC(32);
+        else if constexpr (F::LRB >= 3) R4D_IQR_PFC(8);
+        else R4D_IQR_PFC(0);
+#undef R4D_IQR_PFC
+        return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+    }
     IqrPre<F> pre;
     pre.c = ctx_of(g);
-    pre.fragp = (uint8_t*)scratch;
-    pre.sc = own_scales_serve(f) ? nullptr : (uint16_t*)(pre.fragp + align256(g.N * g.K));
+    pre.fragp = use_sc;
+    pre.sc = sc_buf;
     pre.ctl = ctl;
-    const dim3 grid((uint32_t)((g.M + kPBM - 1) / kPBM), (uint32_t)(g.N / kPBN), 1);
     pre.nbm = grid.x;
-    const uint16_t* const ws = pre.sc ? pre.sc : (const uint16_t*)g.bs->data;
-    int rc;
 #define R4D_IQR_PF(rb_)                                                                          \
     rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, rb_>), grid, dim3(kPWaves * kWave), 0, pre,     \
                   (const uint8_t*)g.a->data, (const float*)g.as->data, (const uint8_t*)pre.fragp, \
@@ -1331,10 +1494,11 @@ int gated_launch(const Operands& g, const GatedOut& go, RadStream stream) {
 }
 
 template <class F>
-int multi_launch(const IqrMultiSlices& S, uint32_t blocks, uint32_t total_rows, uint32_t M,
+int multi_launch(const IqrMultiSlices& S, uint32_t blocks, uint32_t total_rows, uint32_t K, uint32_t M,
                  bool chain, RadStream stream) {
     if constexpr (in_part<F>()) {
-        const uint32_t kw = total_rows >= 4096u ? 4u : 8u;
+        const uint32_t kw = (total_rows > 6144u && total_rows <= 8192u && K >= 256u && K <= 3072u) ? 2u
+                          : (total_rows > 3072u ? 4u : 8u);
         int rc = RAD_E_SHAPE;
         if (M <= gemv_max<F>()) {
 #define R4D_IQRM_GV_E(mt_, kw_, ch_) \
@@ -1342,7 +1506,7 @@ int multi_launch(const IqrMultiSlices& S, uint32_t blocks, uint32_t total_rows, 
 #define R4D_IQRM_GV(mt_, kw_) \
     do { if constexpr (chained_form<F>()) { if (chain) R4D_IQRM_GV_E(mt_, kw_, r4dchain); else R4D_IQRM_GV_E(mt_, kw_, R4dUnchained); } \
          else { R4D_IQRM_GV_E(mt_, kw_, R4dUnchained); } } while (0)
-#define R4D_IQRM_GVK(mt_) do { if (kw == 4u) R4D_IQRM_GV(mt_, 4u); else R4D_IQRM_GV(mt_, 8u); } while (0)
+#define R4D_IQRM_GVK(mt_) do { if (kw == 2u) R4D_IQRM_GV(mt_, 2u); else if (kw == 4u) R4D_IQRM_GV(mt_, 4u); else R4D_IQRM_GV(mt_, 8u); } while (0)
             switch (M) {
                 case 1u: R4D_IQRM_GVK(1u); break;
                 case 2u: R4D_IQRM_GVK(2u); break;
@@ -1361,8 +1525,14 @@ int multi_launch(const IqrMultiSlices& S, uint32_t blocks, uint32_t total_rows, 
         if (M > (tiles_form<F>() ? 256u : 16u)) return R4D_NO(RAD_E_SHAPE);
         const uint32_t gy = (M + 63u) / 64u;
         const uint32_t nt = gy > 1u ? 4u : (M + 15u) / 16u;
-#define R4D_IQRM_P(kw_, nt_, ch_) \
-    rc = R4D_EMIT(stream, (iqr_m16_multi_kernel<F, kw_, nt_, ch_>), dim3(blocks, gy), dim3(kw_ * kWave), 0, S, M)
+        [[maybe_unused]] bool div2 = true, div4 = true;
+        for (uint32_t si = 0; si < S.n; ++si) {
+            if (S.rows[si] % 32u) div2 = false;
+            if (S.rows[si] % 64u) div4 = false;
+        }
+#define R4D_IQRM_PNR(kw_, nt_, ch_, nr_) \
+    rc = R4D_EMIT(stream, (iqr_m16_multi_kernel<F, kw_, nt_, ch_, nr_>), dim3(blocks / nr_, gy), dim3(nr_ * kw_ * kWave), 0, S, M)
+#define R4D_IQRM_P(kw_, nt_, ch_) R4D_IQRM_PNR(kw_, nt_, ch_, 1u)
 #define R4D_IQRM_E(kw_, ch_) \
     do { if (nt == 1u) R4D_IQRM_P(kw_, 1u, ch_); \
          else if constexpr (tiles_form<F>()) { \
@@ -1373,11 +1543,13 @@ int multi_launch(const IqrMultiSlices& S, uint32_t blocks, uint32_t total_rows, 
 #define R4D_IQRM(kw_) \
     do { if constexpr (chained_form<F>()) { if (chain) R4D_IQRM_E(kw_, r4dchain); else R4D_IQRM_E(kw_, R4dUnchained); } \
          else { R4D_IQRM_E(kw_, R4dUnchained); } } while (0)
-        if (kw == 4u) R4D_IQRM(4u);
-        else          R4D_IQRM(8u);
+        if (kw == 2u)      R4D_IQRM(2u);
+        else if (kw == 4u) R4D_IQRM(4u);
+        else               R4D_IQRM(8u);
 #undef R4D_IQRM
 #undef R4D_IQRM_E
 #undef R4D_IQRM_P
+#undef R4D_IQRM_PNR
         return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
     } else {
         return R4D_NO(RAD_E_UNSUPPORTED);
@@ -1420,6 +1592,75 @@ extern "C" int R4D_IQR_CAT(r4d_iqr_gated_p, R4D_IQR_PART)(const RadArgs* a, RadS
 }
 
 #if R4D_IQR_PART == 0
+#include <atomic>
+void* r4d_iqr_unpack_cache_acquire(const R4dIqrUnpackReq& req, bool* hit_out) {
+    *hit_out = false;
+    static const int kEnable = []() {
+        const char* e = std::getenv("RADIANCE_IQR_UNPACK_CACHE");
+        return (!e || std::atoi(e) != 0) ? 1 : 0;
+    }();
+    if (!kEnable || req.need_bytes <= 0) return nullptr;
+    constexpr long long kSlotCap[2] = { 140LL << 20, 70LL << 20 };
+    int slot_id = -1;
+    if (req.is_multi) {
+        if (req.need_bytes <= kSlotCap[0]) slot_id = 0;
+    } else if (req.need_bytes <= kSlotCap[1]) {
+        slot_id = 1;
+    } else if (req.need_bytes <= kSlotCap[0]) {
+        slot_id = 0;
+    }
+    if (slot_id < 0) return nullptr;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) return nullptr;
+    struct SlotState {
+        void* buf = nullptr;
+        bool alloc_tried = false;
+        bool valid = false;
+        R4dIqrUnpackReq tag{};
+    };
+    struct SpinGuard {
+        std::atomic_flag& f;
+        explicit SpinGuard(std::atomic_flag& fl) : f(fl) {
+            while (f.test_and_set(std::memory_order_acquire)) {}
+        }
+        ~SpinGuard() { f.clear(std::memory_order_release); }
+    };
+    static std::atomic_flag mu = ATOMIC_FLAG_INIT;
+    static SlotState st[8][2];
+    SpinGuard lk(mu);
+    SlotState& s = st[dev][slot_id];
+    if (!s.buf) {
+        if (s.alloc_tried) return nullptr;
+        s.alloc_tried = true;
+        if (hipMalloc(&s.buf, (size_t)kSlotCap[slot_id]) != hipSuccess) {
+            (void)hipGetLastError();
+            s.buf = nullptr;
+            return nullptr;
+        }
+    }
+    bool same_w = (s.valid && s.tag.stream == req.stream && s.tag.word == req.word &&
+                   s.tag.n == req.n && s.tag.K == req.K &&
+                   req.a0 != s.tag.a0 && req.y0 != s.tag.y0);
+    if (same_w) {
+        for (uint32_t i = 0; i < req.n; ++i) {
+            if (s.tag.rows[i] != req.rows[i] || s.tag.w[i] != req.w[i] ||
+                s.tag.ws[i] != req.ws[i]) {
+                same_w = false;
+                break;
+            }
+        }
+    }
+    if (same_w) {
+        /* One-shot: Piece 0 populated this slot; Piece 1 consumes it and clears valid. */
+        s.valid = false;
+        *hit_out = true;
+        return s.buf;
+    }
+    s.valid = true;
+    s.tag = req;
+    return s.buf;
+}
+
 extern "C" int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs* a) {
     const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
     if (N < 1 || K < 1) return 0;
@@ -1428,7 +1669,98 @@ extern "C" int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs* a) {
     f.scale = kE4m3Tensor;
     return (int64_t)tiled_scratch(f, N, K);
 }
+
+extern "C" int64_t r4d_rad_gemm_iqr_multi_tiled_scratch(const RadArgs* a) {
+    static const char* const kN[kIqrMultiMax] = { "N0", "N1", "N2", "N3", "N4" };
+    const long long K = r4d_geti_or(a, "K", 0);
+    if (K < 1) return 0;
+    Form f;
+    f.scale = kE4m3Tensor;
+    long long total = 0;
+    for (uint32_t i = 0; i < kIqrMultiMax; ++i) {
+        const long long Ni = r4d_geti_or(a, kN[i], 0);
+        if (Ni <= 0) break;
+        total += tiled_scratch(f, Ni, K);
+    }
+    return (int64_t)total;
+}
 #endif
+
+namespace {
+template <class F>
+int multi_tiled_part(const IqrMultiSlices& S, const uint8_t* const (&bs_ptr)[kIqrMultiMax],
+                     uint32_t word, uint32_t M, uint32_t K, void* scratch,
+                     long long scratch_bytes, RadStream stream) {
+    if constexpr (!in_part<F>()) return R4D_NO(RAD_E_UNSUPPORTED);
+    else {
+        const Form f = form(word);
+        long long need = 0;
+        uint32_t total_bn = 0;
+        for (uint32_t i = 0; i < S.n; ++i) {
+            if (S.rows[i] % kPBN) return R4D_NO(RAD_E_SHAPE);
+            need += tiled_scratch(f, (long long)S.rows[i], (long long)K);
+            total_bn += S.rows[i] / kPBN;
+        }
+        if (!scratch || scratch_bytes < need) return R4D_NO(RAD_E_SHAPE);
+        unsigned int* const ctl = r4d_8a8_split_ctr(stream, S.y[0]);
+        if (!ctl || 3u * total_bn > 8192u) return R4D_NO(RAD_E_DEVICE);
+        R4dIqrUnpackReq req{};
+        req.stream = stream;
+        req.word = word;
+        req.n = S.n;
+        req.K = K;
+        for (uint32_t i = 0; i < S.n; ++i) {
+            req.rows[i] = S.rows[i];
+            req.w[i] = S.c[i].W;
+            req.ws[i] = bs_ptr[i];
+        }
+        req.a0 = S.a[0];
+        req.y0 = S.y[0];
+        req.need_bytes = need;
+        req.is_multi = true;
+        bool hit = false;
+        void* const cbuf = r4d_iqr_unpack_cache_acquire(req, &hit);
+        uint8_t* const base_sc = cbuf ? (uint8_t*)cbuf : (uint8_t*)scratch;
+
+        const dim3 grid((M + kPBM - 1u) / kPBM, total_bn, 1u);
+        IqrPreMultiCompact P{};
+        P.n = (uint8_t)S.n;
+        P.own_sc = own_scales_serve(f) ? 1u : 0u;
+        P.skip_unpack = hit ? 1u : 0u;
+        P.frag_base = base_sc;
+        P.ctl_base = ctl;
+        P.nbm = grid.x;
+        long long off_bytes = 0;
+        uint32_t acc_bn = 0;
+        for (uint32_t i = 0; i < S.n; ++i) {
+            const long long N = (long long)S.rows[i];
+            P.a[i]           = (const uint8_t*)S.a[i];
+            P.as[i]          = S.as[i];
+            P.W[i]           = S.c[i].W;
+            P.S[i]           = S.c[i].S ? S.c[i].S : bs_ptr[i];
+            P.y[i]           = S.y[i];
+            P.frag_off256[i] = (uint32_t)((size_t)off_bytes >> 8);
+            P.rows[i]        = S.rows[i];
+            P.a_ld[i]        = S.a_ld[i];
+            P.sa_ld[i]       = S.sa_ld[i];
+            P.run_tiles[i]   = (uint16_t)S.c[i].run_tiles;
+            acc_bn          += S.rows[i] / kPBN;
+            P.end_bn[i]      = (uint16_t)acc_bn;
+            off_bytes       += tiled_scratch(f, N, (long long)K);
+        }
+        const uint32_t nkb = K / kBlock;
+        int rc;
+#define R4D_IQR_PFM(rb_)                                                                         \
+        rc = R4D_EMIT(stream, (iqr_prefill_multi_kernel<F, rb_>), grid, dim3(kPWaves * kWave),   \
+                      0, P, M, K, nkb)
+        if constexpr (F::LRB >= 5) R4D_IQR_PFM(32);
+        else if constexpr (F::LRB >= 3) R4D_IQR_PFM(8);
+        else R4D_IQR_PFM(0);
+#undef R4D_IQR_PFM
+        return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+    }
+}
+}  // namespace
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_tiled_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
     Operands g{};
@@ -1450,6 +1782,8 @@ extern "C" int R4D_IQR_CAT(r4d_iqr_multi_p, R4D_IQR_PART)(const RadArgs* a, RadS
     if (!a || !a->t) return R4D_NO(RAD_E_INVAL);
     if (r4d_geti_or(a, "group", (long long)kBlock) != (long long)kBlock) return R4D_NO(RAD_E_SHAPE);
     IqrMultiSlices S{};
+    const uint8_t* bs_ptr[kIqrMultiMax] = {};
+    uint32_t raw_word = 0;
     long long M = -1, K = -1;
     uint32_t blocks = 0, total_rows = 0, kw = 0;
     bool have_kw = false, chain = false;
@@ -1477,6 +1811,8 @@ extern "C" int R4D_IQR_CAT(r4d_iqr_multi_p, R4D_IQR_PART)(const RadArgs* a, RadS
         if (have_kw && kwi != kw) return R4D_NO(RAD_E_UNSUPPORTED);
         have_kw = true;
         kw = kwi;
+        raw_word = g.word;
+        bs_ptr[i] = (const uint8_t*)g.bs->data;
         M = g.M;
         K = g.K;
         chain = g.chain;
@@ -1492,10 +1828,20 @@ extern "C" int R4D_IQR_CAT(r4d_iqr_multi_p, R4D_IQR_PART)(const RadArgs* a, RadS
         S.end[i] = blocks;
         S.n = i + 1;
     }
-    if (S.n == 0 || M < 1 || M > 256) return R4D_NO(RAD_E_SHAPE);
+    if (S.n == 0 || M < 1) return R4D_NO(RAD_E_SHAPE);
+    if (M > 256) {
+#define R4D_IQR_GOT(...)                                                                         \
+        if (in_part<R4D_IQR_T(__VA_ARGS__)>() && kw == R4D_IQR_T(__VA_ARGS__)::word())           \
+            return multi_tiled_part<R4D_IQR_T(__VA_ARGS__)>(                                     \
+                S, bs_ptr, raw_word, (uint32_t)M, (uint32_t)K, a->scratch,                       \
+                (long long)a->scratch_bytes, s);
+        R4D_IQR_FORMS(R4D_IQR_GOT)
+#undef R4D_IQR_GOT
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    }
 #define R4D_IQR_GO(...) \
     if (in_part<R4D_IQR_T(__VA_ARGS__)>() && kw == R4D_IQR_T(__VA_ARGS__)::word()) \
-        return multi_launch<R4D_IQR_T(__VA_ARGS__)>(S, blocks, total_rows, (uint32_t)M, chain, s);
+        return multi_launch<R4D_IQR_T(__VA_ARGS__)>(S, blocks, total_rows, (uint32_t)K, (uint32_t)M, chain, s);
     R4D_IQR_FORMS(R4D_IQR_GO)
 #undef R4D_IQR_GO
     return R4D_NO(RAD_E_UNSUPPORTED);

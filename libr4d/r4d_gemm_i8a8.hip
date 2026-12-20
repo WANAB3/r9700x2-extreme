@@ -852,9 +852,16 @@ struct I8KparSlices {
     const int8_t*   a[kI8MultiMax];
     const float*    as[kI8MultiMax];
     uint16_t*       c[kI8MultiMax];
-    uint32_t        rows[kI8MultiMax], a_ld[kI8MultiMax], sa_ld[kI8MultiMax], end[kI8MultiMax];
+    uint32_t        rows[kI8MultiMax], a_ld[kI8MultiMax], sa_ld[kI8MultiMax], sw_ld[kI8MultiMax], end[kI8MultiMax];
     uint32_t        n;
 };
+
+inline uint32_t i8_kpar_kw(uint32_t N, uint32_t ngrp) {
+    if (N > 6144u && N <= 8192u && ngrp >= 2u && ngrp <= 24u) return 2u;
+    if (ngrp >= 4u) return 4u;
+    if (ngrp >= 2u) return 2u;
+    return 1u;
+}
 
 template <uint32_t KW, uint32_t SB, uint32_t NT, class CH>
 __global__ __launch_bounds__(KW * kWave) R4D_WAVES((KW >= 8u && NT > 2u) ? 4 : 6)
@@ -910,6 +917,26 @@ void gemm_8a8_prefill_row_kernel(const uint8_t* __restrict__ A, const float* __r
                                  uint32_t a_ld, uint32_t sa_ld, uint32_t w_ld, uint32_t sw_ld) {
     gemm_8a8_prefill_body<0, PrefillPlain, false, kBlock, true>(
         A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, PrefillPlain{}, nullptr, nullptr, w_ld);
+}
+
+template <uint32_t SB>
+__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
+void gemm_8a8_prefill_multi_kernel(I8KparSlices S, uint32_t M, uint32_t K) {
+    uint32_t bm = blockIdx.x, bn = blockIdx.y;
+    if (gridDim.x > kGroupM) {
+        const uint32_t per = kGroupM * gridDim.y;
+        const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
+        const uint32_t gm = min(gridDim.x - first, kGroupM);
+        bm = first + r % gm;
+        bn = r / gm;
+    }
+    uint32_t s = 0, beg = 0;
+    while (s + 1u < S.n && bn >= S.end[s]) beg = S.end[s++];
+    gemm_8a8_prefill_body<0, PrefillPlain, false, SB>(
+        (const uint8_t*)S.a[s], S.as[s], S.w[s], S.ws[s], S.c[s],
+        M, K, S.rows[s], S.a_ld[s], S.sa_ld[s], S.sw_ld[s],
+        PrefillPlain{}, nullptr, nullptr, 0u, bm, bn - beg);
 }
 
 // The narrow tile's K width is kFKNarrow (256 B); 128 B loses at every wave count (see `kTPR`), and
@@ -1124,9 +1151,10 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
              else if (knt == 2u) R4D_I8K(kw_, sb_, 2u);                                        \
              else if (knt == 3u) R4D_I8K(kw_, sb_, 3u);                                        \
              else                R4D_I8K(kw_, sb_, 4u); } while (0)
+        const uint32_t kw_sel = i8_kpar_kw((uint32_t)N, ngrp);
 #define R4D_I8K_KW(sb_)                                                                        \
-        do { if (ngrp >= 4u)      R4D_I8K_NT(4u, sb_);                                         \
-             else if (ngrp >= 2u) R4D_I8K_NT(2u, sb_);                                         \
+        do { if (kw_sel == 4u)    R4D_I8K_NT(4u, sb_);                                         \
+             else if (kw_sel == 2u) R4D_I8K_NT(2u, sb_);                                       \
              else                 R4D_I8K_NT(1u, sb_); } while (0)
         if (wide) R4D_I8K_KW(256u); else R4D_I8K_KW(128u);
 #undef R4D_I8K_KW
@@ -1340,14 +1368,30 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
         S.as[i] = (const float*)g.ascale->data;
         S.c[i]  = (uint16_t*)g.y->data;
         S.rows[i]  = (uint32_t)g.N;
-        S.a_ld[i]  = (uint32_t)g.a_ld;
-        S.sa_ld[i] = (uint32_t)g.sa_ld;
+        S.a_ld[i]  = (uint32_t)(g.a_ld ? g.a_ld : g.K);
+        const uint32_t nkb_i = (uint32_t)((g.K + grp - 1) / grp);
+        S.sa_ld[i] = (uint32_t)(g.sa_ld ? g.sa_ld : nkb_i);
+        S.sw_ld[i] = (uint32_t)(g.sw_ld ? g.sw_ld : nkb_i);
         blocks += (uint32_t)(g.N / 16);
         S.end[i] = blocks;
         S.n = i + 1;
     }
-    if (S.n == 0) return R4D_NO(RAD_E_SHAPE);
-    if (M < 1 || M > 64) return R4D_NO(RAD_E_SHAPE);
+    if (S.n == 0 || M < 1) return R4D_NO(RAD_E_SHAPE);
+    if (M > 64) {
+        uint32_t pblocks = 0;
+        for (uint32_t i = 0; i < S.n; ++i) {
+            if (S.rows[i] % kPBN) return R4D_NO(RAD_E_SHAPE);
+            pblocks += S.rows[i] / kPBN;
+            S.end[i] = pblocks;
+        }
+        const dim3 grid(((uint32_t)M + kPBM - 1u) / kPBM, pblocks, 1u);
+        const int prc = wide
+            ? R4D_EMIT(stream, (gemm_8a8_prefill_multi_kernel<256u>), grid,
+                       dim3(kPWaves * kWave), 0, S, (uint32_t)M, (uint32_t)K)
+            : R4D_EMIT(stream, (gemm_8a8_prefill_multi_kernel<kBlock>), grid,
+                       dim3(kPWaves * kWave), 0, S, (uint32_t)M, (uint32_t)K);
+        return prc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_SHAPE;
+    }
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const uint32_t ngrp = (uint32_t)(K / grp);
     const uint32_t nt = ((uint32_t)M + 15u) / 16u;
@@ -1516,8 +1560,9 @@ extern "C" int r4d_rad_gemm_i8a8_gated(const RadArgs* a, RadStream stream) {
     do { if (chain) R4D_I8G_NT(kw_, sb_, r4dchain); else R4D_I8G_NT(kw_, sb_, R4dUnchained); } while (0)
 #define R4D_I8G(kw_)                                                                           \
     do { if (wide) R4D_I8G_SB(kw_, 256u); else R4D_I8G_SB(kw_, kBlock); } while (0)
-    if (ngrp >= 4u)      R4D_I8G(4u);
-    else if (ngrp >= 2u) R4D_I8G(2u);
+    const uint32_t kw_g = i8_kpar_kw((uint32_t)N, ngrp);
+    if (kw_g == 4u)      R4D_I8G(4u);
+    else if (kw_g == 2u) R4D_I8G(2u);
     else                 R4D_I8G(1u);
 #undef R4D_I8G
 #undef R4D_I8G_SB

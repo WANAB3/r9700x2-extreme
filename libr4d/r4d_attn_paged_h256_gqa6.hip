@@ -465,6 +465,8 @@ static int win_tree_operand_at(const RadArgs* a, R4DArgs* r, int opd_idx) {
     r->spec_parent = (const int*)tp->data;
     return RAD_OK;
 }
+extern "C" int r4d_attn_prefill_ghq_h128_gqa16w_bf16kv(const R4DArgs* a, hipStream_t s,
+                                                       const void* gq);
 extern "C" int r4d_rad_attn_decode_ghq_h128_gqa16w_bf16(const RadArgs* a, RadStream s) {
     R4DArgs r;
     const int rc = decode_common(a, &r, 128, 5);
@@ -473,6 +475,15 @@ extern "C" int r4d_rad_attn_decode_ghq_h128_gqa16w_bf16(const RadArgs* a, RadStr
     const int gc = win_gate_quant_args(a, r, &gq, true);
     if (gc != RAD_OK) return gc;
     return r4d_attn_decode_ghq_h128_gqa16w_bf16kv(&r, (hipStream_t)s, &gq);
+}
+extern "C" int r4d_rad_attn_prefill_ghq_h128_gqa16w_bf16(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    const int rc = fill_paged(a, &r, 128);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = win_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return r4d_attn_prefill_ghq_h128_gqa16w_bf16kv(&r, (hipStream_t)s, &gq);
 }
 extern "C" int r4d_rad_attn_tree_decode_h128_gqa16w_bf16(const RadArgs* a, RadStream s) {
     R4DArgs r;

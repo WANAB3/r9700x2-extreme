@@ -10343,7 +10343,8 @@ TEST(gemma4_31b_dflash2_folds_each_residual_add_into_the_next_norm) {
         const std::vector<std::string> ops = issued_ops(b, *v[0]);
         CHECK_EQ(count_issued(ops, "add_rmsnorm"), off ? 0 : 2 * L);
         CHECK_EQ(count_issued(ops, "add"), off ? 2 * L : 0);
-        CHECK_EQ(count_issued(ops, "rmsnorm"), off ? 2 * L + 1 : 1);
+        CHECK_EQ(count_issued(ops, "rmsnorm") + count_issued(ops, "rmsnorm_had_quant_i8g"),
+                 off ? 2 * L + 1 : 1);
     }
 }
 
@@ -10375,8 +10376,9 @@ TEST(gemma4_31b_dflash2_fuses_conv_with_had_quant_and_add_rmsnorm) {
         CHECK_EQ(count_issued(ops, "dflash_conv"), (have_q ? 0 : 2 * L) + (have_an ? 0 : 2 * L));
         CHECK_EQ(count_issued(ops, "add_rmsnorm"), have_an ? 0 : 2 * L);
         CHECK_EQ(count_issued(ops, "add"), 0);
-        CHECK_EQ(count_issued(ops, "rmsnorm"), 1);
-        CHECK_EQ(count_issued(ops, "had_quant_act_i8g"), have_q ? L : 3 * L);
+        CHECK_EQ(count_issued(ops, "rmsnorm") + count_issued(ops, "rmsnorm_had_quant_i8g"), 1);
+        CHECK_EQ(count_issued(ops, "had_quant_act_i8g"),
+                 (have_q ? L : 3 * L) + (have_an ? 0 : 2 * L - 1));
     }
 
     /* Short block (block_lo = 8 beside block = 16): both fused ops issue at the pass's block_size. */

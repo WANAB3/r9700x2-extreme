@@ -554,7 +554,11 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     float eps, float post_eps, float wadd, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
     int slot_stride16, int drain, int acq, unsigned int nbw, long stage,
     const float* __restrict__ cvec_v = nullptr, long cvec_v_len = 0,
-    const int32_t* __restrict__ cvec_on = nullptr, float cvec_scale = 0.0f) {
+    const int32_t* __restrict__ cvec_on = nullptr, float cvec_scale = 0.0f,
+    unsigned int* __restrict__ subrow_bar = nullptr) {
+    if constexpr (WIRE == 0) {
+        if (!stage) r4d_ar_link_wake(peer_flags, nbw);
+    }
     if (CH::on) r4d_chain_wait();
     __shared__ float lds[THR / kWave];
     __shared__ unsigned int s_seq, s_slot;
@@ -562,8 +566,10 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
         s_row[(WIRE == 0 && POST && RES && HI8 && QZ) ? 8192 : 1];
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const uint32_t tid = threadIdx.x;
+    const bool subrow = (WIRE == 0 && subrow_bar != nullptr);
     /* Integer arithmetic only, so both ranks land on the same split. */
-    const int r0 = (int)(((long)b * M) / nb), r1 = (int)(((long)(b + 1) * M) / nb);
+    const int r0 = subrow ? ((b < M) ? b : M) : (int)(((long)b * M) / nb);
+    const int r1 = subrow ? ((b < M) ? (b + 1) : M) : (int)(((long)(b + 1) * M) / nb);
     /* Chunks per row and this block's window into the global chunk numbering, derived identically
      * on both ranks from (M, nb, n). */
     const int cpr = WIRE ? (int)(PAD ? (n + ARQ_CE - 1) / ARQ_CE : n / ARQ_CE) : 0;
@@ -572,6 +578,29 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     const int c00 = r0 * cpr, cpb = (r1 - r0) * cpr;
     const uint32_t lane = tid & (ARQ_WV - 1), wave = tid / ARQ_WV;
     const int lig = (int)(lane & (ARQ_LPG - 1)), gw = (int)(lane / ARQ_LPG);
+
+    constexpr int kArqRegCap = 4;
+    int4 loc_x[kArqRegCap];
+    int4 loc_p[kArqRegCap];
+    int4 loc_r[kArqRegCap];
+    bool x_cached = false;
+    bool p2p_fast = false;
+    if constexpr (WIRE == 0) {
+        const int wpr0 = (int)(n >> 3);
+        p2p_fast = (!subrow && !stage && (n & 7u) == 0u && (((uintptr_t)x & 15u) == 0u) &&
+                    (r1 - r0) == 1 && wpr0 <= kArqRegCap * (int)THR);
+        x_cached = (p2p_fast && POST && RES && HI8 && QZ && n <= 8192u && (r_ld & 7u) == 0u &&
+                    ((((uintptr_t)res | (uintptr_t)wp) & 15u) == 0u));
+        if (p2p_fast) {
+            const int wbeg0 = r0 * wpr0, wend0 = r1 * wpr0;
+            const int4* const in4 = (const int4*)x;
+#pragma unroll
+            for (int it = 0; it < kArqRegCap; ++it) {
+                const int k = wbeg0 + (int)tid + it * (int)THR;
+                if (k < wend0) loc_x[it] = in4[k];
+            }
+        }
+    }
 
     r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);   /* device-resident, replay-safe */
     const unsigned int sq = s_seq;
@@ -591,31 +620,48 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     unsigned int* const Lpk = (unsigned int*)loc_pack;
     float* const Lsc = (float*)(loc_pack + loc_scale_off);
 
-    constexpr int kArqRegCap = 4;
-    int4 loc_x[kArqRegCap];
-    bool x_cached = false;
     unsigned int hck = 0u;   // the push check (r4d_ar_seq.h)
     if constexpr (WIRE == 0) {
-        /* Push my rows into the peer's slot. `x` is a tight [M][n] of bf16 (the launcher refuses a
-         * pitched one), so a row range is a 16B-word range. When a block owns 1 row and wpr fits
-         * in kArqRegCap * THR, hold the local words in registers across the P2P spin-wait. */
         const int wpr = (int)(n >> 3);
-        const int wbeg = r0 * wpr, wend = r1 * wpr;
-        x_cached = (POST && RES && HI8 && QZ && n <= 8192u && (r1 - r0) == 1 &&
-                    wpr <= kArqRegCap * (int)THR);
-        const int4* const in4 = (const int4*)x;
-        if (x_cached) {
+        const int total_w4 = M * wpr;
+        const int wbeg = subrow ? (int)(((long)b * total_w4) / nb) : (r0 * wpr);
+        const int wend = subrow ? (int)(((long)(b + 1) * total_w4) / nb) : (r1 * wpr);
+        if (p2p_fast) {
+            const int4* const m4 = (const int4*)ms;
+            const int4* const rr4_pre = x_cached ? (const int4*)(res + (size_t)r0 * r_ld) : nullptr;
+            r4d_ar_word_handshake_w(peer_flags, my_flags, nbw, s_slot, (unsigned)b, sq, drain,
+                [&](unsigned int& hh) {
 #pragma unroll
-            for (int it = 0; it < kArqRegCap; ++it) {
-                const int k = wbeg + (int)tid + it * (int)THR;
-                if (k < wend) {
-                    const int4 v = in4[k];
-                    loc_x[it] = v;
-                    ps[k] = v;
-                    hck += r4d_archk_u4(v, 4u * (unsigned)k);
-                }
-            }
+                    for (int it = 0; it < kArqRegCap; ++it) {
+                        const int k = wbeg + (int)tid + it * (int)THR;
+                        if (k < wend) {
+                            ps[k] = loc_x[it];
+                            hh += r4d_archk_u4(loc_x[it], 4u * (unsigned)k);
+                        }
+                    }
+                },
+                [&]() {
+                    if (x_cached) {
+#pragma unroll
+                        for (int it = 0; it < kArqRegCap; ++it) {
+                            const int lk = (int)tid + it * (int)THR;
+                            if (lk < wpr) loc_r[it] = rr4_pre[lk];
+                        }
+                    }
+                },
+                [&](unsigned int& hh) {
+#pragma unroll
+                    for (int it = 0; it < kArqRegCap; ++it) {
+                        const int k = wbeg + (int)tid + it * (int)THR;
+                        if (k < wend) {
+                            const int4 pv = m4[k];
+                            loc_p[it] = pv;
+                            hh += r4d_archk_u4(pv, 4u * (unsigned)k);
+                        }
+                    }
+                });
         } else {
+            const int4* const in4 = (const int4*)x;
             for (int k = wbeg + (int)tid; k < wend; k += (int)THR) {
                 const int4 v = in4[k];
                 ps[k] = v;
@@ -700,6 +746,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                 Lpk[((size_t)c * ARQ_NWORD + wi) * ARQ_WV + lane] = acc[wi];
         }
     }
+    if (!p2p_fast) {
     r4d_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, sq);
     /* The drain modes are r4d_ar_oneshot_2rank_exact's, selected by the same variant table. */
     if (drain == 1) __threadfence_system();
@@ -711,7 +758,8 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
         unsigned long long z = 0;
         /* A handshake that cannot complete is a lockstep violation; trap rather than sum a slot the
          * peer never filled. */
-        while (r4d_ar_seq_behind(arq_load_acq(&my_flags[b]), sq)) {
+        while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                                   __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
             if (++z > R4D_ARQ_SPIN_MAX) __builtin_trap();
         }
     }
@@ -720,8 +768,11 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     r4d_archk_wait(my_flags, nbw, s_slot, (unsigned)b, sq, [&](unsigned int& h) {
         if constexpr (WIRE == 0) {
             const int wpr = (int)(n >> 3);
+            const int total_w4 = M * wpr;
+            const int wbeg = subrow ? (int)(((long)b * total_w4) / nb) : (r0 * wpr);
+            const int wend = subrow ? (int)(((long)(b + 1) * total_w4) / nb) : (r1 * wpr);
             const int4* const m4 = (const int4*)ms;
-            for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR)
+            for (int k = wbeg + (int)tid; k < wend; k += (int)THR)
                 h += r4d_archk_u4(r4d_archk_keep(&m4[k], md), 4u * (unsigned)k);
         } else {
             for (int ci = (int)wave; ci < cpb; ci += (int)(THR / ARQ_WV)) {
@@ -757,6 +808,34 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     ms = r4d_archk_moved(ms, md);
     m_pay = r4d_archk_moved(m_pay, md);
     m_sc = r4d_archk_moved(m_sc, md);
+    }
+    if constexpr (WIRE == 0) {
+        if (subrow) {
+            __syncthreads();
+            if (tid == 0) {
+                const unsigned int ph = __hip_atomic_load(
+                    &subrow_bar[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                const unsigned int old = __hip_atomic_fetch_add(
+                    &subrow_bar[0], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                if (old + 1u == (unsigned int)nb) {
+                    __hip_atomic_store(&subrow_bar[0], 0u, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_AGENT);
+                    __hip_atomic_store(&subrow_bar[1], ph + 1u, __ATOMIC_RELEASE,
+                                       __HIP_MEMORY_SCOPE_AGENT);
+                } else {
+                    unsigned long long bz = 0;
+                    while (__hip_atomic_load(&subrow_bar[1], __ATOMIC_ACQUIRE,
+                                             __HIP_MEMORY_SCOPE_AGENT) == ph) {
+                        __builtin_amdgcn_s_sleep(1);
+                        if (++bz > R4D_ARQ_SPIN_MAX) __builtin_trap();
+                    }
+                }
+            }
+            __syncthreads();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            if (acq) __threadfence_system();
+        }
+    }
 
     if constexpr (WIRE == 6) {
         /* Reduce: unpack both halves of every chunk this block owns, add in fp32, inverse-rotate,
@@ -843,7 +922,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                     for (int it = 0; it < kArqRegCap; ++it) {
                         const int k = (int)tid + it * (int)THR;
                         if (k < wpr) {
-                            const int4 va = arq_bf16x8_add(loc_x[it], pr4[k]);
+                            const int4 va = arq_bf16x8_add(loc_x[it], loc_p[it]);
                             xr4[k] = va;
                             sr4[k] = va;
                         }
@@ -855,36 +934,67 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                         sr4[k] = va;
                     }
                 }
-                __syncthreads();
+                r4d_lds_barrier();
                 const float s1s = lanes_sumsq(s_row, n);
                 const float peps = post_eps > 0.0f ? post_eps : eps;
                 const float s1 = rsqrtf(block_sum<THR / kWave>(s1s, lds) / (float)n + peps);
-                __syncthreads();
+                r4d_lds_barrier();
 
                 int4* const rr4 = (int4*)rr;
-                for (int k = (int)tid; k < wpr; k += (int)THR) {
-                    union { int4 v; uint16_t u[8]; } ua, ur, uh;
-                    ua.v = sr4[k];
-                    ur.v = rr4[k];
-                    if constexpr (WF32) {
-                        const float4 g0 = ((const float4*)wp)[2 * k + 0];
-                        const float4 g1 = ((const float4*)wp)[2 * k + 1];
-                        const float gf[8] = { g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w };
+                if (x_cached) {
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) {
-                            const uint16_t pv = f2bf(bf2f(ua.u[j]) * s1 * (gf[j] + wadd));
-                            uh.u[j] = f2bf(bf2f(ur.u[j]) + bf2f(pv));
-                        }
-                    } else {
-                        union { int4 v; uint16_t u[8]; } uw;
-                        uw.v = ((const int4*)wp)[k];
+                    for (int it = 0; it < kArqRegCap; ++it) {
+                        const int k = (int)tid + it * (int)THR;
+                        if (k < wpr) {
+                            union { int4 v; uint16_t u[8]; } ua, ur, uh;
+                            ua.v = sr4[k];
+                            ur.v = loc_r[it];
+                            if constexpr (WF32) {
+                                const float4 g0 = ((const float4*)wp)[2 * k + 0];
+                                const float4 g1 = ((const float4*)wp)[2 * k + 1];
+                                const float gf[8] = { g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w };
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) {
-                            const uint16_t pv = f2bf(bf2f(ua.u[j]) * s1 * (bf2f(uw.u[j]) + wadd));
-                            uh.u[j] = f2bf(bf2f(ur.u[j]) + bf2f(pv));
+                                for (int j = 0; j < 8; ++j) {
+                                    const uint16_t pv = f2bf(bf2f(ua.u[j]) * s1 * (gf[j] + wadd));
+                                    uh.u[j] = f2bf(bf2f(ur.u[j]) + bf2f(pv));
+                                }
+                            } else {
+                                union { int4 v; uint16_t u[8]; } uw;
+                                uw.v = ((const int4*)wp)[k];
+#pragma unroll
+                                for (int j = 0; j < 8; ++j) {
+                                    const uint16_t pv = f2bf(bf2f(ua.u[j]) * s1 * (bf2f(uw.u[j]) + wadd));
+                                    uh.u[j] = f2bf(bf2f(ur.u[j]) + bf2f(pv));
+                                }
+                            }
+                            sr4[k] = uh.v;
                         }
                     }
-                    sr4[k] = uh.v;
+                } else {
+                    for (int k = (int)tid; k < wpr; k += (int)THR) {
+                        union { int4 v; uint16_t u[8]; } ua, ur, uh;
+                        ua.v = sr4[k];
+                        ur.v = rr4[k];
+                        if constexpr (WF32) {
+                            const float4 g0 = ((const float4*)wp)[2 * k + 0];
+                            const float4 g1 = ((const float4*)wp)[2 * k + 1];
+                            const float gf[8] = { g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w };
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                const uint16_t pv = f2bf(bf2f(ua.u[j]) * s1 * (gf[j] + wadd));
+                                uh.u[j] = f2bf(bf2f(ur.u[j]) + bf2f(pv));
+                            }
+                        } else {
+                            union { int4 v; uint16_t u[8]; } uw;
+                            uw.v = ((const int4*)wp)[k];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                const uint16_t pv = f2bf(bf2f(ua.u[j]) * s1 * (bf2f(uw.u[j]) + wadd));
+                                uh.u[j] = f2bf(bf2f(ur.u[j]) + bf2f(pv));
+                            }
+                        }
+                        sr4[k] = uh.v;
+                    }
                 }
 
                 const int32_t sw = (cvec_v && cvec_on) ? cvec_on[row] : 0;
@@ -918,7 +1028,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                     __syncthreads();
                 }
                 for (int k = (int)tid; k < wpr; k += (int)THR) rr4[k] = sr4[k];
-                if (sw == 0) __syncthreads();
+                if (sw == 0) r4d_lds_barrier();
 
                 const float ss_lds = lanes_sumsq(s_row, n);
                 const float rs = rsqrtf(block_sum<THR / kWave>(ss_lds, lds) / (float)n + eps);
@@ -929,13 +1039,25 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                 continue;
             }
         }
+        if constexpr (WIRE == 0) {
+            if (p2p_fast && !x_cached) {
+                const int wpr = (int)(n >> 3);
+                int4* const xr4 = (int4*)xr;
+#pragma unroll
+                for (int it = 0; it < kArqRegCap; ++it) {
+                    const int k = (int)tid + it * (int)THR;
+                    if (k < wpr) xr4[k] = arq_bf16x8_add(loc_x[it], loc_p[it]);
+                }
+                __syncthreads();
+            }
+        }
         if constexpr (POST && RES) {
             /* Pass one reduces and takes the sum's sum of squares; pass two post-norms it, adds it
              * into the stream and takes the stream's. Each thread reads back only its own columns. */
             float s1s = 0.0f;
             for (uint32_t i = tid; i < n; i += THR) {
                 uint16_t a;
-                if constexpr (WIRE == 0) { a = f2bf(bf2f(xr[i]) + bf2f(pr[i])); xr[i] = a; }
+                if constexpr (WIRE == 0) { if (p2p_fast) a = xr[i]; else { a = f2bf(bf2f(xr[i]) + bf2f(pr[i])); xr[i] = a; } }
                 else                     { a = xr[i]; }
                 if constexpr (THR == kR4dSumLanes) { const float av = bf2f(a); s1s += av * av; }
             }
@@ -1002,7 +1124,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
             /* The exact wire reduces here, in the norm's first pass; the compressed one already
              * reduced into `x`. */
             uint16_t a;
-            if constexpr (WIRE == 0) { a = f2bf(bf2f(xr[i]) + bf2f(pr[i])); xr[i] = a; }
+            if constexpr (WIRE == 0) { if (p2p_fast) a = xr[i]; else { a = f2bf(bf2f(xr[i]) + bf2f(pr[i])); xr[i] = a; } }
             else                     { a = xr[i]; }
             float v;
             if (RES) { const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(a)); rr[i] = h; v = bf2f(h); }
@@ -1035,25 +1157,33 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
     unsigned int* seq_ctrs, int M, uint32_t n, uint32_t nkb, float eps, float post_eps, float wadd,
     int slot_stride16, int drain, int acq, unsigned int nbw, long stage, int rank, int rs_ag,
     const float* __restrict__ cvec_v, long cvec_v_len, const int32_t* __restrict__ cvec_on,
-    float cvec_scale) {
+    float cvec_scale, void* __restrict__ stage_s1 = nullptr) {
+    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
     __shared__ float lds[kThr / kWave];
     __shared__ unsigned int s_seq, s_slot;
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const uint32_t tid = threadIdx.x;
-    const int half = M >> 1;
-    const int my_r0 = rank * half, peer_r0 = (1 - rank) * half;
-    const int b0 = (int)(((long)b * half) / nb), b1 = (int)(((long)(b + 1) * half) / nb);
+    const int r0_rows = (M + 1) >> 1, r1_rows = M - r0_rows;
+    const int my_r0 = (rank == 0) ? 0 : r0_rows;
+    const int my_rows = (rank == 0) ? r0_rows : r1_rows;
+    const int peer_r0 = (rank == 0) ? r0_rows : 0;
+    const int peer_rows = (rank == 0) ? r1_rows : r0_rows;
+    const int my_b0 = (int)(((long)b * my_rows) / nb), my_b1 = (int)(((long)(b + 1) * my_rows) / nb);
+    const int peer_b0 = (int)(((long)b * peer_rows) / nb), peer_b1 = (int)(((long)(b + 1) * peer_rows) / nb);
     const long md = r4d_archk_md(stage, my_base);
 
-    // ---- Shot 1: push peer's M/2 BF16 rows of x, receive my M/2 BF16 rows from peer.
+    // ---- Shot 1: push peer's rows of x, receive my rows from peer.
     r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
     const unsigned int sq1 = s_seq, slot1 = s_slot;
     int4* const ps1 = peer_base + (size_t)slot1 * slot_stride16;
     const int4* ms1 = my_base + (size_t)slot1 * slot_stride16;
+    const long md1 = md ? md : (stage_s1 ? (long)reinterpret_cast<uintptr_t>(stage_s1) -
+                                           (long)reinterpret_cast<uintptr_t>(ms1)
+                                         : 0L);
     const int wpr = (int)(n >> 3);
     unsigned int hck1 = 0u;
     const int4* const in4 = (const int4*)(x + (size_t)peer_r0 * n);
-    for (int k = b0 * wpr + (int)tid; k < b1 * wpr; k += (int)kThr) {
+    for (int k = peer_b0 * wpr + (int)tid; k < peer_b1 * wpr; k += (int)kThr) {
         const int4 v = in4[k];
         ps1[k] = v;
         hck1 += r4d_archk_u4(v, 4u * (unsigned)k);
@@ -1066,24 +1196,25 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
         if (drain == 2) __threadfence_system();
         arq_store_rel(&peer_flags[b], sq1);
         unsigned long long z = 0;
-        while (r4d_ar_seq_behind(arq_load_acq(&my_flags[b]), sq1)) {
+        while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                                   __HIP_MEMORY_SCOPE_SYSTEM), sq1)) {
             if (++z > R4D_ARQ_SPIN_MAX) __builtin_trap();
         }
     }
     __syncthreads();
     if (acq) __threadfence_system();
     r4d_archk_wait(my_flags, nbw, slot1, (unsigned)b, sq1, [&](unsigned int& h) {
-        for (int k = b0 * wpr + (int)tid; k < b1 * wpr; k += (int)kThr)
-            h += r4d_archk_u4(r4d_archk_keep(&ms1[k], md), 4u * (unsigned)k);
+        for (int k = my_b0 * wpr + (int)tid; k < my_b1 * wpr; k += (int)kThr)
+            h += r4d_archk_u4(r4d_archk_keep(&ms1[k], md1), 4u * (unsigned)k);
     });
-    ms1 = r4d_archk_moved(ms1, md);
+    ms1 = r4d_archk_moved(ms1, md1);
 
-    // ---- Local compute on owned M/2 rows [my_r0 + b0, my_r0 + b1).
+    // ---- Local compute on owned rows [my_r0 + my_b0, my_r0 + my_b1).
     __shared__ __attribute__((aligned(16))) uint16_t s_rs_row[8192];
     const uint16_t* __restrict__ P1 = (const uint16_t*)ms1;
     const float peps = post_eps > 0.0f ? post_eps : eps;
     const bool use_lds_rs = (n <= 8192u && (n & 7u) == 0u && (((uintptr_t)wp & 15u) == 0u));
-    for (int r = b0; r < b1; ++r) {
+    for (int r = my_b0; r < my_b1; ++r) {
         if (use_lds_rs) {
             const int row = my_r0 + r;
             int4* const xr4 = (int4*)(x + (size_t)row * n);
@@ -1096,10 +1227,10 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
                 xr4[k] = va;
                 sr4[k] = va;
             }
-            __syncthreads();
+            r4d_lds_barrier();
             const float s1s = lanes_sumsq(s_rs_row, n);
             const float s1 = rsqrtf(block_sum<kThr / kWave>(s1s, lds) / (float)n + peps);
-            __syncthreads();
+            r4d_lds_barrier();
             for (int k = (int)tid; k < r_wpr; k += (int)kThr) {
                 union { int4 v; uint16_t u[8]; } ua, ur, uh;
                 ua.v = sr4[k];
@@ -1155,7 +1286,7 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
                 __syncthreads();
             }
             for (int k = (int)tid; k < r_wpr; k += (int)kThr) rr4[k] = sr4[k];
-            if (sw == 0) __syncthreads();
+            if (sw == 0) r4d_lds_barrier();
             const float ss = lanes_sumsq(s_rs_row, n);
             const float rs = rsqrtf(block_sum<kThr / kWave>(ss, lds) / (float)n + eps);
             norm_quant_row<WF32, kThr, true, SUB, true>(
@@ -1226,40 +1357,42 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
         __syncthreads();
     }
 
-    // ---- Shot 2: All-Gather owned M/2 rows of (q, s[, res]) into peer's slot, unpack peer's half.
+    // ---- Shot 2: All-Gather owned rows of (q, s[, res]) into peer's slot, unpack peer's rows in 1 read.
     r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
     const unsigned int sq2 = s_seq, slot2 = s_slot;
     int4* const ps2 = peer_base + (size_t)slot2 * slot_stride16;
     const int4* ms2 = my_base + (size_t)slot2 * slot_stride16;
     const int q_wpr = (int)(n >> 4);
     const int r_wpr = (int)(n >> 3);
-    const size_t q_words16 = (size_t)half * q_wpr;
-    const size_t r_words16 = (rs_ag == 2) ? (size_t)half * r_wpr : 0u;
+    const size_t my_q_words16 = (size_t)my_rows * q_wpr;
+    const size_t my_r_words16 = (rs_ag == 2) ? (size_t)my_rows * r_wpr : 0u;
+    const size_t peer_q_words16 = (size_t)peer_rows * q_wpr;
+    const size_t peer_r_words16 = (rs_ag == 2) ? (size_t)peer_rows * r_wpr : 0u;
     unsigned int hck2 = 0u;
 
     const int4* const my_q4 = (const int4*)(q + (size_t)my_r0 * n);
-    for (int k = b0 * q_wpr + (int)tid; k < b1 * q_wpr; k += (int)kThr) {
+    for (int k = my_b0 * q_wpr + (int)tid; k < my_b1 * q_wpr; k += (int)kThr) {
         const int4 v = my_q4[k];
         ps2[k] = v;
         hck2 += r4d_archk_u4(v, 4u * (unsigned)k);
     }
     if (rs_ag == 2) {
-        int4* const ps2_r = ps2 + q_words16;
+        int4* const ps2_r = ps2 + my_q_words16;
         const int4* const my_r4 = (const int4*)(res + (size_t)my_r0 * n);
-        const unsigned int r_dw_off = (unsigned)(4u * q_words16);
-        for (int k = b0 * r_wpr + (int)tid; k < b1 * r_wpr; k += (int)kThr) {
+        const unsigned int r_dw_off = (unsigned)(4u * my_q_words16);
+        for (int k = my_b0 * r_wpr + (int)tid; k < my_b1 * r_wpr; k += (int)kThr) {
             const int4 v = my_r4[k];
             ps2_r[k] = v;
             hck2 += r4d_archk_u4(v, r_dw_off + 4u * (unsigned)k);
         }
     }
-    uint32_t* const ps2_s = (uint32_t*)(ps2 + q_words16 + r_words16);
+    uint32_t* const ps2_s = (uint32_t*)(ps2 + my_q_words16 + my_r_words16);
     const uint32_t* const my_su = (const uint32_t*)(s + (size_t)my_r0 * nkb);
-    const unsigned int s_dw_off = (unsigned)(4u * (q_words16 + r_words16));
-    for (int k = b0 * (int)nkb + (int)tid; k < b1 * (int)nkb; k += (int)kThr) {
+    const unsigned int my_s_dw_off = (unsigned)(4u * (my_q_words16 + my_r_words16));
+    for (int k = my_b0 * (int)nkb + (int)tid; k < my_b1 * (int)nkb; k += (int)kThr) {
         const uint32_t v = my_su[k];
         ps2_s[k] = v;
-        hck2 += r4d_archk_mix(v, s_dw_off + (unsigned)k);
+        hck2 += r4d_archk_mix(v, my_s_dw_off + (unsigned)k);
     }
 
     r4d_archk_put(hck2, peer_flags, nbw, slot2, (unsigned)b, sq2);
@@ -1270,37 +1403,39 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
         if (drain == 2) __threadfence_system();
         arq_store_rel(&peer_flags[b], sq2);
         unsigned long long z = 0;
-        while (r4d_ar_seq_behind(arq_load_acq(&my_flags[b]), sq2)) {
+        while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                                   __HIP_MEMORY_SCOPE_SYSTEM), sq2)) {
             if (++z > R4D_ARQ_SPIN_MAX) __builtin_trap();
         }
     }
     __syncthreads();
     if (acq) __threadfence_system();
-    r4d_archk_wait(my_flags, nbw, slot2, (unsigned)b, sq2, [&](unsigned int& h) {
-        for (int k = b0 * q_wpr + (int)tid; k < b1 * q_wpr; k += (int)kThr)
-            h += r4d_archk_u4(r4d_archk_keep(&ms2[k], md), 4u * (unsigned)k);
-        if (rs_ag == 2) {
-            const int4* const ms2_r = ms2 + q_words16;
-            const unsigned int r_dw_off = (unsigned)(4u * q_words16);
-            for (int k = b0 * r_wpr + (int)tid; k < b1 * r_wpr; k += (int)kThr)
-                h += r4d_archk_u4(r4d_archk_keep(&ms2_r[k], md), r_dw_off + 4u * (unsigned)k);
-        }
-        const uint32_t* const ms2_su = (const uint32_t*)(ms2 + q_words16 + r_words16);
-        for (int k = b0 * (int)nkb + (int)tid; k < b1 * (int)nkb; k += (int)kThr)
-            h += r4d_archk_mix(r4d_archk_keep(&ms2_su[k], md), s_dw_off + (unsigned)k);
-    });
-    ms2 = r4d_archk_moved(ms2, md);
-
     int4* const peer_q4 = (int4*)(q + (size_t)peer_r0 * n);
-    for (int k = b0 * q_wpr + (int)tid; k < b1 * q_wpr; k += (int)kThr) peer_q4[k] = ms2[k];
-    if (rs_ag == 2) {
-        const int4* const ms2_r = ms2 + q_words16;
-        int4* const peer_r4 = (int4*)(res + (size_t)peer_r0 * n);
-        for (int k = b0 * r_wpr + (int)tid; k < b1 * r_wpr; k += (int)kThr) peer_r4[k] = ms2_r[k];
-    }
-    const uint32_t* const ms2_su = (const uint32_t*)(ms2 + q_words16 + r_words16);
+    int4* const peer_r4 = (rs_ag == 2) ? (int4*)(res + (size_t)peer_r0 * n) : nullptr;
     uint32_t* const peer_su = (uint32_t*)(s + (size_t)peer_r0 * nkb);
-    for (int k = b0 * (int)nkb + (int)tid; k < b1 * (int)nkb; k += (int)kThr) peer_su[k] = ms2_su[k];
+    const unsigned int peer_s_dw_off = (unsigned)(4u * (peer_q_words16 + peer_r_words16));
+    r4d_archk_wait(my_flags, nbw, slot2, (unsigned)b, sq2, [&](unsigned int& h) {
+        for (int k = peer_b0 * q_wpr + (int)tid; k < peer_b1 * q_wpr; k += (int)kThr) {
+            const int4 v = ms2[k];
+            peer_q4[k] = v;
+            h += r4d_archk_u4(v, 4u * (unsigned)k);
+        }
+        if (rs_ag == 2) {
+            const int4* const ms2_r = ms2 + peer_q_words16;
+            const unsigned int r_dw_off = (unsigned)(4u * peer_q_words16);
+            for (int k = peer_b0 * r_wpr + (int)tid; k < peer_b1 * r_wpr; k += (int)kThr) {
+                const int4 v = ms2_r[k];
+                peer_r4[k] = v;
+                h += r4d_archk_u4(v, r_dw_off + 4u * (unsigned)k);
+            }
+        }
+        const uint32_t* const ms2_su = (const uint32_t*)(ms2 + peer_q_words16 + peer_r_words16);
+        for (int k = peer_b0 * (int)nkb + (int)tid; k < peer_b1 * (int)nkb; k += (int)kThr) {
+            const uint32_t v = ms2_su[k];
+            peer_su[k] = v;
+            h += r4d_archk_mix(v, peer_s_dw_off + (unsigned)k);
+        }
+    });
 }
 
 }  // namespace
@@ -1550,20 +1685,38 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
     if (cvec_v && (!hi8 || !wp || !res || wire != 0 || !qz)) return -14;
     static const int kPipeNb = []() {
         const char* e = std::getenv("RADIANCE_MUSE_PIPE_NB");
-        const int v = e ? std::atoi(e) : 8;
-        return (v >= 1 && v <= 64) ? v : 8;
+        const int v = e ? std::atoi(e) : 24;
+        return (v >= 1 && v <= 64) ? v : 24;
+    }();
+    static const uint32_t kPipeThr = []() {
+        const char* e = std::getenv("RADIANCE_MUSE_PIPE_THR");
+        const int v = e ? std::atoi(e) : 512;
+        return (v == 256 || v == 512 || v == 1024) ? (uint32_t)v : 512u;
+    }();
+    static const int kSubrowNb = []() {
+        const char* e = std::getenv("RADIANCE_SUBROW_AR_NB");
+        if (e && *e) {
+            const int v = std::atoi(e);
+            return (v >= 0 && v <= 64) ? v : 0;
+        }
+        return 0;
+    }();
+    static const int kEnvArCap = []() {
+        const char* e = std::getenv("R4D_AR_MAX_BLOCKS");
+        const int v = (e && *e) ? std::atoi(e) : 0;
+        return v > 0 ? v : 512;
     }();
     int nb = overlap ? kPipeNb : (nblocks < 1 ? 1 : nblocks);
     if (nb > M) nb = M;
     const int nbw = r4d_ar_max_blocks();       // the counter capacity; see r4d_ar_seq.h
     if (nb > nbw) nb = nbw;
 
-    const size_t half_rows = (size_t)(M >> 1);
-    const size_t s2_bytes = half_rows * (size_t)n +
-                            ((rs_ag == 2) ? half_rows * (size_t)n * 2u : 0u) +
-                            half_rows * (size_t)nkb * 4u;
+    const size_t max_half_rows = (size_t)((M + 1) >> 1);
+    const size_t s2_bytes = max_half_rows * (size_t)n +
+                            ((rs_ag == 2) ? max_half_rows * (size_t)n * 2u : 0u) +
+                            max_half_rows * (size_t)nkb * 4u;
     if ((rs_ag == 1 || rs_ag == 2) && hi8 && qz && wire == 0 && wp && res && !y &&
-        (rank == 0 || rank == 1) && M >= 128 && (M & 1) == 0 &&
+        (rank == 0 || rank == 1) && M >= 128 &&
         r_ld == n && q_ld == n && s_ld == nkb &&
         ((((uintptr_t)x | (uintptr_t)res | (uintptr_t)q) & 15u) == 0u) &&
         s2_bytes <= (size_t)slot_stride16 * 16u) {
@@ -1571,7 +1724,12 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
         if (nb_rs > (M >> 1)) nb_rs = (M >> 1);
         if (nb_rs > nbw) nb_rs = nbw;
         if (nb_rs < 1) nb_rs = 1;
-        const uint32_t rs_thr = overlap ? 256u : 1024u;
+        const uint32_t rs_thr = overlap ? kPipeThr : 1024u;
+        void* stage_s1 = (!stage && loc_pack && (((uintptr_t)loc_pack & 15u) == 0u) &&
+                          loc_scale_off > 0 &&
+                          max_half_rows * (size_t)n * 2u <= (size_t)loc_scale_off + 4096u)
+                             ? (void*)loc_pack
+                             : nullptr;
 #define R4D_RSAG_LAUNCH(wf_, sub_, kt_)                                                           \
         hipLaunchKernelGGL((ar_rs_sandwich_quant_ag_i8g_kernel<wf_, sub_, kt_>),                  \
                            dim3((uint32_t)nb_rs), dim3(kt_), 0, (hipStream_t)stream,              \
@@ -1581,10 +1739,12 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                            (unsigned int*)seq_ctrs, M, (uint32_t)n, (uint32_t)nkb, eps,           \
                            post_eps > 0.0f ? post_eps : eps, wadd, (int)slot_stride16, drain,     \
                            acq, (unsigned)nbw, stage, rank, rs_ag,                                \
-                           (const float*)cvec_v, cvec_v_len, (const int32_t*)cvec_on, cvec_scale)
+                           (const float*)cvec_v, cvec_v_len, (const int32_t*)cvec_on, cvec_scale, \
+                           stage_s1)
 #define R4D_RSAG_DISPATCH(wf_, sub_)                                                              \
-        do { if (rs_thr == 256u) R4D_RSAG_LAUNCH(wf_, sub_, 256u);                                \
-             else                R4D_RSAG_LAUNCH(wf_, sub_, 1024u); } while (0)
+        do { if (rs_thr == 256u)      R4D_RSAG_LAUNCH(wf_, sub_, 256u);                           \
+             else if (rs_thr == 512u) R4D_RSAG_LAUNCH(wf_, sub_, 512u);                           \
+             else                     R4D_RSAG_LAUNCH(wf_, sub_, 1024u); } while (0)
         if (w_f32) { if (wide) R4D_RSAG_DISPATCH(true, 2u); else R4D_RSAG_DISPATCH(true, 1u); }
         else       { if (wide) R4D_RSAG_DISPATCH(false, 2u); else R4D_RSAG_DISPATCH(false, 1u); }
 #undef R4D_RSAG_DISPATCH
@@ -1597,9 +1757,22 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
         const int v = e ? std::atoi(e) : 1024;
         return (v == 256 || v == 512 || v == 1024) ? v : 1024;
     }();
+    unsigned int* sbar = nullptr;
+    if (kSubrowNb > 0 && overlap == 0 && wire == 0 && M >= 1 && M < kSubrowNb) {
+        const int total_w4 = M * (n >> 3);
+        int nb_want = total_w4 / 16;
+        if (nb_want > kSubrowNb) nb_want = kSubrowNb;
+        if (nb_want > nbw) nb_want = nbw;
+        if (nb_want > kEnvArCap) nb_want = kEnvArCap;
+        if (nb_want > M) {
+            nb = nb_want;
+            /* Coarse-grained VRAM words [2*nbw + 64, 2*nbw + 66) inside kSeqWords(nbw) = 2*nbw+128. */
+            sbar = ((unsigned int*)seq_ctrs) + 2u * (unsigned int)nbw + 64u;
+        }
+    }
     const bool dec_sw = (hi8 && qz && wire == 0 && wp != 0 && res != 0 && M <= 64);
-    const int thr = (overlap != 0) ? 256
-                  : dec_sw         ? kDecodeThr
+    const int thr = (overlap != 0 || sbar != nullptr) ? 256
+                  : dec_sw                            ? kDecodeThr
                   : (nthreads ? nthreads : r4d_act_threads(M, n));
     if (thr != 256 && thr != 512 && thr != 1024) return -6;
     const bool pad = wire == 6 && (n % ARQ_CE) != 0;
@@ -1617,7 +1790,8 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                        (uint32_t)nkb, eps, post_eps > 0.0f ? post_eps : eps, wadd,               \
                        (uint32_t)r_ld, (uint32_t)y_ld, (uint32_t)q_ld,                           \
                        (uint32_t)s_ld, (int)slot_stride16, drain, acq, (unsigned)nbw, stage,     \
-                       (const float*)cvec_v, cvec_v_len, (const int32_t*)cvec_on, cvec_scale)
+                       (const float*)cvec_v, cvec_v_len, (const int32_t*)cvec_on, cvec_scale,    \
+                       sbar)
 #define R4D_ARQ_H(wf, rs, T, W, PO, H, SUB, CH, QZ)                                              \
     do { if (pad) R4D_ARQ_HP(wf, rs, T, W, PO, H, (W == 6), SUB, CH, QZ);                        \
          else R4D_ARQ_HP(wf, rs, T, W, PO, H, false, SUB, CH, QZ); } while (0)

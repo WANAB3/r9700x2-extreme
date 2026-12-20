@@ -165,7 +165,10 @@ extern "C" int r4d_shape_dflash_conv_add_rmsnorm(const RadParam* p, int n_p, int
     const int64_t H    = pi(p, n_p, "hidden_size");
     const int64_t taps = pi(p, n_p, "taps");
     const int64_t NG   = pi(p, n_p, "NG");
+    const int64_t qgrp = pi(p, n_p, "q_group", 0);
     if (T <= 0 || H <= 0 || taps <= 0 || NG <= 0) return RAD_E_UNSUPPORTED;
+    if (qgrp != 0 && ((qgrp != 128 && qgrp != 256) || (H % qgrp) != 0))
+        return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc list[] = {
         opd(D, T, H),
@@ -174,6 +177,8 @@ extern "C" int r4d_shape_dflash_conv_add_rmsnorm(const RadParam* p, int n_p, int
         opd(D, T, H),
         opd((uint32_t)RAD_F32, H),
         opd(D, T, H),
+        qgrp > 0 ? opd((uint32_t)RAD_I8, T, H) : opd_none(),
+        qgrp > 0 ? opd((uint32_t)RAD_F32, T, H / qgrp) : opd_none(),
     };
     R4D_PICK(list);
 }

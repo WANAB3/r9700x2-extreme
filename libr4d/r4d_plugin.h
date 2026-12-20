@@ -176,6 +176,8 @@ int64_t r4d_rad_attn_decode_h128_gqa16w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16w_bf16  (const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h128_gqa16w_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h128_gqa16_bf16 (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_ghq_h128_gqa16w_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_ghq_h128_gqa16_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16w_scratch(const RadArgs*);
 /* attn_paged_qrow on the split-KV decode kernel: the h256/gqa2 decode with q at its own pitch, and
  * head_dim 128 at gqa 8 as the gqa-4 kernel with two query groups a kv head (R4DArgs::kv_rep). */
@@ -720,6 +722,7 @@ int r4d_rad_gemm_i8a8_rb8_tiled(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_rb32_tiled(const RadArgs*, RadStream);
 /* The IQR weights, decoded from their codes where they are read (r4d_gemm_iqr.hip). */
 int r4d_rad_gemm_iqr_multi(const RadArgs*, RadStream);
+int64_t r4d_rad_gemm_iqr_multi_tiled_scratch(const RadArgs*);
 int r4d_rad_gemm_iqr_m64(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_iqr_m64_scratch(const RadArgs*);
 int r4d_rad_gemm_iqr_gated(const RadArgs*, RadStream);

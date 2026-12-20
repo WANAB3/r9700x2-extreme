@@ -523,7 +523,7 @@ bool Engine::can_ahead_sample(const RadBatch* nb) {
     if (embedding_ || cfg_.kld() || cfg_.calib() || !score_rows_.empty() || !think_exit_rows_.empty())
         return false;
     if (cvec_.is_cast() || serial_tree_used_) return false;
-    if (block_drafting()) return false;
+    if (block_drafting() && mtp_couple_) return false;
     if (serial_drafting() && serial_done_ <= 0) return false;
     static const bool has_verify_tol = [] {
         const char* e = std::getenv("RADIANCE_VERIFY_TOL");
@@ -532,7 +532,7 @@ bool Engine::can_ahead_sample(const RadBatch* nb) {
     if (has_verify_tol) return false;
 
     const StepPlan& pn = sched_.plan_next();
-    if (pn.e.empty() || pn.spec_is_tree) return false;
+    if (pn.e.empty() || (pn.spec_is_tree && !block_drafting())) return false;
     const int n_seq = (int)pn.e.size();
     if (n_seq > (int)(cfg_.max_seqs > 0 ? cfg_.max_seqs : 1)) return false;
 
@@ -547,7 +547,7 @@ bool Engine::can_ahead_sample(const RadBatch* nb) {
     bool all_draws_match = mtp_couple_ && serial_rows_ == n_seq && couple_draw_stage_ != nullptr;
     for (int i = 0; i < n_seq; ++i) {
         const StepEntry& e = pn.e[(size_t)i];
-        if (!e.produces_token || !e.req || e.card < 0 || e.card >= cfg_.max_seqs) return false;
+        if (!e.produces_token || e.ckpt_slot >= 0 || !e.req || e.card < 0 || e.card >= cfg_.max_seqs) return false;
         const Request& r = *e.req;
         const SamplingParams& sp = r.sp;
         if (!s0.has_request(r.id)) return false;
@@ -2012,12 +2012,18 @@ void Engine::block_shape(int* block, int* steps) {
 
 int Engine::issue_block_drafter(int step, StepOut& so) {
     block_rows_ = 0;
-    if (!block_drafting()) return RAD_OK;
+    const bool skip_accept = skip_next_accept_;
+    skip_next_accept_ = false;
+    skip_next_couple_upload_ = false;
+    if (!block_drafting()) {
+        if (pipelining_ && !skip_accept) RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
+        return RAD_OK;
+    }
 
-    RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
+    if (!skip_accept) RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
     /* A tree's accepted path into place in the trunk's cache, against the same build (the step
-     * just accepted), before any later pass reads it. */
-    if (tree_) RAD_TRY(tree_compact(-1));
+     * just accepted), before any later pass reads it. Pure suffix chain steps need no compact. */
+    if (tree_ && sched_.plan().spec_is_tree) RAD_TRY(tree_compact(-1));
     /* The sampled ids before either pass, as the serial driver reads them. */
     RAD_TRY(collect_issue(so, /*fence=*/true));
 
@@ -2103,6 +2109,62 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     const int64_t n_slots = max_card >= 0
                           ? std::min<int64_t>(cfg_.max_seqs, (int64_t)max_card + 1)
                           : (int64_t)cfg_.max_seqs;
+    /* Zero-sync adaptive wide tree width (B=1): update per-slot accepted-token EWMA from the
+     * just-fenced StepOut `so` before slots_host_ is overwritten asynchronously, and pick 15
+     * (1 WMMA tile, M=16) on high-confidence streaks vs `steps` (wide tree, M=24..32) on
+     * branching segments, keeping expect_draft and set_draft in exact lockstep. */
+    static const bool kAdaptTreeOn = []() {
+        const char* e = std::getenv("RADIANCE_ADAPTIVE_TREE");
+        return !e || !*e || std::strcmp(e, "0") != 0;
+    }();
+    static const float kAdaptTreeThresh = []() {
+        const char* e = std::getenv("RADIANCE_ADAPTIVE_TREE_THRESH");
+        if (!e || !*e) return 5.8f;
+        const float v = std::strtof(e, nullptr);
+        return (v >= 1.0f && v <= 63.0f) ? v : 5.8f;
+    }();
+    static const int kAdaptTreeNarrow = []() {
+        const char* e = std::getenv("RADIANCE_ADAPTIVE_TREE_MIN");
+        if (!e || !*e) return 15;
+        const int v = std::atoi(e);
+        return (v >= 7 && v <= 31) ? v : 15;
+    }();
+    block_k_exp_.assign((size_t)n, steps);
+    if (tree_ && kAdaptTreeOn && steps > kAdaptTreeNarrow) {
+        if (tree_acc_ema_.size() < (size_t)cfg_.max_seqs) {
+            tree_acc_ema_.assign((size_t)cfg_.max_seqs, 5.8f);
+            tree_acc_seq_.assign((size_t)cfg_.max_seqs, 0);
+            tree_narrow_.assign((size_t)cfg_.max_seqs, 1);
+        }
+        for (int i = 0; i < n; ++i) {
+            const uint64_t seq = block_row_[(size_t)i].seq;
+            const int32_t card = block_row_[(size_t)i].card;
+            if (card < 0 || (size_t)card >= tree_acc_ema_.size()) continue;
+            if (tree_acc_seq_[(size_t)card] != seq) {
+                tree_acc_seq_[(size_t)card] = seq;
+                tree_acc_ema_[(size_t)card] = 5.8f;
+                tree_narrow_[(size_t)card]  = 1;
+            }
+            for (size_t j = 0; j < bplan.e.size(); ++j) {
+                if (bplan.e[j].seq == seq && bplan.e[j].n_spec > 0 &&
+                    j < so.first_row.size() && so.first_row[j] >= 0 &&
+                    j < so.accepted.size()) {
+                    const float acc = (float)so.accepted[j];
+                    tree_acc_ema_[(size_t)card] =
+                        0.55f * tree_acc_ema_[(size_t)card] + 0.45f * acc;
+                    break;
+                }
+            }
+            if (n == 1) {
+                const float ema = tree_acc_ema_[(size_t)card];
+                const bool prev_nar = tree_narrow_[(size_t)card] != 0;
+                const bool use_nar = prev_nar ? (ema >= kAdaptTreeThresh - 0.6f)
+                                              : (ema >= kAdaptTreeThresh);
+                tree_narrow_[(size_t)card] = use_nar ? 1 : 0;
+                block_k_exp_[(size_t)i] = use_nar ? kAdaptTreeNarrow : steps;
+            }
+        }
+    }
     RAD_TRY(rad_memcpy_async(slots_host_, r0.step_slots,
                              n_slots * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
     block_rows_ = n;
@@ -2406,9 +2468,12 @@ int Engine::finish_block_drafter(const StepOut& so) {
         const StepSlot& S = slots_host_[block_row_[(size_t)i].card];
         const bool cut_ok = (depth_cfg_.on && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0) ||
                             (dspark_cutoff_ > 0.0 && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] >= 0);
+        const int tree_k = (tree_ && (size_t)i < block_k_exp_.size() && block_k_exp_[(size_t)i] > 0)
+                               ? std::min(block_k_exp_[(size_t)i], steps)
+                               : steps;
         const int k_use = (!tree_ && cut_ok)
                               ? std::min((int)depth_of_[(size_t)i], steps)
-                              : steps;
+                              : tree_k;
         const int rc = sched_.set_draft(seq, d, k_use, tree_ ? S.par : nullptr);
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, k_use, rc == RAD_OK, block_row_[(size_t)i].card));

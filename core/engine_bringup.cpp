@@ -1856,7 +1856,7 @@ int Engine::declare() {
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         const char* bad = nullptr;
         if (cfg_.n_spec <= 0)                         bad = "speculation is off (this container carries no draft head)";
-        else if (draft_tree_)                         bad = "it needs a drafter's chain, not a block drafter's tree";
+        else if (draft_tree_ && cfg_.draft_coupling)  bad = "a coupled block tree cannot mix coupled and uncoupled nodes (--draft-coupling off)";
         else if (cfg_.draft_window == DraftWindow::Adaptive)
                                                       bad = "it needs the fixed window (--draft-window fixed)";
         else if (cfg_.draft_verify_block)             bad = "it cannot be combined with --draft-verify block "
@@ -1865,14 +1865,18 @@ int Engine::declare() {
             RAD_ERR("--draft-suffix on: %s", bad);
             return RAD_E_UNSUPPORTED;
         }
-        /* A block drafter (DFlash2): its pass and its buffers are declared for the block the
-         * verify window names (num-speculative-tokens picks it), so the window stays the block's
-         * and a suffix chain is cut to it. Its context pass mirrors every row the trunk verified,
-         * so a suffix step leaves no hole in its cache. */
-        if (pb.draft_depth_fixed && cfg_.draft_suffix_max > cfg_.n_spec) {
-            RAD_WARN("--draft-suffix-max %d: a block drafter's verify window is its block, %d draft(s); "
-                     "a suffix step verifies at most that many", cfg_.draft_suffix_max, cfg_.n_spec);
-            cfg_.draft_suffix_max = cfg_.n_spec;
+        /* A block drafter (DFlash2, chain or tree): its pass and buffers are declared for the
+         * verify window num-speculative-tokens names, so default --draft-suffix-max to n_spec when
+         * omitted and clamp to n_spec otherwise. Its context pass mirrors every row the trunk
+         * verified (ADV_CTXTREE handles both tree and npath==0 chain steps), leaving zero holes. */
+        if (pb.draft_depth_fixed || draft_tree_) {
+            if (!cfg_.given.count("--draft-suffix-max")) {
+                cfg_.draft_suffix_max = cfg_.n_spec;
+            } else if (cfg_.draft_suffix_max > cfg_.n_spec) {
+                RAD_WARN("--draft-suffix-max %d: a block drafter's verify window is %d draft(s); "
+                         "a suffix step verifies at most that many", cfg_.draft_suffix_max, cfg_.n_spec);
+                cfg_.draft_suffix_max = cfg_.n_spec;
+            }
         }
         const int window = std::max(cfg_.n_spec, cfg_.draft_suffix_max);
         if (window > (int)RAD_SCHED_MAX_SPEC) {

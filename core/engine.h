@@ -1273,6 +1273,11 @@ private:
     /* The proposals a row of the query pass took (block_shape), for finish_block_drafter and
      * issue_ahead's expect_draft. */
     int  block_steps_ = 0;
+    /* Per-row adaptive tree verify count (15 vs block_steps_) and per-slot accepted-token EWMA. */
+    std::vector<int>      block_k_exp_;
+    std::vector<float>    tree_acc_ema_;
+    std::vector<uint64_t> tree_acc_seq_;
+    std::vector<uint8_t>  tree_narrow_;
     /* Encoder driver (spec §11, core/engine_mm.cpp): encodes every media item the scheduler waits
      * on, in passes of whole segments, and reads it back into the item. Runs between steps, never
      * inside one. */

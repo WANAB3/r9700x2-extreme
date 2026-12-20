@@ -198,7 +198,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     if constexpr (K6) __builtin_assume(tid < NTHR);
     const int c = lane & 15, h = lane >> 4;
 
-    const int sp = blockIdx.x, kvh = blockIdx.y, seq = blockIdx.z;
+    const int sp = blockIdx.x, kvh = blockIdx.y % a.kv_heads, qblk = blockIdx.y / a.kv_heads, seq = blockIdx.z;
     // kvh is the query group; under KVREP the cache head it reads is kvh / kv_rep
     const int kvc = KVREP ? kvh / a.kv_rep : kvh;
     const int ctx = a.seqused_k[seq];
@@ -232,7 +232,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
         }
     }
 
-    const int row = warp * 16 + c;
+    const int row = (qblk * NWARPS + warp) * 16 + c;
     const int qi = row / GQA, hi = row - qi * GQA;
     const bool live = (qi < qlen);
     const int qrow = live ? qi : (qlen - 1);
@@ -845,6 +845,8 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
 // bf16 product and the absmax, byte-identical to gate_had_quant_i8g: `out` keeps the unrotated
 // product, and the stages run by ascending stride as r4d_fwht_wave's do, whose butterflies give
 // the same bits under any thread map.
+#ifndef R4D_GATE_QUANT_DEF
+#define R4D_GATE_QUANT_DEF
 struct R4DGateQuant {
     const uint16_t* g;          // gate, row `job` at g + job * g_ld
     uint8_t*        q;          // E4M3 (or int8, `i8`) codes, row `job` at q + job * q_ld
@@ -861,6 +863,7 @@ __device__ __forceinline__ uint16_t r4d_gq_gate(uint16_t gb, uint16_t xb) {
     return f32_to_bf16(bf16_to_f32(ab) * bf16_to_f32(xb));
 }
 __device__ __forceinline__ float r4d_gq_clamp(float v) { return fminf(fmaxf(v, -448.0f), 448.0f); }
+#endif
 
 // The plain decode kernel, and the chained one (r4dchain*, r4d_chain.h) over the same body.
 template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT,
@@ -1414,13 +1417,14 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s,
     const int rows = a->q_len * GQA;
     if (rows > MAX_ROWS) return -4;
     const int nw = (rows + 15) / 16;
+    const int qblocks = (nw > 16) ? ((nw + 15) / 16) : 1;
     const int splits = r4d_decode_splits_win(a, TILE);
 #define R4D_WIN_LAUNCH(NW) do { if (a->chain)                                                  \
     hipLaunchKernelGGL((r4dchain_attn_decode<NW, TILE, HEAD_DIM, GQA, BS, KVP, OPT, 1>),        \
-                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits); \
+                       dim3(splits, a->kv_heads * qblocks, a->num_seqs), dim3(NW * 32), 0, s, *a, splits); \
     else                                                                                      \
     hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, TILE, HEAD_DIM, GQA, BS, KVP, OPT, 1>),      \
-                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits); \
+                       dim3(splits, a->kv_heads * qblocks, a->num_seqs), dim3(NW * 32), 0, s, *a, splits); \
     } while (0)
     if      (nw == 1) R4D_WIN_LAUNCH(1);
     else if (nw == 2) R4D_WIN_LAUNCH(2);

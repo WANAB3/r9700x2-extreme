@@ -1468,8 +1468,8 @@ TEST(museglimmer_ct_serves_an_iq4r_v4_trunk) {
                 auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
                 auto v = step_checked(b, k.get(), rank, world);
                 const auto is = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 16 : 56);
-                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 8 : 0);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 16 : 24);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), 8);
                 CHECK_EQ(count_issued(is, "gemm_nt_q_gated"), pass == 0 ? 8 : 0);
                 CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), world == 2 ? 8 : 16);
                 CHECK_EQ(count_issued(is, "ar_rmsnorm_had_quant_i8g"), world == 2 ? 8 : 0);
@@ -2045,6 +2045,7 @@ TEST(museglimmer_ct_fuses_interlayer_ar_cvec_and_pipelines_prefill_on_iq8r_v4) {
         const auto trunk_i8h = muse_linears(i8h);
         b.encs.insert(b.encs.end(), trunk_i8h.begin(), trunk_i8h.end());
         RadBuildCtx ctx = spec_ctx(rank, 2, 3);
+        ctx.draft_tree = 1;
         ctx.max_tok = 2048;
         ctx.cvec = &cv;
         REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
@@ -2076,6 +2077,20 @@ TEST(museglimmer_ct_fuses_interlayer_ar_cvec_and_pipelines_prefill_on_iq8r_v4) {
         const auto isp = issued_ops(b, *vp[0]);
         CHECK(!vp[0]->joins.empty());
         CHECK_EQ(count_issued(isp, "ar_rmsnorm_had_quant_i8g"), 30); /* (8 mid + 7 end) x 2 pieces */
+        CHECK_EQ(count_issued(isp, "gemm_nt_q_multi"), 16);          /* 8 layers x 2 pieces QKVG */
+
+        /* Wide B=1 DFlash-2 tree verify (32 tokens = 31 nodes + anchor, q_len=32 <= 64):
+         * keeps attn_paged_tree_gate_had_quant and gemm_nt_q_multi fused on all 8 layers. */
+        auto wt = kit(b, { 32 }, {});
+        wt->b.control_vector = 1;
+        std::vector<int32_t> tpar(32, -1);
+        for (int j = 1; j < 32; ++j) tpar[(size_t)j] = (j - 1) / 2;
+        wt->b.spec_parent = tpar.data();
+        auto vw = step_checked(b, wt.get(), rank, 2);
+        const auto isw = issued_ops(b, *vw[0]);
+        CHECK_EQ(count_issued(isw, "attn_paged_tree_gate_had_quant"), 8);
+        CHECK_EQ(count_issued(isw, "gate_had_quant_i8g"), 0);
+        CHECK_EQ(count_issued(isw, "gemm_nt_q_multi"), 8);
     }
 }
 

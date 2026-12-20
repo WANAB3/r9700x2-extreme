@@ -37,7 +37,29 @@
 #include "r4d.h"
 #include "r4d_common.h"
 #include "r4d_dt16.h"
+#include "r4d_fwht.h"
+#include "r4d_q8.h"
 #include "r4d_kv_i4r.h"   // the rotated int4 cache: the query's rotation, the output's un-rotation
+
+#ifndef R4D_GATE_QUANT_DEF
+#define R4D_GATE_QUANT_DEF
+struct R4DGateQuant {
+    const uint16_t* g;          // gate, row `job` at g + job * g_ld
+    uint8_t*        q;          // E4M3 (or int8, `i8`) codes, row `job` at q + job * q_ld
+    float*          s;          // one scale per 128 columns, row `job` at s + job * s_ld
+    unsigned        g_ld, q_ld, s_ld;
+    int             i8;         // read by the launcher only: which combine to instantiate
+    int             rot;        // likewise: the rotated int8 form (GQ 3)
+};
+constexpr int kGqGroup = 128;
+
+__device__ __forceinline__ uint16_t r4d_gq_gate(uint16_t gb, uint16_t xb) {
+    const float    gv = bf16_to_f32(gb);
+    const uint16_t ab = f32_to_bf16(1.0f / (1.0f + expf(-gv)));
+    return f32_to_bf16(bf16_to_f32(ab) * bf16_to_f32(xb));
+}
+__device__ __forceinline__ float r4d_gq_clamp(float v) { return fminf(fmaxf(v, -448.0f), 448.0f); }
+#endif
 
 #define O_F16     1
 #define O_MSKIP   2
@@ -147,9 +169,9 @@ __device__ __forceinline__ void r4d_prefill_store_partial(const R4DArgs& a, int 
 // WIN enables a sliding window (a.window positions ending at each row's causal limit), as in the
 // decode kernel. Keys below the window are masked, and the KV walk starts at the tile holding the
 // workgroup's earliest window token. window <= 0 (or WIN off) is full attention.
-template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT, int WIN = 0, bool MISS = (GQA == 1)>
-__global__ __launch_bounds__(NWARPS * 32)
-void r4d_attn_prefill_kernel(const R4DArgs a)
+template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT, int WIN = 0, bool MISS = (GQA == 1), int GQ = 0>
+__device__ __forceinline__
+void r4d_attn_prefill_body(const R4DArgs& a, const R4DGateQuant& gq)
 {
     constexpr int F16   = (OPT & O_F16)   ? 1 : 0;
     constexpr int MSKIP = (OPT & O_MSKIP) ? 1 : 0;
@@ -231,7 +253,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     const int sp = SPLIT ? (int)blockIdx.x - qb * a.splits : 0;
     const int kvh = blockIdx.y, seq = blockIdx.z;
     const int ctx = a.seqused_k[seq];
-    if (ctx <= 0 && !SPLIT) return;
+    if (ctx <= 0 && !SPLIT && GQ == 0) return;
     /* ctx <= 0 with the partial form: the chain's merge reads this sequence's one segment, so
      * the rows below store the empty partial (O = 0, m = -3e38, l = 0) and keep the running
      * state; the tile walk is empty, the prologue's block-0 prefetch stays inside the table. */
@@ -879,6 +901,40 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         }
         return;
     }
+    if constexpr (GQ == 3 && HEAD_DIM == 128) {
+        const size_t job = (size_t)(qoff + qpos) * a.q_heads + qhead;
+        const uint16_t* const gp = gq.g + job * gq.g_ld;
+        #pragma unroll
+        for (int dt = 0; dt < NKS; ++dt) {
+            union { uint4 u4; uint16_t w[8]; } gi, go_u;
+            gi.u4 = *(const uint4*)(gp + dt * 16 + 8 * h);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const uint16_t xb = f32_to_bf16(acc[dt][e] * inv);
+                const uint16_t hb = r4d_gq_gate(gi.w[e], xb);
+                go_u.w[e] = hb;
+                acc[dt][e] = bf16_to_f32(hb);
+            }
+            *(uint4*)(op + dt * 16 + 8 * h) = go_u.u4;
+        }
+        r4d_fwht_tile<NKS>(acc, lane);
+        float m = 0.0f;
+        #pragma unroll
+        for (int dt = 0; dt < NKS; ++dt)
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) m = fmaxf(m, fabsf(acc[dt][e]));
+        m = fmaxf(m, r4d_xor_lane<16>(m));
+        const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        const float inv_s = 1.0f / sc;
+        if (h == 0) gq.s[job * gq.s_ld] = sc;
+        #pragma unroll
+        for (int dt = 0; dt < NKS; ++dt) {
+            const uint32_t pk0 = q8_pack4<true>(acc[dt][0], acc[dt][1], acc[dt][2], acc[dt][3], inv_s);
+            const uint32_t pk1 = q8_pack4<true>(acc[dt][4], acc[dt][5], acc[dt][6], acc[dt][7], inv_s);
+            *(uint2*)(gq.q + job * gq.q_ld + dt * 16 + 8 * h) = make_uint2(pk0, pk1);
+        }
+        return;
+    }
     #pragma unroll
     for (int dt = 0; dt < NKS; ++dt) {
         uint32_t tw[4];
@@ -888,4 +944,18 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                        | ((uint32_t)f32_to_bf16(acc[dt][e + 1] * inv) << 16);
         *(uint4*)(op + dt * 16 + 8 * h) = make_uint4(tw[0], tw[1], tw[2], tw[3]);
     }
+}
+
+template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT, int WIN = 0, bool MISS = (GQA == 1)>
+__global__ __launch_bounds__(NWARPS * 32)
+void r4d_attn_prefill_kernel(const R4DArgs a)
+{
+    r4d_attn_prefill_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN, MISS, 0>(a, R4DGateQuant{});
+}
+
+template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT, int WIN = 0, bool MISS = (GQA == 1)>
+__global__ __launch_bounds__(NWARPS * 32)
+void r4d_attn_prefill_ghq_kernel(const R4DArgs a, const R4DGateQuant gq)
+{
+    r4d_attn_prefill_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN, MISS, 3>(a, gq);
 }
