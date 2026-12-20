@@ -520,4 +520,39 @@ TEST(a_calibrated_quantiser_refuses_a_grid_it_cannot_serve) {
     { Opts o; o.s("codes", "i4").i("act_order", 1).s("transform", "fwht128"); CHECK(refused("gptq", o)); }
 }
 
+
+TEST(gptq_ridge_shrinkage_is_bit_identical_at_zero_and_deterministic_nonzero) {
+    NEED_LIBQUANT();
+    const std::vector<float>& w = weight();
+    Opts o0, o0r, o25;
+    for (Opts* o : { &o0, &o0r, &o25 })
+        o->s("codes", "i8").i("group", 128).s("scale", "bf16").s("transform", "fwht128")
+          .s("clamp", "sym").s("rule", "search").i("cd", 1).s("calib", calib_dir().c_str());
+    o0r.f("ridge", 0.0);
+    o25.f("ridge", 0.25).f("damp", 0.05);
+
+    Quantised a = quantise(quantizer("gptq"), o0, kName, kR, kC, w);
+    Quantised b = quantise(quantizer("gptq"), o0r, kName, kR, kC, w);
+    REQUIRE_EQ(a.status, RAD_OK);
+    REQUIRE_EQ(b.status, RAD_OK);
+    CHECK(same_planes(a, b));
+
+    threads(1);
+    Quantised r1 = quantise(quantizer("gptq"), o25, kName, kR, kC, w);
+    threads(4);
+    Quantised r4 = quantise(quantizer("gptq"), o25, kName, kR, kC, w);
+    REQUIRE_EQ(r1.status, RAD_OK);
+    REQUIRE_EQ(r4.status, RAD_OK);
+    CHECK(same_planes(r1, r4));
+    const std::vector<float> dr = decode(r1, kR, kC);
+    REQUIRE(!dr.empty());
+    CHECK(rel_err(w, dr) < 0.02);
+
+    /* Reject out-of-range ridge. */
+    Opts obad = o0;
+    obad.f("ridge", 1.5);
+    Quantised qbad = quantise(quantizer("gptq"), obad, kName, kR, kC, w);
+    CHECK_EQ(qbad.status, RAD_E_INVAL);
+}
+
 RAD_TEST_MAIN()

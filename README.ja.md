@@ -34,7 +34,7 @@
 |---|---|---:|---:|---:|---|
 | **Qwen3.8-Flash-Next** (`IQR-V4`) | `113.3 GiB` (VRAM + RAM) | **`355.9 tok/s`**（編集 `616.6`） | **`9,288 tok/s`** | 200K–1M | [ガイド →](docs/ja/models/FLASH_NEXT.md) |
 | **NemoChonk-95B-A7B** (`GPTQ+CD1`) | `53.4 GiB`（**100% VRAM 常駐**） | **`215.6 tok/s`**（編集 `513.3`） | **`8,367 tok/s`** | **64K / 1M** | [ガイド →](docs/ja/models/NEMOCHONK.md) |
-| **Muse Glimmer 1.5 30B** (`DFlash-2`) | `22.4 / 34.2 GiB`（**100% VRAM 常駐**） | **`317.5 / 221.6 tok/s`**（編集 `520.4`, Greedy json `483.8`） | **`5,547 tok/s`**（8K `5,695`） | **262K** | [ガイド →](docs/ja/models/MUSE_GLIMMER.md) |
+| **Muse Glimmer 1.5 30B** (`QSA` + `DFlash-2`) | `24.2 / 22.4 / 34.2 GiB`（**100% VRAM 常駐**） | **`317.5 / 274.9 tok/s`**（編集 `520.4`, **1M で `200.2`**） | **`5,547 tok/s`**（8K **`5,822`**） | **1M / 262K** | [ガイド →](docs/ja/models/MUSE_GLIMMER.md) |
 | **DeepSeek-V4.1-Flash-1214** (`Unbound v2`) | `233 / 250 GB` (VRAM + RAM + NVMe) | **`120.8 tok/s`**（ピーク `159.5`） | **`5,740 tok/s`** | 16K–128K | [ガイド →](docs/ja/models/DEEPSEEK_V41.md) |
 | **Qwen4-35B-A3B-FP8** | ネイティブ FP8 + 20B RAM N-gram | ネイティブ MTP (`d=1..9`) | 厳密 TP=2 | 128K | [ガイド →](docs/ja/models/QWEN4_35B.md) |
 
@@ -112,28 +112,30 @@ NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.s
 </details>
 
 <details>
-<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B Uncensored + DFlash-2</b> &nbsp;·&nbsp; 100% VRAM 常駐 · <code>317.5 tok/s</code> (IQ4R) · <code>221.6 tok/s</code> (IQ8R) · <code>5,695 tok/s</code> prefill</summary>
+<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B Uncensored + QSA + DFlash-2</b> &nbsp;·&nbsp; 100% VRAM 常駐 <b>1M BF16 KV</b> · 1M で <code>200.2 tok/s</code> · BetterBench <code>317.5 / 274.9 tok/s</code> · Prefill <code>5,822 tok/s</code></summary>
 
 <br>
 
-公式 5 層ブロック拡散ドラフター（`DFlash-2` `group=128` 回転 `i8` 化 ＋ `u2` 粗ヘッド／厳密 `i8` 再ランク ＋ 無劣化 Online Suffix × DFlash-2 ハイブリッド木接ぎ木）と実行時直交拒否方向射影（`alesha-pro`・重み無改変・拒否率 `0%`・層間 AR へ完全融合）を搭載した 30B 密モデル。GQA `32:2` ＋ `39/52` 層 SWA-2048 により **262K 非量子化 BF16 KV でも 2 GPU 合計わずか `3.25 GiB`**（`13 KiB/tok`）で 100% VRAM 常駐します。
+公式 5 層ブロック拡散ドラフター（`DFlash-2` バンドパス適応 `15/23` ノード木検証 ＋ 23 トークン Online Suffix ＋ GPU 自律 `AHEAD_SAMPLE`）、**128-CU BF16 WMMA QSA スパースインデクサ**（Full Attention 13 層 QSA ＋ SWA-2048 39 層により **`1,048,576`（1M）トークンの非量子化 BF16 KV が `7.60 GiB/枚` で 100% VRAM 常駐**・確保後も `10.69 GiB/枚` の空き VRAM）、および直交無検閲化（拒否 `0/44`・Stock 比 PPL `+0.02%`）を統合した 30B 密モデルです。
 
-| BetterBench `B=1`（`v26.12.2.2`, `T=0.7`, `reasoning-effort: low`） | `IQ8R-V4-DF2`（`34.22 GiB`） | `IQ4R-V4-DF2`（`22.36 GiB`） |
-|---|---:|---:|
-| **BetterBench 加重総合（`B=1` 単一ストリーム）** | **`221.6 tok/s`**（p99 `29.2 ms`；20-pass `214.9`） | **`317.5 tok/s`**（p99 `20.5 ms`） |
-| `file_edit` / `math` / `json` | **`333.3 / 308.6 / 342.9 tok/s`**（Greedy 編集 **`341.7`**） | **`520.4 / 432.7 / 454.9 tok/s`**（Greedy json **`483.8`**） |
-| `summarization` / `code` / `chat` | **`249.5 / 236.8 / 186.0 tok/s`**（Greedy code **`244.1`**） | **`359.1 / 337.9 / 214.5 tok/s`** |
-| `prose` / `reasoning` | **`139.3 / 133.5 tok/s`** | **`190.6 / 182.3 tok/s`** |
-| Cold Prefill `2K / 8K / 16K`（0-CU SDMA P2P） | **`4,584 / 5,274 / 5,202 tok/s`**（8K `+9.6%`） | **`4,690 / 5,695 / 5,547 tok/s`**（8K `+11.0%`） |
+| ワークロード / 指標（`B=1` 単一, `TP=2` exact, `bf16` KV） | `Hybrid Supreme IQ4R-V4-MCKP + QSA`（`24.18 GiB`, **1M ctx**） | `IQ4R-V4-DF2`（`22.36 GiB`, 262K） | `IQ8R-V4-DF2`（`34.22 GiB`, 262K） |
+|---|---:|---:|---:|
+| **BetterBench 加重総合（`T=0.7`）** | **`274.9 tok/s`**（Greedy **`368.3`**, BF16 `lm_head` `635.8 GB/s`） | **`317.5 tok/s`**（p99 `20.5 ms`） | **`221.6 tok/s`**（p99 `29.2 ms`） |
+| `file_edit` / `math` / `json` | **`444.1 / 401.9 / 390.7 tok/s`**（Greedy **`471.8 / 451.5`**） | **`520.4 / 432.7 / 454.9 tok/s`** | **`333.3 / 308.6 / 342.9 tok/s`** |
+| `summarization` / `code` / `reasoning` / `prose` | **`419.8 / 286.0 / 198.6 / 128.0 tok/s`**（Greedy code **`301.3`**） | **`359.1 / 337.9 / 182.3 / 190.6`** | **`249.5 / 236.8 / 133.5 / 139.3`** |
+| Cold Prefill `2K / 8K / 16K`（Dual-Engine 0-CU SDMA） | **`5,131 / 5,822 / 5,247 tok/s`**（8K 最大 `5,837`） | **`4,690 / 5,695 / 5,547 tok/s`** | **`4,584 / 5,274 / 5,202 tok/s`** |
+| **1M 深度スイープ（`32K -> 128K -> 500K -> 1M` BF16 KV）** | **`228.2 -> 220.0 -> 167.7 -> 200.2 tok/s`**（`T=0.7`；Cold PF `5,464 -> 4,373`；500K 再開 TTFT **`150 ms`**） | —（262K 密 Attention） | —（262K 密 Attention） |
+| **`7900-XTX` 同一 3 タスク比較（`code` / `en` / `tech`, `T=0`）** | **`358.9 / 127.7 / 174.7 tok/s`**（3 タスク総合 **`227.2 tok/s` = `1.92 倍`** vs 7900 XTX `118.5`；8K PF **`6.25 倍`**） | — | — |
 
-**最短起動（2× R9700・100% VRAM 常駐・262K BF16 KV）：**
+**最短起動（2× R9700・100% VRAM 常駐・既定 1M BF16 KV）：**
 
 ```bash
-./start-muse-glimmer15.sh          # IQ8R-V4-DF2（デフォルト・8-bit CalibFull GPTQ）
-./start-muse-glimmer15.sh --iq4r   # IQ4R-V4-DF2（単一ストリーム最高速・file_edit 520+ tok/s）
+./start-muse-glimmer15.sh          # フラッグシップ: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2（1M BF16 KV）
+./start-muse-glimmer15.sh --iq4r   # 密モデル IQ4R-V4-DF2（262K BF16 KV・file_edit 520+ tok/s）
+./start-muse-glimmer15.sh --iq8r   # 密モデル IQ8R-V4-DF2（262K BF16 KV・8-bit CalibFull GPTQ）
 ```
 
-**[Muse Glimmer 1.5 詳細ガイド（CalibFull 変換・拒否方向射影・GQA-16 & LDS AR 解説） →](docs/ja/models/MUSE_GLIMMER.md)**
+**[Muse Glimmer 1.5 詳細ガイド（1M 全深度スイープ・7900-XTX 対比・128-CU WMMA QSA & Dual SDMA 解説） →](docs/ja/models/MUSE_GLIMMER.md)**
 
 </details>
 
@@ -240,7 +242,7 @@ sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
 - **RDNA4 Decode & `r4dchain`**: `TrellisMad` の直接 LDS ストリーミング（`iqr_m16` / `moe_iqr`）、`VS=2` ベクトル化 GDN 畳み込み再帰（トークンループ内バリア 0 回）、ゼロスピル Router scatter ＆ Paged Attention、レジスタキャッシュ付き 2-rank exact AR、MALL フラッシュを起こさない `SCOPE_SYS` 転送。
 - **GPU 自律投機パイプライン**: スクラッチ `0 B` の `RADIANCE_AHEAD_SAMPLE=1` により `ADV_TRUNK -> Verify -> ADV_SAMPLE_PREP -> Sampler::run_burst -> ADV_ACCEPT` を CPU サンプラ介入ゼロで GPU 実行。ゼロ同期・末尾接ぎ木 RheoSampling MTP ツリーおよび連続一致ゲート付き 2 倍先読みサフィックスドラフトを統合。
 - **ゼロ CU ハードウェア SDMA P2P ＆ 小ペイロード Decode P2P（`TP=2` PCIe Gen5 x8/x8）**: `rad_aql_p2p_sdma_rsag_*` により 2-shot Reduce-Scatter + INT8+Scale All-Gather の PCIe 転送と GPU 間同期を `HSA_AMD_SDMA_ENGINE_0` ＋ AQL 2 シグナル `barrier2` へ完全オフロード（双方向実測 **`55.34 GB/s`** ＝ PCIe Gen5 x8 理論限界の `87.8%`、使用 CU `0`・演算競合 `0.0%`、`RADIANCE_P2P_SDMA=1` 既定、偶奇 `M` 含む `4/4` SHA-256 0-ULP 完全一致）。Decode 側は `THR=512 + r4dchain` 解禁・PCIe 待機中の gain/拒否ベクトル事前ロード・LDS 専用 `sumsq`/`cvec` バリア・小ペイロード `ar_setup` ブロック数最適化（単体 1-shot AR `-29%`、実モデル `ar_rmsnorm_had_quant_i8g` `-12.4%` → `26.3 µs/call`）に加え、上流 `r4d_ar_seq.h` `drain=4` のグローバルストア未完了バグを修正。
-- **Muse Glimmer 1.5 & NemoChonk 長文脈**: `r4dchain` 対応 `GQA=16` 融合デコード＆15 ノード投機ツリー検証（`attn_tree_decode_ghq_h128_gqa16{,w}_bf16kv`）、`16 KiB` LDS 経由の 0-ULP 層間 `ar_rmsnorm_had_quant_i8g`（rank-1 拒否方向射影を融合・2 GPU テスト `30/30 PASS`）、`558.9 GB/s`（GDDR6 `87.3%`）0-ULP `kTrellisMad` ホイスト、0-CU ハードウェア SDMA ＋ トレリス展開共有＋QKVG/GHQ 融合 2 レーン並列 Prefill（`IQ4R-V4-DF2` `5,695 / 5,547 tok/s`、`IQ8R-V4-DF2` `5,274 / 5,202 tok/s`）、無劣化 Online Suffix × DFlash-2 木接ぎ木（`9/9` SHA-256 一致）、Linux 6.17 KFD SVM ストール防止（`HSA_USE_SVM=0`）、および NemoChonk 階層型 QSA-DSA（512K Decode Tree **`7.47 倍`**・`29/29 PASS`）。
+- **Muse Glimmer 1.5（1M QSA + MCKP）& NemoChonk 長文脈**: 128-CU BF16 WMMA `qsa_score_mx` ＋ 木内祖先ブロック直接採点 `qsa_tree_prep` ＋ 128-CU Split-and-Merge `qsa_select_tree`（`tree_vpg=18`、0〜1M 全域 DFlash-2 木検証により **1M BF16 KV で `200.2 tok/s`**）、非量子化 BF16 `lm_head` で **`635.8 GB/s`（GDDR6 物理帯域 `99.3%`）** を引き出す 2D グリッド `logits_gemm_wide_ch_kernel`、デュアルエンジン（`ENGINE_0` + `ENGINE_1`）256 スロット 0-CU P2P SDMA（8K `5,822 tok/s` / 1M `4,373 tok/s` Cold Prefill）、バンドパス適応 `15/23` ノード DFlash-2 Tree ＋ `AHEAD_SAMPLE` ＋ 23 トークン Online Suffix ＋ 末尾 KV/ドラフト窓スナップショット（500K までマルチターン再開 TTFT `74–150 ms`）、`558.9 GB/s` 0-ULP `kTrellisMad` ホイスト、および NemoChonk 階層型 QSA-DSA（512K Decode Tree **`7.47 倍`**）。
 - **DeepSeek-V4.1 Waves 1–7**: 厳密整数 BF16 WMMA（`IQ1_S`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`Q5_K`/`Q6_K`, `1,039,170/1,039,170 PASS`）、TP=2 `gg_split`、協調 LDS MoE Prefill、`TAIL_CONE` 厳密因果枝刈り、`5.8 GiB` DDR5 Engram `RowCache`、インプレース GPU Dual-RTN Unbound v2 パッチャー、温度別 DSpark 動的打ち切り。
 - **1× R9700 AVX-512 ハイブリッド MoE**: ホスト RAM 上のコールドエキスパートを PCIe（`25%`）と AVX-512 CPU プール（`75%`, `libr4d/r4d_moe_cpu_hybrid.cpp`）に並列分割＋`R4D_MOE_IQR_NOSTRADDLE`。
 

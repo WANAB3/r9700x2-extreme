@@ -1,0 +1,42 @@
+# Radiance 2.9.0 (mod/r9700-extreme) — Muse Glimmer 1.5 30B Hybrid Supreme Uncensored Bit-Exact Lossless BF16x12 + QSA + DFlash-2
+#   Baked Champion: 5dom_rho1_a20_1p (0/44 refusal, PPL +0.02% vs Stock, Q_prot < 1e-16)
+#   Quantization:   0-ULP Bit-Exact Lossless BF16x12 (~46.9 GiB, ~21.0 GiB/card on 2x R9700)
+#   Sparse Attn:    tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer (13 full-attn layers, budget=2048, block_size=4)
+#   Speculation:    Official DFlash-2 drafter
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  api-key-env: RADIANCE_API_KEY
+
+memory:
+  gpu-headroom-mib: 64
+  queue-reserve: 1
+
+models:
+  muse-glimmer-1.5-30b:
+    aliases:
+      - muse-glimmer-1.5-30b-hybrid-supreme-lossless
+      - muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa
+      - muse-glimmer-1.5-lossless-qsa
+      - muse-glimmer-1.5
+    model: /path/to/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-df2.rad
+    tp: 2
+    tp-wire: exact
+    kv-cache-dtype: bf16
+    placement: all_vram
+    embedding-placement: vram
+    num-speculative-tokens: auto
+    draft-suffix: on
+    draft-short-from: 4
+    draft-coupling: off
+    weight-prefetch: off
+    prefix-cache-mib: 4096
+    checkpoint-draft-window: true
+    prefix-resume: nearest
+    max-num-seqs: 2
+    max-model-len: 262144
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 8192
+    reasoning-effort: low
+    reasoning-effort-map: none=low,minimal=low

@@ -61,7 +61,8 @@ __device__ __forceinline__ float qbt_block_sum(float v, float* lds) {
     uint16_t* __restrict__ cache, int T, int ring, int seqs, int slots, int W, int rd,          \
     float eps, float wadd, float theta, float rdiv, int mode_id, int sec0, int sec1, int sec2,  \
     RadYarn yarn, int k_ld, int s_slot, int s_row, int sidx_ld, int bt_ld, int bstep,           \
-    int rplane, long cache_pitch, int pages
+    int rplane, long cache_pitch, int pages,                                                    \
+    const int32_t* __restrict__ nacc, const int32_t* __restrict__ tpar
 
 template <int N, int GPW, bool WF32>
 __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
@@ -90,12 +91,15 @@ __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
         }
         if (s < 0) continue;
         const int t0 = cu[s], t1 = cu[s + 1];
-        if (t1 - t0 > ring - kRatio + 1) continue;
+        const bool is_tree = tpar && tpar[t0] == -1;
+        const int back = (nacc && nacc[s] > 1) ? (nacc[s] - 1) : 0;
+        if ((t1 - t0) + back > ring - kRatio + 1) continue;
         if (t < t1 - ring) continue;
         const int sl = sidx[(size_t)s * sidx_ld];
         if (sl < 0 || sl >= slots) continue;
+        const int row = is_tree ? ((pos[t0] + (t - t0)) % ring) : (pos[t] % ring);
         const size_t src_off = (size_t)t * k_ld;
-        const size_t dst_off = (size_t)sl * s_slot + (size_t)(pos[t] % ring) * s_row;
+        const size_t dst_off = (size_t)sl * s_slot + (size_t)row * s_row;
         state[dst_off + c] = k[src_off + c];
     }
 
@@ -108,8 +112,11 @@ __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
             page[w] = -1;
             for (int j = 0; j < ncomp; ++j) bpos[(size_t)w * bstep + j] = 0;
         }
-        for (int i = g0; i < seqs && i < kMaxSeq && i < wend; ++i)
-            nc[i] = cu[i + 1] > cu[i] ? (pos[cu[i + 1] - 1] + 1) / kRatio : 0;
+        for (int i = g0; i < seqs && i < kMaxSeq && i < wend; ++i) {
+            const int t0_ = cu[i], t1_ = cu[i + 1];
+            const int p_end = (t1_ > t0_) ? ((tpar && tpar[t0_] == -1) ? pos[t0_] : pos[t1_ - 1]) : -1;
+            nc[i] = p_end >= 0 ? (p_end + 1) / kRatio : 0;
+        }
 #pragma unroll
         for (int g = 0; g < GPW; ++g) {
             pw[g] = -1;
@@ -125,8 +132,12 @@ __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
         for (int i = 0; i < seqs && i < kMaxSeq; ++i) {
             const int t0 = cu[i], t1 = cu[i + 1];
             if (t1 <= t0) continue;
-            const int p0 = pos[t0], p1 = pos[t1 - 1];
-            const int lo = p0 / kRatio;
+            const int p0 = pos[t0];
+            const bool is_tree = tpar && tpar[t0] == -1;
+            const int p1 = is_tree ? p0 : pos[t1 - 1];
+            const int back = (nacc && nacc[i] > 1) ? (nacc[i] - 1) : 0;
+            const int p_start = p0 > back ? (p0 - back) : 0;
+            const int lo = p_start / kRatio;
             const int hi = (p1 + 1) / kRatio - 1;
             for (int b = lo; b <= hi; ++b) {
                 const int w = run + (b - lo);
@@ -232,7 +243,7 @@ __global__ __launch_bounds__(N) void qsa_work_bkey_tail_kernel(QBT_PARAMS) {
     qsa_work_bkey_tail_body<N, GPW, WF32>(
         k, pos, cu, state, sidx, bt, w_norm, rope, page, bpos, nc, cache,
         T, ring, seqs, slots, W, rd, eps, wadd, theta, rdiv, mode_id, sec0, sec1, sec2, yarn,
-        k_ld, s_slot, s_row, sidx_ld, bt_ld, bstep, rplane, cache_pitch, pages);
+        k_ld, s_slot, s_row, sidx_ld, bt_ld, bstep, rplane, cache_pitch, pages, nacc, tpar);
     if constexpr (CH::on) r4d_chain_done();
 }
 #undef QBT_PARAMS
@@ -243,7 +254,7 @@ __global__ __launch_bounds__(N) void qsa_work_bkey_tail_kernel(QBT_PARAMS) {
 
 enum {
     QBT_K = 0, QBT_POS, QBT_CU, QBT_STATE, QBT_SIDX, QBT_BT, QBT_W,
-    QBT_ROPE, QBT_PAGE, QBT_BPOS, QBT_NC, QBT_CACHE
+    QBT_ROPE, QBT_PAGE, QBT_BPOS, QBT_NC, QBT_CACHE, QBT_NACC, QBT_TPAR
 };
 
 extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
@@ -263,6 +274,10 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
     const RadTensor* bp = r4d_opt(a, QBT_BPOS);
     const RadTensor* nc = r4d_opt(a, QBT_NC);
     const RadTensor* ca = r4d_opt(a, QBT_CACHE);
+    const RadTensor* na = a->n_t > QBT_NACC ? r4d_opt(a, QBT_NACC) : nullptr;
+    const RadTensor* tp = a->n_t > QBT_TPAR ? r4d_opt(a, QBT_TPAR) : nullptr;
+    if ((na && na->dtype != RAD_I32) || (tp && tp->dtype != RAD_I32))
+        return R4D_NO(RAD_E_DTYPE);
     if (!k || !po || !cu || !tl || !sx || !bt || !wn || !pg || !bp || !nc || !ca)
         return R4D_NO(RAD_E_INVAL);
 
@@ -378,7 +393,8 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
              (int)tl->shape[0], (int)W, (int)rd, eps, wadd, theta, rdiv, mode_id,               \
              (int)sec0, (int)sec1, (int)sec2, yarn, (int)kp, (int)tl->stride[0],                \
              (int)tl->stride[2], (int)sxp, (int)btp, (int)bstep,                                \
-             rp ? (int)rp->shape[1] : 0, (long)cache_pitch, (int)pages)
+             rp ? (int)rp->shape[1] : 0, (long)cache_pitch, (int)pages,                         \
+             (const int32_t*)r4d_p(na), (const int32_t*)r4d_p(tp))
 #define R4D_QBT_CH(N_, G_, WF_)                                                                 \
     (chain ? R4D_QBT_EMIT(N_, G_, WF_, r4dchain) : R4D_QBT_EMIT(N_, G_, WF_, R4dUnchained))
 #define R4D_QBT_WF(N_, G_) (wf32 ? R4D_QBT_CH(N_, G_, true) : R4D_QBT_CH(N_, G_, false))

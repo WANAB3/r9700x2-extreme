@@ -386,6 +386,66 @@ __device__ __forceinline__ void logits_gemm_body_wide(
     }
 LG_WIDE_KERNEL(8, 8)
 
+template <uint32_t LGR, uint32_t LGC, class CH = R4dUnchained>
+__global__ __launch_bounds__(kThreads) void logits_gemm_wide_ch_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
+    uint32_t M, uint32_t K, uint32_t N, uint32_t a_ld, uint32_t c_ld) {
+    if (CH::on) r4d_chain_wait();
+    __shared__ float lds[kWaves][LGR * LGC];
+    const uint32_t r0 = blockIdx.x * LGR;
+    const uint32_t j0 = blockIdx.y * LGC;
+    if (r0 < M && j0 < N) {
+        const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+        const uint32_t nr = (M - r0) < LGR ? (M - r0) : LGR;
+        float acc[LGR][LGC];
+#pragma unroll
+        for (uint32_t i = 0; i < LGR; ++i)
+#pragma unroll
+            for (uint32_t x = 0; x < LGC; ++x) acc[i][x] = 0.0f;
+
+        for (uint32_t k = threadIdx.x * kLgVec; k < K; k += kThreads * kLgVec) {
+            float wf[LGC][8];
+#pragma unroll
+            for (uint32_t x = 0; x < LGC; ++x) {
+                uint4 wv = make_uint4(0, 0, 0, 0);
+                if (j0 + x < N) wv = *(const uint4*)(w + (size_t)(j0 + x) * K + k);
+                lg_widen8(wv, wf[x]);
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < LGR; ++i) {
+                const uint32_t ri = (r0 + i) < M ? (r0 + i) : M - 1;
+                const uint4 av = *(const uint4*)(a + (size_t)ri * a_ld + k);
+                float af[8];
+                lg_widen8(av, af);
+#pragma unroll
+                for (uint32_t x = 0; x < LGC; ++x) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (uint32_t p = 0; p < kLgVec; ++p) s += af[p] * wf[x][p];
+                    acc[i][x] += s;
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t g = 0; g < LGR * LGC / 16; ++g) {
+            float t[16];
+#pragma unroll
+            for (uint32_t q = 0; q < 16; ++q) t[q] = acc[(g * 16 + q) / LGC][(g * 16 + q) % LGC];
+            const float v = lg_wave_sum16(t, lane);
+            if (!(lane & 1u)) lds[wave][g * 16 + ((lane >> 1) & 15u)] = v;
+        }
+        __syncthreads();
+        for (uint32_t t = threadIdx.x; t < nr * LGC; t += kThreads) {
+            float v = 0.0f;
+#pragma unroll
+            for (uint32_t q = 0; q < kWaves; ++q) v += lds[q][t];
+            const uint32_t i = t / LGC, x = t % LGC;
+            if (j0 + x < N) c[(size_t)(r0 + i) * c_ld + j0 + x] = v;
+        }
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 // The same projection with each wave taking four whole vocabulary columns, for a head where the
 // 256-thread block per column is the cost: at n_embd 4096 a thread of that kernel makes two 16-byte
 // weight loads before the block-wide sum, and each row widens both operands for its own product.
@@ -711,6 +771,23 @@ static int logits_gemm_bf16_cols_emit(long a, long w, long c, int M, int K, int 
                            grid, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
                            (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
                            (uint32_t)a_ld, (uint32_t)c_ld);
+    } else if (K == 6656) {
+        auto launch_w = [&](auto tag_r, auto tag_c) {
+            constexpr uint32_t R = decltype(tag_r)::value;
+            constexpr uint32_t C = decltype(tag_c)::value;
+            const dim3 gw(((uint32_t)M + R - 1) / R, ((uint32_t)N + C - 1) / C);
+            hipLaunchKernelGGL((chain ? logits_gemm_wide_ch_kernel<R, C, r4dchain>
+                                      : logits_gemm_wide_ch_kernel<R, C, R4dUnchained>),
+                               gw, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
+                               (const uint16_t*)w, (float*)c, (uint32_t)M, 6656u, (uint32_t)N,
+                               (uint32_t)a_ld, (uint32_t)c_ld);
+        };
+        if (M == 1)
+            launch_w(std::integral_constant<uint32_t, 1>{}, std::integral_constant<uint32_t, 16>{});
+        else if (M <= 4)
+            launch_w(std::integral_constant<uint32_t, 4>{}, std::integral_constant<uint32_t, 8>{});
+        else
+            launch_w(std::integral_constant<uint32_t, 8>{}, std::integral_constant<uint32_t, 8>{});
     } else {
         return -3;
     }
@@ -945,7 +1022,7 @@ extern "C" int r4d_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     if (!r4d_contig(w)) return R4D_NO(RAD_E_STRIDE);
     const long long n_vocab = r4d_geti_or(a, "n_vocab", r4d_dim(w, 0));
     const long long n_embd  = r4d_geti_or(a, "n_embd", r4d_dim(w, 1));
-    if (n_vocab <= 0 || (n_embd != 256 && n_embd != 2048 && n_embd != 3072 && n_embd != 4096 && n_embd != 5120))
+    if (n_vocab <= 0 || (n_embd != 256 && n_embd != 2048 && n_embd != 3072 && n_embd != 4096 && n_embd != 5120 && n_embd != 6656))
         return R4D_NO(RAD_E_SHAPE);
     if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd)
         return R4D_NO(RAD_E_SHAPE);
@@ -956,7 +1033,7 @@ extern "C" int r4d_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 16) || x_ld % 8)
         return R4D_NO(RAD_E_ALIGN);
-    const bool chain = (n_embd == 256 || n_embd == 3072) && r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool chain = (n_embd == 256 || n_embd == 3072 || n_embd == 6656) && r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return logits_gemm_bf16_cols_emit(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd,
                                      (int)n_vocab, (int)x_ld, (int)y_ld,
                                      (long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;

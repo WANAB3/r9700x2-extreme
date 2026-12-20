@@ -1213,7 +1213,8 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
     unsigned int* seq_ctrs, int M, uint32_t n, uint32_t nkb, float eps, float post_eps, float wadd,
     int slot_stride16, int drain, int acq, unsigned int nbw, long stage, int rank, int rs_ag,
     const float* __restrict__ cvec_v, long cvec_v_len, const int32_t* __restrict__ cvec_on,
-    float cvec_scale, void* __restrict__ stage_s1 = nullptr) {
+    float cvec_scale, void* __restrict__ stage_s1 = nullptr,
+    uint16_t* __restrict__ y_out = nullptr) {
     if (!stage) r4d_ar_link_wake(peer_flags, nbw);
     __shared__ float lds[kThr / kWave];
     __shared__ unsigned int s_seq, s_slot;
@@ -1409,11 +1410,13 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
         if constexpr (kThr != kR4dSumLanes) { __syncthreads(); ss = lanes_sumsq(rr, n); }
         const float rs = rsqrtf(block_sum<kThr / kWave>(ss, lds) / (float)n + eps);
         norm_quant_row<WF32, kThr, true, SUB, true>(
-            rr, w, nullptr, q + (size_t)row * n, s, (size_t)row * nkb, n, nkb, rs, wadd);
+            rr, w, y_out ? (y_out + (size_t)row * n) : nullptr,
+            q + (size_t)row * n, s, (size_t)row * nkb, n, nkb, rs, wadd);
         __syncthreads();
     }
 
-    // ---- Shot 2: All-Gather owned rows of (q, s[, res]) into peer's slot, unpack peer's rows in 1 read.
+    // ---- Shot 2: All-Gather owned rows of (q, s[, res|y_out]) into peer's slot, unpack peer's rows in 1 read.
+    uint16_t* const s2_bf16 = (rs_ag == 2) ? res : y_out;
     r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
     const unsigned int sq2 = s_seq, slot2 = s_slot;
     int4* const ps2 = peer_base + (size_t)slot2 * slot_stride16;
@@ -1421,9 +1424,9 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
     const int q_wpr = (int)(n >> 4);
     const int r_wpr = (int)(n >> 3);
     const size_t my_q_words16 = (size_t)my_rows * q_wpr;
-    const size_t my_r_words16 = (rs_ag == 2) ? (size_t)my_rows * r_wpr : 0u;
+    const size_t my_r_words16 = s2_bf16 ? (size_t)my_rows * r_wpr : 0u;
     const size_t peer_q_words16 = (size_t)peer_rows * q_wpr;
-    const size_t peer_r_words16 = (rs_ag == 2) ? (size_t)peer_rows * r_wpr : 0u;
+    const size_t peer_r_words16 = s2_bf16 ? (size_t)peer_rows * r_wpr : 0u;
     unsigned int hck2 = 0u;
 
     const int4* const my_q4 = (const int4*)(q + (size_t)my_r0 * n);
@@ -1432,9 +1435,9 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
         ps2[k] = v;
         hck2 += r4d_archk_u4(v, 4u * (unsigned)k);
     }
-    if (rs_ag == 2) {
+    if (s2_bf16) {
         int4* const ps2_r = ps2 + my_q_words16;
-        const int4* const my_r4 = (const int4*)(res + (size_t)my_r0 * n);
+        const int4* const my_r4 = (const int4*)(s2_bf16 + (size_t)my_r0 * n);
         const unsigned int r_dw_off = (unsigned)(4u * my_q_words16);
         for (int k = my_b0 * r_wpr + (int)tid; k < my_b1 * r_wpr; k += (int)kThr) {
             const int4 v = my_r4[k];
@@ -1467,7 +1470,7 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
     __syncthreads();
     if (acq) __threadfence_system();
     int4* const peer_q4 = (int4*)(q + (size_t)peer_r0 * n);
-    int4* const peer_r4 = (rs_ag == 2) ? (int4*)(res + (size_t)peer_r0 * n) : nullptr;
+    int4* const peer_r4 = s2_bf16 ? (int4*)(s2_bf16 + (size_t)peer_r0 * n) : nullptr;
     uint32_t* const peer_su = (uint32_t*)(s + (size_t)peer_r0 * nkb);
     const unsigned int peer_s_dw_off = (unsigned)(4u * (peer_q_words16 + peer_r_words16));
     r4d_archk_wait(my_flags, nbw, slot2, (unsigned)b, sq2, [&](unsigned int& h) {
@@ -1476,7 +1479,7 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
             peer_q4[k] = v;
             h += r4d_archk_u4(v, 4u * (unsigned)k);
         }
-        if (rs_ag == 2) {
+        if (s2_bf16) {
             const int4* const ms2_r = ms2 + peer_q_words16;
             const unsigned int r_dw_off = (unsigned)(4u * peer_q_words16);
             for (int k = peer_b0 * r_wpr + (int)tid; k < peer_b1 * r_wpr; k += (int)kThr) {
@@ -1502,7 +1505,8 @@ __global__ __launch_bounds__(kThr) void rs_local_sandwich_quant_i8g_kernel(
     const void* __restrict__ w, const void* __restrict__ wp, uint8_t* __restrict__ q,
     float* __restrict__ s, int my_r0, int my_rows, uint32_t n, uint32_t nkb, float eps,
     float post_eps, float wadd, const float* __restrict__ cvec_v, long cvec_v_len,
-    const int32_t* __restrict__ cvec_on, float cvec_scale) {
+    const int32_t* __restrict__ cvec_on, float cvec_scale,
+    uint16_t* __restrict__ y_out = nullptr) {
     __shared__ float lds[kThr / kWave];
     __shared__ __attribute__((aligned(16))) uint16_t s_rs_row[8192];
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
@@ -1599,7 +1603,7 @@ __global__ __launch_bounds__(kThr) void rs_local_sandwich_quant_i8g_kernel(
             const float ss = lanes_sumsq(s_rs_row, n);
             const float rs = rsqrtf(block_sum_sumsq_lds<kThr / kWave>(ss, lds) / (float)n + eps);
             norm_quant_row<WF32, kThr, true, SUB, true>(
-                s_rs_row, w, nullptr, q + (size_t)row * n, s, (size_t)row * nkb, n, nkb, rs, wadd);
+                s_rs_row, w, y_out ? (y_out + (size_t)row * n) : nullptr, q + (size_t)row * n, s, (size_t)row * nkb, n, nkb, rs, wadd);
             if (r + 1 < my_b1) r4d_lds_barrier();
             continue;
         }
@@ -1667,7 +1671,7 @@ __global__ __launch_bounds__(kThr) void rs_local_sandwich_quant_i8g_kernel(
         if constexpr (kThr != kR4dSumLanes) { __syncthreads(); ss = lanes_sumsq(rr, n); }
         const float rs = rsqrtf(block_sum<kThr / kWave>(ss, lds) / (float)n + eps);
         norm_quant_row<WF32, kThr, true, SUB, true>(
-            rr, w, nullptr, q + (size_t)row * n, s, (size_t)row * nkb, n, nkb, rs, wadd);
+            rr, w, y_out ? (y_out + (size_t)row * n) : nullptr, q + (size_t)row * n, s, (size_t)row * nkb, n, nkb, rs, wadd);
         __syncthreads();
     }
 }
@@ -1977,14 +1981,16 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
     const int nbw = r4d_ar_max_blocks();       // the counter capacity; see r4d_ar_seq.h
     if (nb > nbw) nb = nbw;
 
+    uint16_t* const s2_bf16 = (rs_ag == 2) ? (uint16_t*)res : (y ? (uint16_t*)y : nullptr);
     const size_t max_half_rows = (size_t)((M + 1) >> 1);
     const size_t s2_bytes = max_half_rows * (size_t)n +
-                            ((rs_ag == 2) ? max_half_rows * (size_t)n * 2u : 0u) +
+                            (s2_bf16 ? max_half_rows * (size_t)n * 2u : 0u) +
                             max_half_rows * (size_t)nkb * 4u;
-    if ((rs_ag == 1 || rs_ag == 2) && hi8 && qz && wire == 0 && wp && res && !y &&
+    if ((rs_ag == 1 || rs_ag == 2) && hi8 && qz && wire == 0 && wp && res &&
+        !(rs_ag == 2 && y != 0) &&
         (rank == 0 || rank == 1) && M >= 128 &&
-        r_ld == n && q_ld == n && s_ld == nkb &&
-        ((((uintptr_t)x | (uintptr_t)res | (uintptr_t)q) & 15u) == 0u) &&
+        r_ld == n && (!y || y_ld == n) && q_ld == n && s_ld == nkb &&
+        ((((uintptr_t)x | (uintptr_t)res | (uintptr_t)q | (uintptr_t)y) & 15u) == 0u) &&
         s2_bytes <= (size_t)slot_stride16 * 16u) {
         const AqlP2pSdmaApi& sdma = aql_p2p_sdma_api();
         if (!stage && M >= 256 && (n & 15u) == 0u && sdma.begin && sdma.end) {
@@ -1996,10 +2002,10 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
             const size_t s1_b = (size_t)peer_rows * (size_t)n * 2u;
             const size_t s1_off_b = (size_t)r0_rows * (size_t)n * 2u;
             const size_t my_q_b = (size_t)my_rows * (size_t)n;
-            const size_t my_r_b = (rs_ag == 2) ? (size_t)my_rows * (size_t)n * 2u : 0u;
+            const size_t my_r_b = s2_bf16 ? (size_t)my_rows * (size_t)n * 2u : 0u;
             const size_t my_s_b = (size_t)my_rows * (size_t)nkb * 4u;
             const size_t peer_q_b = (size_t)peer_rows * (size_t)n;
-            const size_t peer_r_b = (rs_ag == 2) ? (size_t)peer_rows * (size_t)n * 2u : 0u;
+            const size_t peer_r_b = s2_bf16 ? (size_t)peer_rows * (size_t)n * 2u : 0u;
             const size_t peer_s_b = (size_t)peer_rows * (size_t)nkb * 4u;
             const size_t s2_max_b = (my_q_b + my_r_b + my_s_b > peer_q_b + peer_r_b + peer_s_b)
                                         ? (my_q_b + my_r_b + my_s_b)
@@ -2015,7 +2021,7 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                            s1_b, (s1_off_b - s1_b) + s2_max_b, &my_s1_dst) == RAD_OK) {
                 int nb_loc = overlap ? 16 : 32;
                 if (nb_loc > my_rows) nb_loc = my_rows;
-#define R4D_RSLOC_LAUNCH(wf_, sub_)                                                                               hipLaunchKernelGGL((rs_local_sandwich_quant_i8g_kernel<wf_, sub_, 512u>),                                            dim3((uint32_t)nb_loc), dim3(512u), 0, (hipStream_t)stream,                                       (uint16_t*)x, (const uint16_t*)my_s1_dst, (uint16_t*)res,                                         (const void*)w, (const void*)wp, (uint8_t*)q, (float*)s,                                          my_r0, my_rows, (uint32_t)n, (uint32_t)nkb, eps,                                                  post_eps > 0.0f ? post_eps : eps, wadd,                                                           (const float*)cvec_v, cvec_v_len, (const int32_t*)cvec_on,                                        cvec_scale)
+#define R4D_RSLOC_LAUNCH(wf_, sub_)                                                                               hipLaunchKernelGGL((rs_local_sandwich_quant_i8g_kernel<wf_, sub_, 512u>),                                            dim3((uint32_t)nb_loc), dim3(512u), 0, (hipStream_t)stream,                                       (uint16_t*)x, (const uint16_t*)my_s1_dst, (uint16_t*)res,                                         (const void*)w, (const void*)wp, (uint8_t*)q, (float*)s,                                          my_r0, my_rows, (uint32_t)n, (uint32_t)nkb, eps,                                                  post_eps > 0.0f ? post_eps : eps, wadd,                                                           (const float*)cvec_v, cvec_v_len, (const int32_t*)cvec_on,                                        cvec_scale, (uint16_t*)y)
                 if (w_f32) { if (wide) R4D_RSLOC_LAUNCH(true, 2u); else R4D_RSLOC_LAUNCH(true, 1u); }
                 else       { if (wide) R4D_RSLOC_LAUNCH(false, 2u); else R4D_RSLOC_LAUNCH(false, 1u); }
 #undef R4D_RSLOC_LAUNCH
@@ -2024,8 +2030,8 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                 int n_segs = 0;
                 s2_srcs[n_segs] = (const uint8_t*)q + (size_t)my_r0 * n;
                 s2_lens[n_segs++] = my_q_b;
-                if (rs_ag == 2) {
-                    s2_srcs[n_segs] = (const uint16_t*)res + (size_t)my_r0 * n;
+                if (s2_bf16) {
+                    s2_srcs[n_segs] = (const uint16_t*)s2_bf16 + (size_t)my_r0 * n;
                     s2_lens[n_segs++] = my_r_b;
                 }
                 s2_srcs[n_segs] = (const float*)s + (size_t)my_r0 * nkb;
@@ -2038,7 +2044,7 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                 hipLaunchKernelGGL(rs_unpack_shot2_kernel, dim3((uint32_t)nb_unp), dim3(256u), 0,
                                    (hipStream_t)stream, (const int4*)my_s2_dst,
                                    (int4*)((uint8_t*)q + (size_t)peer_r0 * n),
-                                   (rs_ag == 2) ? (int4*)((uint16_t*)res + (size_t)peer_r0 * n) : nullptr,
+                                   s2_bf16 ? (int4*)(s2_bf16 + (size_t)peer_r0 * n) : nullptr,
                                    (uint32_t*)((float*)s + (size_t)peer_r0 * nkb),
                                    peer_q_b >> 4, peer_r_b >> 4, peer_s_b >> 2);
                 return hipGetLastError() == hipSuccess ? 0 : -4;
@@ -2064,7 +2070,7 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                            post_eps > 0.0f ? post_eps : eps, wadd, (int)slot_stride16, drain,     \
                            acq, (unsigned)nbw, stage, rank, rs_ag,                                \
                            (const float*)cvec_v, cvec_v_len, (const int32_t*)cvec_on, cvec_scale, \
-                           stage_s1)
+                           stage_s1, (uint16_t*)y)
 #define R4D_RSAG_DISPATCH(wf_, sub_)                                                              \
         do { if (rs_thr == 256u)      R4D_RSAG_LAUNCH(wf_, sub_, 256u);                           \
              else if (rs_thr == 512u) R4D_RSAG_LAUNCH(wf_, sub_, 512u);                           \

@@ -131,6 +131,8 @@ extern "C" int r4d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int oper
         mc ? opd((uint32_t)RAD_I32, work, 3) : opd((uint32_t)RAD_I32, work),
         opd((uint32_t)RAD_I32, seqs),
         opd(D, blocks, n),
+        opd_none(),
+        opd_none(),
     };
     R4D_PICK(list);
 }
@@ -672,7 +674,7 @@ extern "C" int r4d_shape_qsa_l2_build(const RadParam* p, int n_p, int operand, R
     const int64_t nb2 = (nb + gr - 1) / gr;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = { opd(D, nb, n), opd(RAD_I32, 1, nb), opd(RAD_I32, 1),
-                             opd(D, nb2, n), opd(D, nb2, n) };
+                             opd(D, nb2, n), opd(D, nb2, n), opd_none() };
     R4D_PICK(l);
 }
 
@@ -696,7 +698,45 @@ extern "C" int r4d_shape_qsa_l2_refine(const RadParam* p, int n_p, int operand, 
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = { opd(D, M, h * n), opd(D, nb, n), opd(RAD_I32, 1, nb),
                              opd(RAD_I32, 1, nb), opd(RAD_I32, 1), opd(RAD_I32, M),
-                             opd(RAD_F32, M, nb2), opd(RAD_I32, M, tk + 1), opd(RAD_I32, M), opd(RAD_I32, M) };
+                             opd(RAD_F32, M, nb2), opd(RAD_I32, M, tk + 1), opd(RAD_I32, M), opd(RAD_I32, M),
+                             opd_none() };
     R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_qsa_tree_prep(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = pi(p, n_p, "M"), n = pi(p, n_p, "n", 128);
+    const int64_t rat = pi(p, n_p, "ratio", 4), rng = pi(p, n_p, "ring", 38);
+    const int64_t hd  = pi(p, n_p, "head_dim", 128), kh = pi(p, n_p, "n_head_kv", 2);
+    if (M < 1 || M > 64 || n != 128 || rat != 4 || rng < 4 || hd <= 0 || kh <= 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t pages = std::max<int64_t>(64, M * 4);
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd_idx(M, 0, pages * 4),
+        opd_idx(M, -1, M),
+        opd(D, 1, 1, rng, n),
+        opd_idx(1, 1, 1),
+        opd((uint32_t)RAD_F32, n),
+        opd(D, pages, kh, 4, 2 * hd),
+        opd_idx(1, pages, pages),
+        opd_idx(M, 0, pages * 4),
+        opd(D, M * 17, n),
+        opd(D, M * 18, kh, 4, 2 * hd),
+        opd_none(),
+        opd_none(),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_attn_qsa_tree_gate_quant(const RadParam* p, int n_p, int operand,
+                                                  RadOpdDesc* out) {
+    if (operand == 11) {
+        *out = opd_none();
+        return RAD_OK;
+    }
+    int rc = r4d_shape_attn_paged_gate_quant(p, n_p, operand, out);
+    if (rc == RAD_OK && operand == 9) out->dtype = RAD_I8;
+    return rc;
 }
 #undef R4D_PICK

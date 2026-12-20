@@ -1984,7 +1984,7 @@ SHAPE_FN(qsa_l2_build) {
     if (nb < 1 || n < 1 || gr < 2) return RAD_E_UNSUPPORTED;
     const int64_t nb2 = (nb + gr - 1) / gr;
     return Opd().t(D, { nb, n }).i32({ 1, nb }).i32({ 1 }).t(D, { nb2, n }).t(D, { nb2, n })
-        .finish("qsa_l2_build", operand, out);
+        .skip().finish("qsa_l2_build", operand, out);
 }
 
 SHAPE_FN(qsa_l2_score) {
@@ -2003,7 +2003,7 @@ SHAPE_FN(qsa_l2_refine) {
     const int64_t nb2 = (nb + gr - 1) / gr;
     return Opd().t(D, { M, h * n }).t(D, { nb, n }).i32({ 1, nb }).i32({ 1, nb }).i32({ 1 }).i32({ M })
         .f32({ M, nb2 }).i32({ M, tk + 1 }).i32({ M }).i32({ M })
-        .finish("qsa_l2_refine", operand, out);
+        .skip().finish("qsa_l2_refine", operand, out);
 }
 
 SHAPE_FN(qsa_tail_store) {

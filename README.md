@@ -34,7 +34,7 @@ Every default profile runs with `tp-wire: exact`, unquantized `bf16` KV cache, e
 |---|---|---:|---:|---:|---|
 | **Qwen3.8-Flash-Next** (`IQR-V4`) | `113.3 GiB` (VRAM + RAM) | **`355.9 tok/s`** (`616.6` edit) | **`9,288 tok/s`** | 200K–1M | [Guide →](docs/models/FLASH_NEXT.md) |
 | **NemoChonk-95B-A7B** (`GPTQ+CD1`) | `53.4 GiB` (**100% VRAM**) | **`215.6 tok/s`** (`513.3` edit) | **`8,367 tok/s`** | **64K / 1M** | [Guide →](docs/models/NEMOCHONK.md) |
-| **Muse Glimmer 1.5 30B** (`DFlash-2`) | `22.4 / 34.2 GiB` (**100% VRAM**) | **`317.5 / 221.6 tok/s`** (`520.4` edit, `483.8` greedy json) | **`5,547 tok/s`** (`5,695` @ 8K) | **262K** | [Guide →](docs/models/MUSE_GLIMMER.md) |
+| **Muse Glimmer 1.5 30B** (`QSA` + `DFlash-2`) | `24.2 / 22.4 / 34.2 GiB` (**100% VRAM**) | **`317.5 / 274.9 tok/s`** (`520.4` edit, **`200.2` @ 1M**) | **`5,547 tok/s`** (**`5,822`** @ 8K) | **1M / 262K** | [Guide →](docs/models/MUSE_GLIMMER.md) |
 | **DeepSeek-V4.1-Flash-1214** (`Unbound v2`) | `233 / 250 GB` (VRAM + RAM + NVMe) | **`120.8 tok/s`** (`159.5` peak) | **`5,740 tok/s`** | 16K–128K | [Guide →](docs/models/DEEPSEEK_V41.md) |
 | **Qwen4-35B-A3B-FP8** | Native FP8 + 20B RAM N-gram | Native MTP (`d=1..9`) | Exact TP=2 | 128K | [Guide →](docs/models/QWEN4_35B.md) |
 
@@ -112,28 +112,30 @@ NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.s
 </details>
 
 <details>
-<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B Uncensored + DFlash-2</b> &nbsp;·&nbsp; 100% VRAM · <code>317.5 tok/s</code> (IQ4R) · <code>221.6 tok/s</code> (IQ8R) · <code>5,695 tok/s</code> prefill</summary>
+<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B Uncensored + QSA + DFlash-2</b> &nbsp;·&nbsp; 100% VRAM <b>1M BF16 KV</b> · <code>200.2 tok/s</code> @ 1M · <code>317.5 / 274.9 tok/s</code> BetterBench · <code>5,822 tok/s</code> prefill</summary>
 
 <br>
 
-Dense 30B with official 5-layer block-diffusion drafter (`DFlash-2` `group=128` rotated `i8` + `u2` coarse screen / exact `i8` rerank + lossless Online Suffix × DFlash-2 hybrid tree grafting), runtime orthogonal refusal projection (`alesha-pro`, weights uncorrupted, `0%` refusal, fused into inter-layer AR), and **262K unquantized BF16 KV** (`13 KiB/tok` total across both GPUs — only `3.25 GiB` at 256K).
+Dense 30B with official 5-layer block-diffusion drafter (`DFlash-2` adaptive `15/23`-node tree verify + 23-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`), **128-CU BF16 WMMA QSA sparse indexing** (`tamanekokoro` QSA on 13 full-attn layers + `39/52` SWA-2048 layers -> **`1,048,576` (`1M`) unquantized BF16 KV 100% in VRAM** at `7.60 GiB/card` with `10.69 GiB/card` still free!), and orthogonal refusal removal (`0/44` refusal, PPL `+0.02%` vs Stock).
 
-| BetterBench `B=1` (`v26.12.2.2`, `T=0.7`, `reasoning-effort: low`) | `IQ8R-V4-DF2` (`34.22 GiB`) | `IQ4R-V4-DF2` (`22.36 GiB`) |
-|---|---:|---:|
-| **Weighted Combined (`B=1` single-stream)** | **`221.6 tok/s`** (`29.2 ms` p99; 20-pass `214.9`) | **`317.5 tok/s`** (`20.5 ms` p99) |
-| `file_edit` / `math` / `json` | **`333.3 / 308.6 / 342.9 tok/s`** (Greedy edit **`341.7`**) | **`520.4 / 432.7 / 454.9 tok/s`** (Greedy json **`483.8`**) |
-| `summarization` / `code` / `chat` | **`249.5 / 236.8 / 186.0 tok/s`** (Greedy code **`244.1`**) | **`359.1 / 337.9 / 214.5 tok/s`** |
-| `prose` / `reasoning` | **`139.3 / 133.5 tok/s`** | **`190.6 / 182.3 tok/s`** |
-| Cold Prefill `2K / 8K / 16K` (0-CU SDMA P2P) | **`4,584 / 5,274 / 5,202 tok/s`** (`+9.6%` @ 8K) | **`4,690 / 5,695 / 5,547 tok/s`** (`+11.0%` @ 8K) |
+| Workload / Metric (`B=1` single-stream, `TP=2` exact, `bf16` KV) | `Hybrid Supreme IQ4R-V4-MCKP + QSA` (`24.18 GiB`, **1M ctx**) | `IQ4R-V4-DF2` (`22.36 GiB`, 262K) | `IQ8R-V4-DF2` (`34.22 GiB`, 262K) |
+|---|---:|---:|---:|
+| **BetterBench Weighted Combined (`T=0.7`)** | **`274.9 tok/s`** (Greedy **`368.3`**, `635.8 GB/s` BF16 `lm_head`) | **`317.5 tok/s`** (`20.5 ms` p99) | **`221.6 tok/s`** (`29.2 ms` p99) |
+| `file_edit` / `math` / `json` | **`444.1 / 401.9 / 390.7 tok/s`** (Greedy **`471.8 / 451.5`**) | **`520.4 / 432.7 / 454.9 tok/s`** | **`333.3 / 308.6 / 342.9 tok/s`** |
+| `summarization` / `code` / `reasoning` / `prose` | **`419.8 / 286.0 / 198.6 / 128.0 tok/s`** (Greedy code **`301.3`**) | **`359.1 / 337.9 / 182.3 / 190.6`** | **`249.5 / 236.8 / 133.5 / 139.3`** |
+| Cold Prefill `2K / 8K / 16K` (Dual-Engine 0-CU SDMA) | **`5,131 / 5,822 / 5,247 tok/s`** (`5,837` p99 @ 8K) | **`4,690 / 5,695 / 5,547 tok/s`** | **`4,584 / 5,274 / 5,202 tok/s`** |
+| **1M Context Sweep (`32K -> 128K -> 500K -> 1M` BF16 KV)** | **`228.2 -> 220.0 -> 167.7 -> 200.2 tok/s`** (`T=0.7`; Cold PF `5,464 -> 4,373`; 500K turn TTFT **`150 ms`**) | — (262K dense) | — (262K dense) |
+| **`7900-XTX` 3-Task Suite (`code` / `en` / `tech`, `T=0`)** | **`358.9 / 127.7 / 174.7 tok/s`** (Combined **`227.2 tok/s` = `1.92×`** vs 7900 XTX `118.5`; 8K PF **`6.25×`**) | — | — |
 
-**Quick launch (2× R9700, 100% VRAM-resident, 262K BF16 KV):**
+**Quick launch (2× R9700, 100% VRAM-resident, 1M BF16 KV default):**
 
 ```bash
-./start-muse-glimmer15.sh          # IQ8R-V4-DF2 (default, 8-bit CalibFull GPTQ)
-./start-muse-glimmer15.sh --iq4r   # IQ4R-V4-DF2 (fastest single-stream, 520+ tok/s file_edit)
+./start-muse-glimmer15.sh          # Flagship: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2 (1M BF16 KV)
+./start-muse-glimmer15.sh --iq4r   # Dense IQ4R-V4-DF2 (262K BF16 KV, 520+ tok/s file_edit)
+./start-muse-glimmer15.sh --iq8r   # Dense IQ8R-V4-DF2 (262K BF16 KV, 8-bit CalibFull GPTQ)
 ```
 
-**[Full Muse Glimmer 1.5 Guide (CalibFull conversion, refusal vector, GQA-16 & LDS AR kernels) →](docs/models/MUSE_GLIMMER.md)**
+**[Full Muse Glimmer 1.5 Guide (1M depth sweep, 7900-XTX comparison, 128-CU WMMA QSA & Dual-Engine SDMA kernels) →](docs/models/MUSE_GLIMMER.md)**
 
 </details>
 
@@ -240,7 +242,7 @@ sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
 - **RDNA4 Decode & `r4dchain`**: Direct-to-LDS `TrellisMad` streaming (`iqr_m16` / `moe_iqr`), `VS=2` vectorized GDN conv-recurrent decode (0 token-loop barriers), zero-spill router scatter & paged attention, register-cached 2-rank exact AR, and zero-MALL-flush `SCOPE_SYS` blits.
 - **GPU-Autonomous Speculative Pipeline**: Zero-scratch (`0 B` spill) `RADIANCE_AHEAD_SAMPLE=1` chains `ADV_TRUNK -> Verify -> ADV_SAMPLE_PREP -> Sampler::run_burst -> ADV_ACCEPT` on GPU with zero CPU sampler staging, plus zero-sync tail-grafted RheoSampling MTP trees and streak-gated 2×-lookahead suffix drafting.
 - **Zero-CU Hardware SDMA P2P & Small-Payload Decode P2P (`TP=2` PCIe Gen5 x8/x8)**: `rad_aql_p2p_sdma_rsag_*` offloads 2-shot Reduce-Scatter + INT8+Scale All-Gather onto `HSA_AMD_SDMA_ENGINE_0` + AQL 2-signal hardware `barrier2` (`55.34 GB/s` full-duplex = `87.8%` of PCIe Gen5 x8 limit, `0` CUs / `0.0%` compute contention, `RADIANCE_P2P_SDMA=1` default, `4/4` even+odd-`M` SHA-256 0-ULP parity), while decode P2P unlocks `THR=512 + r4dchain`, `while_wait` gain/refusal-vector preload, LDS-only `sumsq`/`cvec` barriers, small-payload `ar_setup` block sizing (`-29%` standalone 1-shot AR, `-12.4%` full-model `ar_rmsnorm_had_quant_i8g` to `26.3 µs/call`), and an upstream `r4d_ar_seq.h` `drain=4` global-store drain fix.
-- **Muse Glimmer 1.5 & NemoChonk Long-Context**: `r4dchain` `GQA=16` fused decode & 15-node tree verify (`attn_tree_decode_ghq_h128_gqa16{,w}_bf16kv`), `16 KiB` LDS-staged 0-ULP inter-layer `ar_rmsnorm_had_quant_i8g` with fused rank-1 refusal projection (`30/30` 2-GPU selftests PASS), `558.9 GB/s` (`87.3%` GDDR6) 0-ULP `kTrellisMad` K-loop hoist, 0-CU Hardware SDMA 2-lane pipelined prefill with shared trellis unpack & fused QKVG/GHQ (`5,695 / 5,547 tok/s` on `IQ4R-V4-DF2`, `5,274 / 5,202 tok/s` on `IQ8R-V4-DF2`), lossless Online Suffix × DFlash-2 tree grafting (`9/9` SHA-256 identical), Linux 6.17 KFD SVM anti-stall (`HSA_USE_SVM=0`), and NemoChonk hierarchical QSA-DSA (`7.47×` 512K decode tree, `29/29` PASS).
+- **Muse Glimmer 1.5 (1M QSA + MCKP) & NemoChonk Long-Context**: 128-CU BF16 WMMA `qsa_score_mx` + `qsa_tree_prep` in-tree ancestor scoring + 128-CU Split-and-Merge `qsa_select_tree` (`tree_vpg=18`, 0-to-1M DFlash-2 tree verify at **`200.2 tok/s` @ 1M BF16 KV**), 2D-grid `logits_gemm_wide_ch_kernel` reaching **`635.8 GB/s` (`99.3%` GDDR6)** on untouched BF16 `lm_head`, Dual-Engine (`ENGINE_0` + `ENGINE_1`) 256-slot 0-CU P2P SDMA (`5,822 tok/s` 8K / `4,373 tok/s` 1M cold prefill), band-pass adaptive `15/23`-node DFlash-2 tree + `AHEAD_SAMPLE` + 23-token Online Suffix + turn-end KV/draft snapshots (`74–150 ms` multi-turn TTFT up to 500K), `558.9 GB/s` 0-ULP `kTrellisMad` hoist, and NemoChonk hierarchical QSA-DSA (`7.47×` 512K decode tree).
 - **DeepSeek-V4.1 Waves 1–7**: Exact-integer BF16 WMMA (`IQ1_S`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`Q5_K`/`Q6_K`, `1,039,170/1,039,170` PASS), TP=2 `gg_split`, cooperative-LDS MoE prefill, `TAIL_CONE` exact causal pruning, `5.8 GiB` DDR5 Engram `RowCache`, in-place GPU Dual-RTN Unbound v2 patcher, and temperature-aware DSpark cutoff.
 - **1× R9700 AVX-512 Hybrid MoE**: Parallel split of host-RAM cold experts across PCIe (`25%`) + AVX-512 CPU pool (`75%`, `libr4d/r4d_moe_cpu_hybrid.cpp`) + `R4D_MOE_IQR_NOSTRADDLE`.
 

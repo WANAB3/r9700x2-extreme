@@ -21488,9 +21488,9 @@ static void logits_cols_check(const Plugin& pl, int64_t M, int64_t N, int iters 
     const RadKernelInfo* ref = find(pl, "logits_gemm_bf16");
     const RadKernelInfo* cols = find(pl, "logits_gemm_bf16_cols");
     if (!ref || !cols) { ok("logits_gemm_bf16_cols", false, "row absent"); return; }
-    if (K != 256 && K != 4096 && K != 5120) {
+    if (K != 256 && K != 3072 && K != 4096 && K != 5120 && K != 6656) {
         ok(fmt("logits_gemm_bf16_cols n_embd=%lld", (long long)K).c_str(), false,
-           "the row serves n_embd 256, 4096 and 5120");
+           "the row serves n_embd 256, 3072, 4096, 5120 and 6656");
         return;
     }
     const int64_t xp = K + 8;

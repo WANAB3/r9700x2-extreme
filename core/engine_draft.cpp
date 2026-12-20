@@ -37,9 +37,9 @@ int Engine::step_state_init() {
     sched_.set_eog(eog);
     const int64_t n_slot = cfg_.max_seqs > 0 ? cfg_.max_seqs : 1;
     const int64_t slot_bytes = n_slot * (int64_t)sizeof(StepSlot);
-    ahead_sample_on_ = false;
-    if (const char* e = std::getenv("RADIANCE_AHEAD_SAMPLE"); e && std::strcmp(e, "1") == 0)
-        ahead_sample_on_ = true;
+    ahead_sample_on_ = true;
+    if (const char* e = std::getenv("RADIANCE_AHEAD_SAMPLE"); e && std::strcmp(e, "0") == 0)
+        ahead_sample_on_ = false;
     ahead_sampled_ = false;
     ahead_draws_prepped_ = false;
     skip_next_accept_ = false;
@@ -560,7 +560,7 @@ bool Engine::can_ahead_sample(const RadBatch* nb) {
             const int64_t margin = 2 * (1 + std::max<int>(cfg_.n_spec, 1));
             if ((int64_t)r.output.size() + margin >= sp.thinking_budget) return false;
         }
-        if (r.draft_suffix || r.draft_ngram) return false;
+        if (e.suffix || e.ngram) return false;
 
         int32_t di = -1;
         if (mtp_couple_ && serial_drafting()) {
@@ -2119,9 +2119,15 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     }();
     static const float kAdaptTreeThresh = []() {
         const char* e = std::getenv("RADIANCE_ADAPTIVE_TREE_THRESH");
-        if (!e || !*e) return 5.8f;
+        if (!e || !*e) return 6.4f;
         const float v = std::strtof(e, nullptr);
-        return (v >= 1.0f && v <= 63.0f) ? v : 5.8f;
+        return (v >= 1.0f && v <= 63.0f) ? v : 6.4f;
+    }();
+    static const float kAdaptTreeFloor = []() {
+        const char* e = std::getenv("RADIANCE_ADAPTIVE_TREE_FLOOR");
+        if (!e || !*e) return 4.6f;
+        const float v = std::strtof(e, nullptr);
+        return (v >= 0.0f && v <= 63.0f) ? v : 4.6f;
     }();
     static const int kAdaptTreeNarrow = []() {
         const char* e = std::getenv("RADIANCE_ADAPTIVE_TREE_MIN");
@@ -2158,8 +2164,11 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
             if (n == 1) {
                 const float ema = tree_acc_ema_[(size_t)card];
                 const bool prev_nar = tree_narrow_[(size_t)card] != 0;
-                const bool use_nar = prev_nar ? (ema >= kAdaptTreeThresh - 0.6f)
-                                              : (ema >= kAdaptTreeThresh);
+                const bool hi_nar = prev_nar ? (ema >= kAdaptTreeThresh - 0.5f)
+                                             : (ema >= kAdaptTreeThresh);
+                const bool lo_nar = prev_nar ? (ema < kAdaptTreeFloor + 0.3f)
+                                             : (ema < kAdaptTreeFloor);
+                const bool use_nar = hi_nar || lo_nar;
                 tree_narrow_[(size_t)card] = use_nar ? 1 : 0;
                 block_k_exp_[(size_t)i] = use_nar ? kAdaptTreeNarrow : steps;
             }

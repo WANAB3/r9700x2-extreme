@@ -2094,4 +2094,227 @@ TEST(museglimmer_ct_fuses_interlayer_ar_cvec_and_pipelines_prefill_on_iq8r_v4) {
     }
 }
 
+
+TEST(museglimmer_serves_lossless_bf16x12_trunk_with_dflash2_and_cvec) {
+    MetaKV mk = muse_dflash2_meta();
+    RadEncoding x12{};
+    rad_enc_copy_str(x12.scheme, "bf16x12");
+    rad_enc_add_plane(&x12, "codes", RAD_U8, 1, 1);
+    rad_enc_add_plane(&x12, "d", RAD_U4, 1, 1);
+    rad_enc_add_plane(&x12, "e", RAD_U8, 1, 32);
+    rad_enc_add_table(&x12, "esc", RAD_BF16, 64, 32);
+
+    std::vector<float> dirs(8 * 256, 0.0f);
+    std::vector<float> scales(8, 0.0f);
+    for (int l = 1; l < 8; ++l) {
+        dirs[(size_t)(l * 256)] = 1.0f;
+        scales[(size_t)l] = 1.0f;
+    }
+    RadControlVector cv{};
+    cv.dir = dirs.data();
+    cv.scales = scales.data();
+    cv.n_layers = 8;
+    cv.n_embd = 256;
+    cv.mode = RAD_CVEC_MODE_PROJECT;
+
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        b.encs = muse_dflash2_iqr_encs(false);
+        const auto trunk_x12 = muse_linears(x12);
+        b.encs.insert(b.encs.end(), trunk_x12.begin(), trunk_x12.end());
+        RadBuildCtx ctx = spec_ctx(rank, 2, 3);
+        ctx.cvec = &cv;
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+        CHECK(!m.rotated_i8);
+        CHECK(m.have_df2);
+        /* All 8 layers x 7 trunk linears must declare gemm_nt with dtype="bf16x12". */
+        int n_x12 = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == "gemm_nt" && pstr(&o, "dtype") == std::string("bf16x12")) ++n_x12;
+        CHECK_EQ(n_x12, 8 * 7);
+        /* lm_head stays plain BF16. */
+        const RecWeight* lm = find_w(b, "output.weight");
+        REQUIRE(lm != nullptr);
+        CHECK_EQ(lm->d.dtype, (uint32_t)RAD_BF16);
+
+        auto dec = kit(b, { 1, 1 }, {});
+        dec->b.control_vector = 1;
+        auto vd = step_checked(b, dec.get(), rank, 2);
+        CHECK_EQ(count_issued(issued_ops(b, *vd[0]), "hc_project"), 7);
+    }
+}
+
+TEST(museglimmer_mixes_i8_and_mad_trellis_with_2plus2_qkv_multi) {
+    MetaKV mk = muse_dflash2_meta();
+    RadModelMeta mm = *mk.meta();
+    mm.n_embd = 512;
+    mm.n_head = 32;
+    mm.n_head_kv = 2;
+    mm.head_dim = 128;
+    mm.n_ff = 1024;
+    mk = MetaKV(mm);
+    set_layer_sched(mk);
+    mk.set("draft.hidden_size", "512")
+      .set("draft.num_attention_heads", "8")
+      .set("draft.num_key_value_heads", "4");
+
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+    RadEncoding mad5 = muse_iqr_v4_enc(RAD_U5, 256);
+
+    RadBuilder b;
+    b.encs = muse_dflash2_iqr_encs(false);
+    /* Layer 0: q/gate/k/v/o/ffn all i8 (tests layer 0 starting with i8 while later layers use mad5);
+     * Layers 1..7: q/gate/ffn = mad5, k/v = i8, o = mad5 (tests 2+2 multi-GEMM split!). */
+    const char* projs[7] = { "attn_q", "attn_gate", "attn_k", "attn_v", "attn_output",
+                             "ffn_gate_up", "ffn_down" };
+    for (int l = 0; l < 8; ++l) {
+        for (const char* pr : projs) {
+            const bool use_i8 = (l == 0) || std::strcmp(pr, "attn_k") == 0 ||
+                                std::strcmp(pr, "attn_v") == 0;
+            b.encs.emplace_back("blk." + std::to_string(l) + "." + pr + ".weight",
+                                use_i8 ? i8h : mad5);
+        }
+    }
+    RadBuildCtx ctx = spec_ctx(0, 2, 3);
+    ctx.max_tok = 2048;
+    REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+    CHECK(m.rotated_i8);
+    CHECK_EQ(m.rot_group, 128);
+    /* Layer 0 has all 4 matching (i8) -> 4-way op_qkvg_multi.
+     * Layers 1..7 have q/gate=mad5 and k/v=i8 -> 2+2 op_qg_multi + op_kv_multi! */
+    CHECK(m.layers[0].op_qkvg_multi != 0);
+    for (int l = 1; l < 8; ++l) {
+        CHECK_EQ(m.layers[(size_t)l].op_qkvg_multi, (rad_op)0);
+        CHECK(m.layers[(size_t)l].op_qg_multi != 0);
+        CHECK(m.layers[(size_t)l].op_kv_multi != 0);
+    }
+    auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    auto vd = step_checked(b, dec.get(), 0, 2);
+    /* 1 (layer 0 4-way) + 7 * 2 (layers 1..7 2+2) = 15 gemm_nt_q_multi launches! */
+    CHECK_EQ(count_issued(issued_ops(b, *vd[0]), "gemm_nt_q_multi"), 15);
+}
+
+
+TEST(museglimmer_qsa_declares_bs4_and_steps_dense_vs_sparse) {
+    MetaKV mk = muse_dflash2_meta();
+    RadModelMeta mm = *mk.meta();
+    mm.n_embd = 512;
+    mm.n_head = 32;
+    mm.n_head_kv = 2;
+    mm.head_dim = 128;
+    mm.n_ff = 1024;
+    mk = MetaKV(mm);
+    set_layer_sched(mk);
+    mk.set("draft.hidden_size", "512")
+      .set("draft.num_attention_heads", "8")
+      .set("draft.num_key_value_heads", "4");
+    for (const char* pre : { "", "text_config." }) {
+        mk.set((std::string(pre) + "indexer_n_heads").c_str(), "4")
+          .set((std::string(pre) + "indexer_kv_heads").c_str(), "1")
+          .set((std::string(pre) + "indexer_head_dim").c_str(), "128")
+          .set((std::string(pre) + "indexer_compress_ratio").c_str(), "4")
+          .set((std::string(pre) + "indexer_budget").c_str(), "16")
+          .set((std::string(pre) + "indexer_rotary_dim").c_str(), "64")
+          .set((std::string(pre) + "indexer_rope_theta").c_str(), "10000000.0");
+    }
+
+    /* Probe: DFlash-2 + QSA supports full 0-to-1M branching tree verify (tree_pays = 1). */
+    RadArchProbe pr{};
+    REQUIRE_EQ(museglimmer_ct::probe(mk.meta(), &pr), RAD_OK);
+    CHECK_EQ(pr.tree_pays, 1);
+
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+    RadEncoding mad4 = muse_iqr_v4_enc(RAD_U4, 256);
+
+    RadBuilder b;
+    b.encs = muse_dflash2_iqr_encs(false);
+    const char* projs[7] = { "attn_q", "attn_gate", "attn_k", "attn_v", "attn_output",
+                             "ffn_gate_up", "ffn_down" };
+    for (int l = 0; l < 8; ++l) {
+        for (const char* prj : projs) {
+            const bool use_i8 = std::strcmp(prj, "attn_k") == 0 || std::strcmp(prj, "attn_v") == 0;
+            b.encs.emplace_back("blk." + std::to_string(l) + "." + prj + ".weight",
+                                use_i8 ? i8h : mad4);
+        }
+    }
+
+    RadBuildCtx ctx = spec_ctx(0, 2, 3);
+    ctx.draft_tree = 1;
+    ctx.max_tok = 256;
+    ctx.max_ctx = 128;
+    REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+    CHECK(m.qsa_on);
+    CHECK_EQ(m.qsa_exact_to, 19); /* budget(16) + ratio(4) - 1 */
+
+    /* 4 KV groups: kv_sliding, kv_full, kv_qsa_tail, kv_qsa_bkey (plus kv_draft = 5). */
+    bool has_win = false, has_full = false, has_tail = false, has_bkey = false;
+    for (const auto& g : b.kv_groups) {
+        if (g.name == "kv_sliding")  has_win  = true;
+        if (g.name == "kv_full")     has_full = true;
+        if (g.name == "kv_qsa_tail") has_tail = true;
+        if (g.name == "kv_qsa_bkey") has_bkey = true;
+    }
+    CHECK(has_win && has_full && has_tail && has_bkey);
+
+    /* Full layers (3, 7) have QSA active with block_size=4; sliding layers keep block_size=16. */
+    for (int l = 0; l < 8; ++l) {
+        const auto& lay = m.layers[(size_t)l];
+        const bool full = (l == 3 || l == 7);
+        CHECK_EQ(lay.qsa.on(), full);
+        const RecOp& ao = b.ops[(size_t)(lay.op_attn - 1)];
+        CHECK_EQ(pint(&ao, "block_size"), full ? 4 : 16);
+        if (full) {
+            /* Non-aliasing m.b_qsa_in allows the preceding layer to fuse op_far_anorm_q8 across QSA layers too. */
+            CHECK(m.b_qsa_in != 0);
+            CHECK(m.layers[(size_t)(l - 1)].op_far_anorm_q8 != 0);
+            CHECK(lay.op_attn_qsa_tghq != 0);
+            CHECK(lay.qsa.op_tree_prep != 0);
+            CHECK(lay.qsa.op_select_tree != 0);
+            CHECK(find_w(b, "blk." + std::to_string(l) + ".qsa_qk.weight") != nullptr);
+            CHECK(find_w(b, "blk." + std::to_string(l) + ".qsa_q_norm.weight") != nullptr);
+            CHECK(find_w(b, "blk." + std::to_string(l) + ".qsa_k_norm.weight") != nullptr);
+        }
+    }
+
+    /* 1) Below exactness bound (prefill 8 tok, ctx 0 <= 19): stores block keys, skips qsa_score/select! */
+    auto pf_short = kit(b, {}, { 8 });
+    pf_short->b.max_ctx_len = 0;
+    auto vs = step_checked(b, pf_short.get(), 0, 2);
+    const auto iss = issued_ops(b, *vs[0]);
+    CHECK_EQ(count_issued(iss, "qsa_score"), 0);
+    CHECK_EQ(count_issued(iss, "qsa_select"), 0);
+
+    /* 2) Above exactness bound (prefill 4 tok, ctx 32 > 19): runs qsa_score & qsa_select on both full layers! */
+    auto pf_long = kit(b, {}, { 4 });
+    pf_long->b.max_ctx_len = 32;
+    auto vl = step_checked(b, pf_long.get(), 0, 2);
+    const auto isl = issued_ops(b, *vl[0]);
+    CHECK_EQ(count_issued(isl, "qsa_score"), 2);
+    CHECK_EQ(count_issued(isl, "qsa_select"), 2);
+
+    /* 3) Above exactness bound decode (1 tok, ctx 32 > 19): runs qsa_score & qsa_select on both full layers! */
+    auto dec_long = kit(b, { 1 }, {});
+    dec_long->b.max_ctx_len = 32;
+    auto vd = step_checked(b, dec_long.get(), 0, 2);
+    const auto isd = issued_ops(b, *vd[0]);
+    CHECK_EQ(count_issued(isd, "qsa_score"), 2);
+    CHECK_EQ(count_issued(isd, "qsa_select"), 2);
+
+    /* 4) RADIANCE_MUSE_QSA=0 disables QSA cleanly even when metadata is present. */
+    setenv("RADIANCE_MUSE_QSA", "0", 1);
+    RadBuilder b_off;
+    b_off.encs = b.encs;
+    REQUIRE_EQ(museglimmer_ct::declare(&b_off, mk.meta(), &ctx), RAD_OK);
+    CHECK(!museglimmer_ct::g_model[rad_build_slot(&ctx)].qsa_on);
+    RadArchProbe pr_off{};
+    REQUIRE_EQ(museglimmer_ct::probe(mk.meta(), &pr_off), RAD_OK);
+    CHECK_EQ(pr_off.tree_pays, 1);
+    unsetenv("RADIANCE_MUSE_QSA");
+}
+
 RAD_TEST_MAIN()

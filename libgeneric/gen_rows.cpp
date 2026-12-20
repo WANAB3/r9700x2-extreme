@@ -2294,6 +2294,7 @@ extern "C" int rad_kernel_chain(int i) {
         "kv_store_i8",
         "logit_rerank_i8",
         "logit_rerank_iqr",
+        "logit_rerank_bf16",
         "logit_softcap_bf16",
         "logit_softcap_f32",
         "mhc_pre_bf16",

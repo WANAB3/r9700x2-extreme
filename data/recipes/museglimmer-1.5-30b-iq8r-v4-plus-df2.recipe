@@ -1,0 +1,24 @@
+# museglimmer-1.5-30b-iq8r-v4-plus-df2.recipe -- Meta Muse Glimmer 1.5 30B (IQ8R-V4-Plus)
+# Upgraded IQ8R-V4: group=128 FWHT-128 i8 with dyn=1 cd=2 ridge=0.25 damp=0.05 + untouched BF16 lm_head.
+
+blk.*.attn_q.weight                  gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=2 damp=0.05 ridge=0.25 calib=$CALIB
+blk.*.attn_gate.weight               gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=2 damp=0.05 ridge=0.25 calib=$CALIB
+blk.*.attn_k.weight                  gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=2 damp=0.05 ridge=0.25 calib=$CALIB
+blk.*.attn_v.weight                  gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=2 damp=0.05 ridge=0.25 calib=$CALIB
+blk.*.attn_output.weight             gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=2 damp=0.05 ridge=0.25 calib=$CALIB
+blk.*.ffn_gate_up.weight             gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=2 damp=0.05 ridge=0.25 calib=$CALIB
+blk.*.ffn_down.weight                gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search dyn=1 cd=2 damp=0.05 ridge=0.25 calib=$CALIB
+
+# lm_head (output.weight), token_embd.weight, norms, and ViT-G/14 stay untouched BF16!
+
+# Official DFlash-2 drafter (matches museglimmer-1.5-30b-iq4r-v4-df2.recipe for instant --reuse)
+dflash.draft_head.weight             rtn  codes=u2 zero=u8 group=128 scale=f16 rule=search
+dflash.fc.weight                     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.attn_q.weight           gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.attn_k.weight           gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.attn_v.weight           gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.attn_output.weight      gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.ffn_gate_up.weight      gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.ffn_down.weight         gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01
+dflash.blk.*.attn_conv_proj.weight   rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_conv_proj.weight    rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search

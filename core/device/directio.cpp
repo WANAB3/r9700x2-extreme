@@ -177,8 +177,14 @@ int DirectFile::read_at(void* dst, int64_t off, int64_t bytes) {
                          ((uintptr_t)dst % (uintptr_t)A) == 0;
 
     /* Fast path: one pread straight into the caller's pinned buffer. Every .rad extent lands here
-     * (movement units and rad_dev_alloc pools are both RAD_ALIGN_UNIT-aligned). */
-    if (aligned) return pread_exact(fd_, dst, bytes, off);
+     * (movement units and rad_dev_alloc pools are both RAD_ALIGN_UNIT-aligned). When KFD has no
+     * SVM userptr API (e.g. Linux 7.0 / HSA_USE_SVM=0), pinned host pools are VM_IO/VM_PFNMAP BOs
+     * that Linux O_DIRECT GUP rejects with EFAULT; fall through to the anonymous O_DIRECT bounce
+     * buffer so reads still bypass the page cache without failing. */
+    if (aligned) {
+        const int rc = pread_exact(fd_, dst, bytes, off);
+        if (rc == RAD_OK || !(direct_ && errno == EFAULT)) return rc;
+    }
 
     /* O_DIRECT rejects unaligned transfers with EINVAL, so read an aligned superset through the
      * bounce and copy out. This serves file tails and header/footer reads, never the mover; a
@@ -211,7 +217,10 @@ int DirectFile::read_covering(void* dst, int64_t off, int64_t bytes, int64_t nee
                          ((uintptr_t)dst % (uintptr_t)A) == 0;
     if (!aligned) return read_at(dst, off, need);
     const int64_t got = pread_some(fd_, dst, bytes, off);
-    if (got < 0) return (int)got;
+    if (got < 0) {
+        if (direct_ && errno == EFAULT) return read_at(dst, off, need);
+        return (int)got;
+    }
     return got >= need ? RAD_OK : RAD_E_IO;
 }
 
@@ -227,7 +236,10 @@ int DirectFile::write_at(const void* src, int64_t off, int64_t bytes) {
     if (off > INT64_MAX - A || bytes > INT64_MAX - off - A) return RAD_E_INVAL;
     const bool aligned = (off % A) == 0 && (bytes % A) == 0 &&
                          ((uintptr_t)src % (uintptr_t)A) == 0;
-    if (aligned) return pwrite_exact(fd_, src, bytes, off);
+    if (aligned) {
+        const int rc = pwrite_exact(fd_, src, bytes, off);
+        if (rc == RAD_OK || !(direct_ && errno == EFAULT)) return rc;
+    }
 
     RAD_TRY(bounce_ready());
     const int64_t old_size = size();

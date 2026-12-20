@@ -5984,7 +5984,7 @@ hipError_t hipPeekAtLastError(void) {
  * ongoing Lane-0 tiled GEMMs suffer zero CU preemption and `seq_ctrs`/`my_scratch` stay untouched.
  */
 namespace {
-constexpr size_t   kP2pSdmaRing      = 64;
+constexpr size_t   kP2pSdmaRing      = 256;
 constexpr size_t   kP2pSdmaMaxSegs   = 3;
 constexpr size_t   kP2pSdmaSlotBytes = 144ULL << 20;
 
@@ -6005,9 +6005,26 @@ struct P2pSdmaGroup {
     std::once_flag        sig_once;
     void*                 buf[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
     std::atomic<int>      buf_state[2]{0, 0};   /* 0 = uninit, 1 = ok, -1 = failed */
+    std::atomic<int>      dual_eng[2]{-1, -1};  /* -1 = unprobed, 0 = single, 1 = ENGINE_0|ENGINE_1 */
     uint64_t              call_seq[2]{0, 0};
     P2pSdmaRingSlot       ring[kP2pSdmaRing];
 };
+
+bool p2p_sdma_has_dual(P2pSdmaGroup* g, int rank, hsa_agent_t dst_ag, hsa_agent_t src_ag) {
+    static const int want_dual = []() -> int {
+        const char* e = std::getenv("RADIANCE_P2P_SDMA_DUAL");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    if (!want_dual) return false;
+    int st = g->dual_eng[rank].load(std::memory_order_acquire);
+    if (st >= 0) return st == 1;
+    uint32_t mask = 0;
+    const uint32_t both = (uint32_t)HSA_AMD_SDMA_ENGINE_0 | (uint32_t)HSA_AMD_SDMA_ENGINE_1;
+    const bool ok = (hsa_amd_memory_copy_engine_status(dst_ag, src_ag, &mask) == HSA_STATUS_SUCCESS) &&
+                    ((mask & both) == both);
+    g->dual_eng[rank].store(ok ? 1 : 0, std::memory_order_release);
+    return ok;
+}
 
 std::mutex                                         g_p2p_sdma_mu;
 std::unordered_map<uint64_t, std::unique_ptr<P2pSdmaGroup>> g_p2p_sdma_groups;
@@ -6130,19 +6147,53 @@ int p2p_sdma_run_shot(P2pSdmaGroup* g, int rank, Stream* s, uint64_t shot_seq,
     }
 
     char* peer_dst = static_cast<char*>(g->buf[peer][buf_p]) + dst_off;
-    size_t cur_off = 0;
-    for (int i = 0; i < n_segs; ++i) {
-        hsa_signal_t dep = (i == 0) ? sl.in[rank] : sl.mid[rank][i - 1];
-        hsa_signal_t sig = (i + 1 == n_segs) ? sl.done[rank] : sl.mid[rank][i];
-        const hsa_status_t st = hsa_amd_memory_async_copy_on_engine(
-            peer_dst + cur_off, sl.agent[peer], srcs[i], s->agent, seg_bytes[i],
-            1, &dep, sig, HSA_AMD_SDMA_ENGINE_0, false);
-        if (st != HSA_STATUS_SUCCESS) {
-            for (int m = i; m < n_segs - 1; ++m) hsa_signal_store_screlease(sl.mid[rank][m], 0);
+    const bool dual = p2p_sdma_has_dual(g, rank, sl.agent[peer], s->agent);
+    if (dual && n_segs == 3) {
+        /* Concurrent dual-SDMA Shot 2: push int8 q on ENGINE_0 and bf16 on ENGINE_1 simultaneously,
+         * then push f32 scales behind both completion signals into sl.done[rank]. */
+        hsa_signal_t dep0 = sl.in[rank];
+        const hsa_status_t st0 = hsa_amd_memory_async_copy_on_engine(
+            peer_dst, sl.agent[peer], srcs[0], s->agent, seg_bytes[0],
+            1, &dep0, sl.mid[rank][0], HSA_AMD_SDMA_ENGINE_0, false);
+        if (st0 != HSA_STATUS_SUCCESS) {
+            hsa_signal_store_screlease(sl.mid[rank][0], 0);
+            hsa_signal_store_screlease(sl.mid[rank][1], 0);
             hsa_signal_store_screlease(sl.done[rank], 0);
             return RAD_E_DEVICE;
         }
-        cur_off += seg_bytes[i];
+        const hsa_status_t st1 = hsa_amd_memory_async_copy_on_engine(
+            peer_dst + seg_bytes[0], sl.agent[peer], srcs[1], s->agent, seg_bytes[1],
+            1, &dep0, sl.mid[rank][1], HSA_AMD_SDMA_ENGINE_1, false);
+        if (st1 != HSA_STATUS_SUCCESS) {
+            hsa_signal_store_screlease(sl.mid[rank][1], 0);
+            hsa_signal_store_screlease(sl.done[rank], 0);
+            return RAD_E_DEVICE;
+        }
+        hsa_signal_t deps2[2] = { sl.mid[rank][0], sl.mid[rank][1] };
+        const hsa_status_t st2 = hsa_amd_memory_async_copy_on_engine(
+            peer_dst + seg_bytes[0] + seg_bytes[1], sl.agent[peer], srcs[2], s->agent, seg_bytes[2],
+            2, deps2, sl.done[rank], HSA_AMD_SDMA_ENGINE_0, false);
+        if (st2 != HSA_STATUS_SUCCESS) {
+            hsa_signal_store_screlease(sl.done[rank], 0);
+            return RAD_E_DEVICE;
+        }
+    } else {
+        const hsa_amd_sdma_engine_id_t eng =
+            (dual && (shot_seq & 1ULL)) ? HSA_AMD_SDMA_ENGINE_1 : HSA_AMD_SDMA_ENGINE_0;
+        size_t cur_off = 0;
+        for (int i = 0; i < n_segs; ++i) {
+            hsa_signal_t dep = (i == 0) ? sl.in[rank] : sl.mid[rank][i - 1];
+            hsa_signal_t sig = (i + 1 == n_segs) ? sl.done[rank] : sl.mid[rank][i];
+            const hsa_status_t st = hsa_amd_memory_async_copy_on_engine(
+                peer_dst + cur_off, sl.agent[peer], srcs[i], s->agent, seg_bytes[i],
+                1, &dep, sig, eng, false);
+            if (st != HSA_STATUS_SUCCESS) {
+                for (int m = i; m < n_segs - 1; ++m) hsa_signal_store_screlease(sl.mid[rank][m], 0);
+                hsa_signal_store_screlease(sl.done[rank], 0);
+                return RAD_E_DEVICE;
+            }
+            cur_off += seg_bytes[i];
+        }
     }
 
     sl.wait_q[rank] = s->q;

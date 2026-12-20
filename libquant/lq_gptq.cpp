@@ -216,22 +216,22 @@ std::vector<int32_t> gptq_act_order(const char* dir, const char* name, int64_t K
 
 namespace {
 Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, double damp,
-                 const int32_t* perm, std::vector<int32_t>* order);
+                 const int32_t* perm, std::vector<int32_t>* order, double ridge);
 }  /* namespace */
 
 Gram gptq_factor(const char* dir, const char* name, int64_t K, int64_t domain, double damp,
-                 const int32_t* perm) {
-    return factor_impl(dir, name, K, domain, damp, perm, nullptr);
+                 const int32_t* perm, double ridge) {
+    return factor_impl(dir, name, K, domain, damp, perm, nullptr, ridge);
 }
 
 Gram gptq_factor_ordered(const char* dir, const char* name, int64_t K, int64_t domain, double damp,
-                         std::vector<int32_t>* order) {
-    return factor_impl(dir, name, K, domain, damp, nullptr, order);
+                         std::vector<int32_t>* order, double ridge) {
+    return factor_impl(dir, name, K, domain, damp, nullptr, order, ridge);
 }
 
 namespace {
 Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, double damp,
-                 const int32_t* perm, std::vector<int32_t>* order) {
+                 const int32_t* perm, std::vector<int32_t>* order, double ridge) {
     if (!dir || !*dir || !name || !*name || K <= 0) return nullptr;
     const std::string stem = calib_resolve(dir, name, K);
     const bool layer = stem == calib_stem(name);
@@ -246,8 +246,10 @@ Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, d
             id_part = "ino:" + std::to_string((unsigned long long)st0.st_dev) + ":" +
                       std::to_string((unsigned long long)st0.st_ino);
     }
+    char rk[40] = "";
+    if (ridge > 0.0) std::snprintf(rk, sizeof rk, "|r=%.17g", ridge);
     const std::string key = id_part + "|" + std::to_string(K) + "|" +
-                            std::to_string(domain) + "|" + dk + (perm ? "|act" : "") +
+                            std::to_string(domain) + "|" + dk + rk + (perm ? "|act" : "") +
                             (order ? "|ord" : "");
 
     /* A layer's factor is shared by its experts, so it is built once and cached, under a lock of
@@ -320,6 +322,19 @@ Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, d
         acc.swap(p);
     }
 
+    /* Optional Ledoit-Wolf shrinkage toward diag(H): H_shrunk = (1-ridge)*H + ridge*diag(H).
+     * Dampens spurious off-diagonal calibration correlations for lower OOD KLD. */
+    if (ridge > 0.0) {
+        const double keep_off = 1.0 - ridge;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (K >= 512)
+#endif
+        for (int64_t i = 0; i < K; ++i) {
+            double* row = acc.data() + (size_t)(i * K);
+            for (int64_t j = 0; j < K; ++j)
+                if (j != i) row[j] *= keep_off;
+        }
+    }
     double tr = 0.0;
     int64_t dead = 0;
     for (int64_t i = 0; i < K; ++i) {
@@ -683,8 +698,22 @@ void gptq_tcq_refine(const Grid& g, const float* x, float* w, int32_t* codes, co
 }  /* namespace */
 
 void gptq_rescale_rows(const float* x, float* w, Scales& scales, int64_t N, int64_t K,
-                       const float* h) {
+                       const float* h, double ridge) {
     if (!x || !w || !h || N <= 0 || K <= 0 || scales.nc != 1 || scales.br != 1) return;
+    std::vector<float> hs;
+    if (ridge > 0.0) {
+        hs.resize((size_t)(K * K));
+        const float keep_off = (float)(1.0 - ridge);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (K >= 512)
+#endif
+        for (int64_t i = 0; i < K; ++i) {
+            const float* hr = h + (size_t)(i * K);
+            float* dst = hs.data() + (size_t)(i * K);
+            for (int64_t j = 0; j < K; ++j) dst[j] = (j == i) ? hr[j] : hr[j] * keep_off;
+        }
+        h = hs.data();
+    }
     std::vector<float> hx((size_t)(N * K)), hw((size_t)(N * K));
     mat_hess(x, N, K, h, hx.data());
     mat_hess(w, N, K, h, hw.data());
@@ -712,9 +741,23 @@ void gptq_rescale_rows(const float* x, float* w, Scales& scales, int64_t N, int6
 }
 
 void gptq_refine(const Grid& g, const float* x, float* w, int32_t* codes, const Scales& scales,
-                 int64_t N, int64_t K, const float* h, double damp, int passes) {
+                 int64_t N, int64_t K, const float* h, double damp, int passes, double ridge) {
     if (!x || !w || !codes || !h || N <= 0 || K <= 0 || passes <= 0) return;
     if (!g.vq.empty() && K % g.vdim) return;
+    std::vector<float> hs;
+    if (ridge > 0.0) {
+        hs.resize((size_t)(K * K));
+        const float keep_off = (float)(1.0 - ridge);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (K >= 512)
+#endif
+        for (int64_t i = 0; i < K; ++i) {
+            const float* hr = h + (size_t)(i * K);
+            float* dst = hs.data() + (size_t)(i * K);
+            for (int64_t j = 0; j < K; ++j) dst[j] = (j == i) ? hr[j] : hr[j] * keep_off;
+        }
+        h = hs.data();
+    }
     /* Same damping as gptq_factor, so both minimise the same form: lambda is `damp` times the mean
      * diagonal, and an unexercised column takes the mean as its diagonal. `ad` is what the form
      * adds to H's diagonal, `dg` the resulting diagonal. */

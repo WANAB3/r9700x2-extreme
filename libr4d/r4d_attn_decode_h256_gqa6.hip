@@ -85,6 +85,13 @@
 // measured from the block's first position plus its depth. Compiled in only where a row asks.
 #define O_TREE  536870912
 __host__ __device__ __forceinline__ int r4d_attn_tiles(int ctx, int tile) { return (ctx + tile - 1) / tile; }
+
+template <typename T>
+__device__ __forceinline__ const T* r4d_kv_base(const R4DArgs& a, int kb) {
+    if (kb < -1 && a.tree_kv)
+        return (const T*)a.tree_kv + (size_t)(-kb - 2) * a.kv_block_stride;
+    return (const T*)a.kv + (size_t)kb * a.kv_block_stride;
+}
 // Segments the combine reads for output row `tok`. The decode kernel cuts the tiles of the launch's
 // context (the last row's) into segments of `tps` tiles. A causal row ends earlier than that: its
 // own context is ctx - q_len + 1 + row, and the segments past it hold nothing it needs. Reading
@@ -350,7 +357,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                     int kk = min(k0 + 2 * kp + j, ctx - 1);
                     if (WIN && kk < wlo0) kk = wlo0;
                     const int bk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
-                    const uint8_t* base = (const uint8_t*)a.kv + (size_t)bk * a.kv_block_stride
+                    const uint8_t* base = r4d_kv_base<uint8_t>(a, bk)
                                         + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
                     if constexpr (I8) {
                         const uint2 cw = *(const uint2*)(base + VOFF + o * 8);
@@ -449,11 +456,10 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                 if (WIN && kk < wlo0) kk = wlo0;
                 const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
                 const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
-                const size_t o = (size_t)blk * a.kv_block_stride
-                               + (size_t)kvc * a.kv_head_stride
-                               + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
-                const void* p = KVP ? (const void*)((const uint16_t*)a.kv + o)
-                                    : (const void*)((const uint8_t*)a.kv + o);
+                const size_t ho = (size_t)kvc * a.kv_head_stride
+                                + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
+                const void* p = KVP ? (const void*)(r4d_kv_base<uint16_t>(a, blk) + ho)
+                                    : (const void*)(r4d_kv_base<uint8_t>(a, blk) + ho);
                 vreg[r] = __builtin_bit_cast(uint4, load_tr_b128(p));
             }
         }
@@ -514,11 +520,10 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                     if (WIN && kk < wlo0) kk = wlo0;
                     const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
                     const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
-                    const size_t o = (size_t)blk * a.kv_block_stride
-                                   + (size_t)kvc * a.kv_head_stride
-                                   + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
-                    const void* ptr = KVP ? (const void*)((const uint16_t*)a.kv + o)
-                                          : (const void*)((const uint8_t*)a.kv + o);
+                    const size_t ho = (size_t)kvc * a.kv_head_stride
+                                    + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
+                    const void* ptr = KVP ? (const void*)(r4d_kv_base<uint16_t>(a, blk) + ho)
+                                          : (const void*)(r4d_kv_base<uint8_t>(a, blk) + ho);
                     vv[j] = __builtin_bit_cast(uint4, load_tr_b128(ptr));
                 }
             }
@@ -590,16 +595,15 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                 int kk = min(k0 + key, ctx - 1);
                 if (WIN && kk < wlo0) kk = wlo0;
                 const int kb = BTS ? blk[(kk - k0) / BS] : bt[kk / BS];
-                const size_t o = (size_t)kb * a.kv_block_stride
-                               + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
+                const size_t ho = (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
                 uint16_t* kd = &sK[key * KSTR];
                 uint32_t w4[4];
                 if (KVP) {
-                    const uint4 r = *(const uint4*)((const uint16_t*)a.kv + o + ch * 8);
+                    const uint4 r = *(const uint4*)(r4d_kv_base<uint16_t>(a, kb) + ho + ch * 8);
                     w4[0] = D::from_bf16w(r.x); w4[1] = D::from_bf16w(r.y);
                     w4[2] = D::from_bf16w(r.z); w4[3] = D::from_bf16w(r.w);
                 } else {
-                    fp8x8_to_16x4w<D>(*(const uint2*)((const uint8_t*)a.kv + o + ch * 8), w4);
+                    fp8x8_to_16x4w<D>(*(const uint2*)(r4d_kv_base<uint8_t>(a, kb) + ho + ch * 8), w4);
                 }
                 *(uint2*)(kd + ch * 8)     = make_uint2(w4[0], w4[1]);
                 *(uint2*)(kd + ch * 8 + 4) = make_uint2(w4[2], w4[3]);
@@ -618,9 +622,9 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                 int kk = min(k0 + mt * 16 + c, ctx - 1);
                 if (WIN && kk < wlo0) kk = wlo0;
                 const int kb = BTS ? blk[(kk - k0) / BS] : bt[kk / BS];
-                grow = (const uint8_t*)a.kv + ((size_t)kb * a.kv_block_stride
-                     + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB)
-                     * (KVP ? 2 : 1);
+                const size_t ho = (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
+                grow = KVP ? (const uint8_t*)(r4d_kv_base<uint16_t>(a, kb) + ho)
+                           : (r4d_kv_base<uint8_t>(a, kb) + ho);
             }
             // i8 and i4r: the key's one K scale, read once an m-tile.
             const uint32_t ksb = (I8 || I4R) ? (uint32_t)*(const uint16_t*)(grow + KSOFF) : 0u;

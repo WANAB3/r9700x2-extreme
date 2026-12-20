@@ -1204,6 +1204,41 @@ static const RadConstraint cAttnTreeDecodeGqH128G16Bf16[] = {
     C_EQ("causal", 1), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
+static const RadConstraint cAttnPrefillH128G16Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillGqH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_GE("q_len", 65), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeH128G16Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeGqH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnTreeDecodeH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnTreeDecodeGqH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
 static const RadConstraint cAttnTreeDecodeH128Gqa16wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
@@ -1551,6 +1586,11 @@ static const RadConstraint cQsaWinCu[] = {
 static const RadConstraint cQsaL2Build[] = {
     C_GE("blocks", 1), C_GE("n", 32), C_LE("n", 256), C_GE("group", 2), C_LE("group", 64),
     C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQsaTreePrep[] = {
+    C_GE("M", 1), C_LE("M", 64), C_EQ("n", 128), C_EQ("ratio", 4), C_GE("ring", 4),
+    C_GE("rotary_dim", 0), C_LE("rotary_dim", 128), C_DIV("rotary_dim", 2),
+    C_GE("head_dim", 32), C_DIV("head_dim", 8), C_GE("n_head_kv", 1), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cQsaL2Score[] = {
     C_GE("M", 1), C_GE("blocks", 1), C_EQ("n", 128), C_EQ("heads", 4),
@@ -2661,7 +2701,7 @@ static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C_DIV("n_embd", 16),
                                                  C_IN("dtype", "bf16") };
-static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "256 2048 3072 4096 5120"),
+static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "256 2048 3072 4096 5120 6656"),
                                                  C_IN("dtype", "bf16") };
 /* The 8-bit head: n_embd on the 128 scale block, and no cap on M. The row relayouts the weight, so
  * it must cover the whole range; above a cap the bf16 projection would read the codes as bf16.
@@ -4431,6 +4471,60 @@ ROW_DEV("attn_tree_decode_ghq_h128_gqa16_bf16kv", "attn_paged_tree_gate_had_quan
     "bf16 query and kv cache, i32 parents, bf16 gated out, int8 rotated codes + f32 scales",
     R4D_PRIO_ATTN_DECODE, cAttnTreeDecodeGqH128G16Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_tree_decode_ghq_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch, nullptr, nullptr, nullptr),
 
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_bs4_i8", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 16 queries per kv head, paged block 4, varlen",
+    D_2,
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16Bs4I8, r4d_rad_attn_prefill_h128_gqa16_bs4_i8, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_bs4_bf16kv", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 16 queries per kv head, paged block 4, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16Bs4Bf16, r4d_rad_attn_prefill_h128_gqa16_bs4_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_h128_gqa16_bs4_i8", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 16 queries per kv head, paged block 4, q_len*gqa <= 256, no window",
+    D_1,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bs4I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bs4_i8, r4d_rad_attn_decode_h128_gqa16_bs4_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h128_gqa16_bs4_bf16kv", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 16 queries per kv head, paged block 4, q_len*gqa <= 256, no window",
+    D_7,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bs4Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bs4_bf16, r4d_rad_attn_decode_h128_gqa16_bs4_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_ghq_h128_gqa16_bs4_bf16kv", "attn_paged_gate_had_quant", "attn",
+    D_13,
+    "attn_decode_h128_gqa16_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128",
+    "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeGqH128G16Bs4Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_ghq_h128_gqa16_bs4_bf16, r4d_rad_attn_decode_h128_gqa16_bs4_scratch, nullptr, nullptr, nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant),
+
+ROW_DEV("attn_tree_decode_h128_gqa16_bs4_bf16kv", "attn_paged_tree", "attn",
+    "paged causal tree-verify decode attention (bf16 kv cache, 4-token QSA blocks)",
+    "head_dim 128, 16 queries per kv head, paged block 4, q_len <= 16, no window",
+    "bf16 query and kv cache, i32 parents, bf16 out, f16 partials",
+    R4D_PRIO_ATTN_DECODE, cAttnTreeDecodeH128G16Bs4Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_tree_decode_h128_gqa16_bs4_bf16, r4d_rad_attn_decode_h128_gqa16_bs4_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_ghq_h128_gqa16_bs4_bf16kv", "attn_paged_gate_had_quant", "attn",
+    "paged attention prefill with output gate and rotated int8 quantiser in the epilogue (4-token QSA blocks)",
+    "attn_prefill_h128_gqa16_bs4_bf16kv's geometry (q_len >= 65); gate_had_quant_i8g over each (token, head) row: sigmoid only, group 128",
+    "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillGqH128G16Bs4Bf16, r4d_rad_attn_prefill_ghq_h128_gqa16_bs4_bf16, nullptr, nullptr, nullptr, nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant),
+
+ROW_DEV("attn_tree_decode_ghq_h128_gqa16_bs4_bf16kv", "attn_paged_tree_gate_had_quant", "attn",
+    "paged causal tree-verify decode attention with output gate and rotated int8 quantiser in the merge (4-token QSA blocks)",
+    "attn_tree_decode_h128_gqa16_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows",
+    "bf16 query and kv cache, i32 parents, bf16 gated out, int8 rotated codes + f32 scales",
+    R4D_PRIO_ATTN_DECODE, cAttnTreeDecodeGqH128G16Bs4Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_tree_decode_ghq_h128_gqa16_bs4_bf16, r4d_rad_attn_decode_h128_gqa16_bs4_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_qsa_tree_decode_ghq_h128_gqa16_bs4_bf16kv", "attn_paged_qsa_gate_had_quant", "attn",
+    "sparse QSA paged tree-verify attention with virtual tree_kv redirect, output gate and rotated int8 quantiser in the merge",
+    "attn_decode_ghq_h128_gqa16_bs4_bf16kv's geometry with optional virtual tree_kv page table entries (kb <= -2)",
+    "bf16 query and kv cache (+ tree_kv), bf16 gated out, int8 rotated codes + f32 scales",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeGqH128G16Bs4Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_ghq_h128_gqa16_bs4_bf16, r4d_rad_attn_decode_h128_gqa16_bs4_scratch, nullptr, nullptr, r4d_shape_attn_qsa_tree_gate_quant),
+
 ROW_DEV_NOTUNE("attn_vit_h72_bf16", "attn_dense", "attn",
     "dense non-causal vision-encoder attention, varlen over images / windows",
     "head_dim 72 native (no padding to 128), multi-head (no GQA), contiguous q/k/v/o, one cu_seqlens segment per image",
@@ -4639,6 +4733,11 @@ ROW_DEV_NOTUNE("qsa_l2_score_bf16", "qsa_l2_score", "attn",
 ROW_DEV_NOTUNE("qsa_l2_refine_bf16", "qsa_l2_refine", "attn",
     "Coarse-to-fine top-n_sup + optional exact branch-and-bound L1 QSA refine", "n=128, heads=4, topk<=1024", "bf16->i32",
     R4D_PRIO_ONLY, cQsaL2Refine, r4d_rad_qsa_l2_refine, nullptr, nullptr, nullptr, r4d_shape_qsa_l2_refine),
+
+ROW_DEV_NOTUNE("qsa_tree_prep_bf16", "qsa_tree_prep", "attn",
+    "Assemble per-node contiguous ancestor KV pages and completed QSA block keys for 0-ULP sparse QSA tree verify",
+    "M<=64, n=128, ratio=4", "bf16",
+    R4D_PRIO_ONLY, cQsaTreePrep, r4d_rad_qsa_tree_prep, nullptr, nullptr, nullptr, r4d_shape_qsa_tree_prep),
 
 ROW_DEV_NOTUNE("mtp_enter_bf16", "mtp_enter", "norm",
     "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",
@@ -6355,6 +6454,7 @@ extern "C" int rad_kernel_chain(int i) {
         "qsa_score_bf16", "qsa_work_bkey_tail_bf16",
         "qsa_select_i32", "qk_norm_rope_gate",
         "qsa_win_cu_i32", "qsa_l2_build_bf16", "qsa_l2_score_bf16", "qsa_l2_refine_bf16",
+        "qsa_tree_prep_bf16",
         /* Inkling 2's: SiTU and the fused 128-group norm in front of its chained int8 GEMMs (121
          * a verify pass, each of which left a packet-processor gap: tp 2, depth 7, one stream
          * -3.5 to -4.1 % a step with the activation quantiser below). had_quant_act_i8g stays
@@ -6430,6 +6530,10 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_ghq_h128_gqa16_bf16kv", "attn_decode_ghq_h128_gqa16w_bf16kv",
         "attn_tree_decode_h128_gqa16_bf16kv", "attn_tree_decode_ghq_h128_gqa16_bf16kv",
         "attn_tree_decode_h128_gqa16w_bf16kv", "attn_tree_decode_ghq_h128_gqa16w_bf16kv",
+        "attn_decode_h128_gqa16_bs4_i8", "attn_decode_h128_gqa16_bs4_bf16kv",
+        "attn_decode_ghq_h128_gqa16_bs4_bf16kv",
+        "attn_tree_decode_h128_gqa16_bs4_bf16kv", "attn_tree_decode_ghq_h128_gqa16_bs4_bf16kv",
+        "attn_qsa_tree_decode_ghq_h128_gqa16_bs4_bf16kv",
         "kv_store_i8",
         "attn_rel_h128_gqa1_bf16kv", "attn_rel_h128_gqa1_i8kv",
         "attn_rel_h128_gqa2_bf16kv", "attn_rel_h128_gqa2_i8kv",

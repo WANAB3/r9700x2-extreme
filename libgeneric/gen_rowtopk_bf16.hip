@@ -873,7 +873,8 @@ static int logit_rerank_emit(long x, long idx_in, long head, long outi, long out
            (float*)outp, R, K, voff, nv, w_ld)
 #define GEN_RERANK_EMIT(I8, TB)                                                                 \
   (chain ? GEN_RERANK_CH(I8, TB, r4dchain, false) : GEN_RERANK_CH(I8, TB, GenUnchained, false))
-  const int rc = bf ? GEN_RERANK_CH(false, 0, GenUnchained, true)
+  const int rc = bf ? (chain ? GEN_RERANK_CH(false, 0, r4dchain, true)
+                             : GEN_RERANK_CH(false, 0, GenUnchained, true))
                : tb == 2u ? GEN_RERANK_EMIT(true, 2) : tb == 3u ? GEN_RERANK_EMIT(true, 3)
                : tb == 4u ? GEN_RERANK_EMIT(true, 4) : tb == 5u ? GEN_RERANK_EMIT(true, 5)
                : tb == 6u ? GEN_RERANK_EMIT(true, 6)
@@ -928,7 +929,7 @@ static int rad_logit_rerank(const RadArgs* a, RadStream stream, bool i8, bool iq
 
     return logit_rerank_emit(gen_addr(x), gen_addr(in), gen_addr(w), gen_addr(idx), gen_addr(val),
                              pr ? gen_addr(pr) : 0, (int)M, (int)R, (long)K, (long)voff, (long)NV,
-                             stream, i8, tb, !bf && gen_geti_or(a, "chain", 0) != 0 && M <= 64, bf);
+                             stream, i8, tb, gen_geti_or(a, "chain", 0) != 0 && M <= 64, bf);
 }
 
 extern "C" int gen_rad_logit_rerank(const RadArgs* a, RadStream stream) {

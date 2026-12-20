@@ -87,6 +87,9 @@ struct R4DArgs {
     // (abi/rad_kv_i4r.h's ablation switch, RADIANCE_KV_I4R_ROTATE). The kernel rotates its query
     // where K is rotated and the merge un-rotates the output where V is. Zero elsewhere.
     int  i4r_rot;
+    // Virtual KV page table redirect for 0-ULP sparse QSA tree verify: page id kb <= -2 reads
+    // virtual block (-kb - 2) from `tree_kv` instead of `kv`. Null elsewhere.
+    const void* tree_kv;
 };
 
 // Rows of q and out. The split-KV scratch is laid out by dense query row, so the host sizing hook

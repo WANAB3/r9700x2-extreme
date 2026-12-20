@@ -84,6 +84,39 @@ template <> __device__ __forceinline__ uint32_t keyof<true>(float v, int page) {
     return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
 }
 
+__device__ __forceinline__ int qsa_eff_n(int b_base, int own, int nb, int tree_vpg) {
+    if (tree_vpg > 0) {
+        int cap_b = b_base + (tree_vpg - 1);
+        if (cap_b > nb) cap_b = nb;
+        return own < cap_b ? own : cap_b;
+    }
+    return own < b_base ? own : b_base;
+}
+
+__device__ __forceinline__ int32_t qsa_page_of(const int32_t* tb0, int b, int b_base, int m,
+                                               int tree_vpg) {
+    if (b < b_base) return tb0[b];
+    if (tree_vpg > 0 && (b - b_base) < tree_vpg) return -(2 + m * tree_vpg + (b - b_base));
+    return -1;
+}
+
+template <bool Signed>
+__device__ __forceinline__ uint32_t keyof_page(float v, int32_t page, int tree_vpg) {
+    if (tree_vpg > 0 && page <= -2) return keyof<Signed>(v, 0);
+    return keyof<Signed>(v, page);
+}
+
+__device__ __forceinline__ int32_t qsa_part_page(const int32_t* tb0, int n, int own, int b_base,
+                                                 int nb, int m, int p, int ratio, int tree_vpg) {
+    if ((p + 1) % ratio == 0) return -1;
+    if (tree_vpg > 0) {
+        if (own >= b_base && (own - b_base) < tree_vpg)
+            return -(2 + m * tree_vpg + (own - b_base));
+        return (own < nb) ? tb0[own] : -1;
+    }
+    return (n < nb) ? tb0[n] : -1;
+}
+
 /* Scans run in registers on DPP (five steps per wave, gen_common.h); only wave totals go through
  * LDS, instead of step-doubling LDS rounds with barriers that wait on up to 32 waves.
  *
@@ -138,7 +171,7 @@ __device__ __forceinline__ void counts_before(const uint32_t* wsum, int lane, in
     const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,                            \
     const int32_t* __restrict__ cu, int32_t* __restrict__ sel, int32_t* __restrict__ nsel,      \
     int32_t* __restrict__ seqused, int nb, int topk, int ratio, int nseq, int s_ld,             \
-    int t_ld, int o_ld, int cap
+    int t_ld, int o_ld, int cap, int tree_vpg
 template <bool Signed>
 __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
 
@@ -161,8 +194,8 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
     const int seq = sh_seq;
     const int p   = pos ? pos[m] : 0;
     const int own = (p + 1) / ratio;            /* blocks entirely in THIS query's past */
-    int n = nc[seq] < nb ? nc[seq] : nb;        /* complete blocks; the rest is at most a partial */
-    if (own < n) n = own;
+    const int b_base = nc[seq] < nb ? nc[seq] : nb;
+    const int n = qsa_eff_n(b_base, own, nb, tree_vpg);
 
     const float*   sc = score + (size_t)m * s_ld;
     const int32_t* tb = bt    + (size_t)seq * t_ld;
@@ -173,7 +206,8 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
     if (cached) {
         for (int b0 = 0; b0 < n; b0 += kThreads) {
             const int b = b0 + t;
-            if (b < n) sh_key[b] = keyof<Signed>(sc[b], tb[b]);
+            if (b < n)
+                sh_key[b] = keyof_page<Signed>(sc[b], qsa_page_of(tb, b, b_base, m, tree_vpg), tree_vpg);
         }
         gen_lds_barrier();
     }
@@ -188,7 +222,9 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
             gen_lds_barrier();
             const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
             for (int b = t; b < n; b += kThreads) {
-                const uint32_t k = cached ? sh_key[b] : keyof<Signed>(sc[b], tb[b]);
+                const uint32_t k = cached
+                                       ? sh_key[b]
+                                       : keyof_page<Signed>(sc[b], qsa_page_of(tb, b, b_base, m, tree_vpg), tree_vpg);
                 if (k != 0u && (k & mask) == (fixed & mask))
                     atomicAdd(&hist[(k >> shift) & 255u], 1u);
             }
@@ -234,7 +270,9 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
     for (int b0 = 0; b0 < n; b0 += kThreads) {
         const int b = b0 + t;
         uint32_t k = 0;
-        if (b < n) k = cached ? sh_key[b] : keyof<Signed>(sc[b], tb[b]);
+        if (b < n)
+            k = cached ? sh_key[b]
+                       : keyof_page<Signed>(sc[b], qsa_page_of(tb, b, b_base, m, tree_vpg), tree_vpg);
         const bool hi = k != 0u && (n <= topk || k > T);
         const bool eq = k != 0u && n > topk && k == T;
 
@@ -257,13 +295,13 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
 
         if (hi) {
             const uint32_t slot = base_h + rh;
-            if (slot < (uint32_t)topk) ou[slot] = tb[b];
+            if (slot < (uint32_t)topk) ou[slot] = qsa_page_of(tb, b, b_base, m, tree_vpg);
         }
         if (eq) {
             const uint32_t rank = base_e + re;
             if (rank < need) {
                 const uint32_t slot = (uint32_t)topk - need + rank;
-                ou[slot] = tb[b];
+                ou[slot] = qsa_page_of(tb, b, b_base, m, tree_vpg);
             }
         }
         gen_lds_barrier();
@@ -283,8 +321,8 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
         /* Above topk blocks the table is full (ties fill it), unless topk or fewer are live:
          * then T is 0, every live key was emitted, and the slots past them hold nothing. */
         uint32_t out = (n <= topk || T == 0u) ? sh_out : (uint32_t)topk;
-        const int32_t part = (n < nb && (p + 1) % ratio != 0) ? tb[n] : -1;
-        if (part >= 0) ou[out++] = part;
+        const int32_t part = qsa_part_page(tb, n, own, b_base, nb, m, p, ratio, tree_vpg);
+        if (part >= 0 || (tree_vpg > 0 && part <= -2)) ou[out++] = part;
         for (uint32_t i = out; i < (uint32_t)(topk + 1); ++i) ou[i] = -1;
         nsel[m] = (int32_t)out;
         /* The attention's causal bound. attn_paged takes the block table and seqused_k as
@@ -307,7 +345,7 @@ __global__ __launch_bounds__(kThreads)
 void qsa_select_kernel(QSA_SELECT_PARAMS) {
     if (CH::on) gen_chain_wait();
     qsa_select_body<Signed>(score, bt, nc, pos, cu, sel, nsel, seqused, nb, topk, ratio, nseq, s_ld,
-                            t_ld, o_ld, cap);
+                            t_ld, o_ld, cap, tree_vpg);
     if (CH::on) gen_chain_done();
 }
 #undef QSA_SELECT_PARAMS
@@ -422,7 +460,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
     const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ cu,
     int32_t* __restrict__ sel, int32_t* __restrict__ nsel, int32_t* __restrict__ seqused,
-    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int o_ld) {
+    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int o_ld, int tree_vpg) {
 
     /* The first digit's 4096 bins; afterwards [0, kBins) is the later digits' histogram and the
      * rest holds the collected keys. */
@@ -452,8 +490,8 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
     const int seq = sh_seq;
     const int p   = pos ? pos[m] : 0;
     const int own = (p + 1) / ratio;
-    int n = nc[seq] < nb ? nc[seq] : nb;
-    if (own < n) n = own;
+    const int b_base = nc[seq] < nb ? nc[seq] : nb;
+    const int n = qsa_eff_n(b_base, own, nb, tree_vpg);
 
     const float*   sc = score + (size_t)m * s_ld;
     const int32_t* tb = bt    + (size_t)seq * t_ld;
@@ -467,7 +505,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
         for (int i = t; i < kSamp; i += kThreads) {
             const int  r = i / kSampRun, j = i % kSampRun;
             const long b = (long)r * (n - kSampRun) / (kSampRuns - 1) + j;
-            samp[i] = keyof<Signed>(sc[b], tb[b]);
+            samp[i] = keyof_page<Signed>(sc[b], qsa_page_of(tb, (int)b, b_base, m, tree_vpg), tree_vpg);
         }
         gen_lds_barrier();
         uint32_t ms = (uint32_t)(((uint64_t)topk * 2u * kSamp + (uint64_t)n - 1u) / (uint64_t)n) + 8u;
@@ -486,7 +524,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
         for (int b0 = 0; b0 < n; b0 += kThreads * kPer) {
             const int bb = b0 + t * kPer;
             uint32_t kk[kPer];
-            if (vec && bb + kPer <= n) {
+            if (vec && bb + kPer <= n && bb + kPer <= b_base) {
                 const float4 s0 = *(const float4*)(sc + bb), s1 = *(const float4*)(sc + bb + 4);
                 const int4   p0 = *(const int4*)(tb + bb),   p1 = *(const int4*)(tb + bb + 4);
                 kk[0] = keyof<Signed>(s0.x, p0.x); kk[1] = keyof<Signed>(s0.y, p0.y);
@@ -496,7 +534,9 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
             } else {
 #pragma unroll
                 for (int e = 0; e < kPer; ++e)
-                    kk[e] = bb + e < n ? keyof<Signed>(sc[bb + e], tb[bb + e]) : 0u;
+                    kk[e] = bb + e < n
+                                ? keyof_page<Signed>(sc[bb + e], qsa_page_of(tb, bb + e, b_base, m, tree_vpg), tree_vpg)
+                                : 0u;
             }
             uint32_t mine = 0;
 #pragma unroll
@@ -540,8 +580,9 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                                     (uint32_t)__popc(mh & ((1u << lane) - 1u));
                 const uint32_t ep = ebase + before_e +
                                     (uint32_t)__popc(me & ((1u << lane) - 1u));
-                if (hi) ou[hp] = tb[lblk[i]];
-                if (eq && ep < need) ou[(uint32_t)topk - need + ep] = tb[lblk[i]];
+                if (hi) ou[hp] = qsa_page_of(tb, (int)lblk[i], b_base, m, tree_vpg);
+                if (eq && ep < need)
+                    ou[(uint32_t)topk - need + ep] = qsa_page_of(tb, (int)lblk[i], b_base, m, tree_vpg);
                 hbase += tot_h;
                 ebase += tot_e;
                 gen_lds_barrier();
@@ -568,13 +609,15 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                 const int b0 = u * kThreads;
                 if (b0 >= n) break;
                 const int b = b0 + t;
-                const uint32_t k = b < n ? keyof<Signed>(sc[b], tb[b]) : 0u;
+                const uint32_t k =
+                    b < n ? keyof_page<Signed>(sc[b], qsa_page_of(tb, b, b_base, m, tree_vpg), tree_vpg) : 0u;
                 rk[u] = k;
                 if (k != 0u) atomicAdd(&wide[k >> kWideShift], 1u);
             }
         } else {
             for (int b = t; b < n; b += kThreads) {
-                const uint32_t k = keyof<Signed>(sc[b], tb[b]);
+                const uint32_t k =
+                    keyof_page<Signed>(sc[b], qsa_page_of(tb, b, b_base, m, tree_vpg), tree_vpg);
                 if (k != 0u) atomicAdd(&wide[k >> kWideShift], 1u);
             }
         }
@@ -659,7 +702,8 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                 } else {
                     for (int b0 = 0; b0 < n; b0 += kThreads) {
                         const int b = b0 + t;
-                        step_merged(b, b < n ? keyof<Signed>(sc[b], tb[b]) : 0u);
+                        step_merged(
+                            b, b < n ? keyof_page<Signed>(sc[b], qsa_page_of(tb, b, b_base, m, tree_vpg), tree_vpg) : 0u);
                     }
                 }
                 if (t == 0) sh_cnt = n_in;
@@ -675,7 +719,8 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                     }
                 } else {
                     for (int b = t; b < n; b += kThreads) {
-                        const uint32_t k = keyof<Signed>(sc[b], tb[b]);
+                        const uint32_t k =
+                            keyof_page<Signed>(sc[b], qsa_page_of(tb, b, b_base, m, tree_vpg), tree_vpg);
                         if (k != 0u && (k >> kWideShift) == B) cand[atomicAdd(&sh_cnt, 1u)] = k;
                     }
                 }
@@ -695,7 +740,9 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                 for (int i = t; i < kBins; i += kThreads) hist[i] = 0;
                 gen_lds_barrier();
                 for (int i = t; i < ncand; i += kThreads) {
-                    const uint32_t k = (merged || inlds) ? keys[i] : keyof<Signed>(sc[i], tb[i]);
+                    const uint32_t k =
+                        (merged || inlds) ? keys[i]
+                                          : keyof_page<Signed>(sc[i], qsa_page_of(tb, i, b_base, m, tree_vpg), tree_vpg);
                     if (k != 0u && (k & hm) == (fixed & hm)) atomicAdd(&hist[(k >> shift) & dm], 1u);
                 }
                 gen_lds_barrier();
@@ -742,8 +789,12 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                                         (uint32_t)__popc(me & ((1u << lane) - 1u));
                     if (i < nin) {
                         const uint32_t b = mblk[i];
-                        if (hi) ou[hp + lower_bound_u32(mabv, n_abv, b)] = tb[b];
-                        if (eq && ep < need) ou[(uint32_t)topk - need + ep] = tb[b];
+                        if (hi)
+                            ou[hp + lower_bound_u32(mabv, n_abv, b)] =
+                                qsa_page_of(tb, (int)b, b_base, m, tree_vpg);
+                        if (eq && ep < need)
+                            ou[(uint32_t)topk - need + ep] =
+                                qsa_page_of(tb, (int)b, b_base, m, tree_vpg);
                         mkey[i] = hp;
                     }
                     hbase += tot_h;
@@ -753,7 +804,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                 for (uint32_t j = (uint32_t)t; j < n_abv; j += kThreads) {
                     const uint32_t b = mabv[j];
                     const uint32_t p = lower_bound_u32(mblk, nin, b);
-                    ou[j + (p < nin ? mkey[p] : hbase)] = tb[b];
+                    ou[j + (p < nin ? mkey[p] : hbase)] = qsa_page_of(tb, (int)b, b_base, m, tree_vpg);
                 }
             }
         } else {
@@ -769,7 +820,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
     for (int b0 = 0; b0 < ((merged || sampled) ? 0 : n); b0 += kThreads) {
         const int b = b0 + t;
         uint32_t k = 0;
-        if (b < n) k = keyof<Signed>(sc[b], tb[b]);
+        if (b < n) k = keyof_page<Signed>(sc[b], qsa_page_of(tb, b, b_base, m, tree_vpg), tree_vpg);
         const bool hi = k != 0u && (n <= topk || k > T);
         const bool eq = k != 0u && n > topk && k == T;
 
@@ -790,13 +841,13 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
 
         if (hi) {
             const uint32_t slot = base_h + rh;
-            if (slot < (uint32_t)topk) ou[slot] = tb[b];
+            if (slot < (uint32_t)topk) ou[slot] = qsa_page_of(tb, b, b_base, m, tree_vpg);
         }
         if (eq) {
             const uint32_t rank = base_e + re;
             if (rank < need) {
                 const uint32_t slot = (uint32_t)topk - need + rank;
-                ou[slot] = tb[b];
+                ou[slot] = qsa_page_of(tb, b, b_base, m, tree_vpg);
             }
         }
         gen_lds_barrier();
@@ -808,8 +859,8 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
     /* ---- the partial page, appended last, as above. */
     if (t == 0) {
         uint32_t out = (n <= topk || T == 0u) ? sh_out : (uint32_t)topk;
-        const int32_t part = (n < nb && (p + 1) % ratio != 0) ? tb[n] : -1;
-        if (part >= 0) ou[out++] = part;
+        const int32_t part = qsa_part_page(tb, n, own, b_base, nb, m, p, ratio, tree_vpg);
+        if (part >= 0 || (tree_vpg > 0 && part <= -2)) ou[out++] = part;
         for (uint32_t i = out; i < (uint32_t)(topk + 1); ++i) ou[i] = -1;
         nsel[m] = (int32_t)out;
         const int32_t su = (int32_t)((out == 0) ? 0 : (out - 1) * (uint32_t)ratio +
@@ -983,7 +1034,7 @@ __device__ __forceinline__ RunTake run_take(const uint32_t* __restrict__ key, in
     const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,                            \
     const int32_t* __restrict__ cu,                                                             \
     uint32_t* __restrict__ ck, int32_t* __restrict__ ci, int32_t* __restrict__ cc,              \
-    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int chunk, int nchunk
+    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int chunk, int nchunk, int tree_vpg
 template <bool Signed, int LT>
 __device__ __forceinline__ void qsa_local_body(QSA_LOCAL_PARAMS) {
 
@@ -1007,8 +1058,8 @@ __device__ __forceinline__ void qsa_local_body(QSA_LOCAL_PARAMS) {
     const int seq = sh_seq;
     const int p   = pos ? pos[m] : 0;
     const int own = (p + 1) / ratio;
-    int n = nc[seq] < nb ? nc[seq] : nb;
-    if (own < n) n = own;
+    const int b_base = nc[seq] < nb ? nc[seq] : nb;
+    const int n = qsa_eff_n(b_base, own, nb, tree_vpg);
 
     const int lo = c * chunk;
     if (lo >= n) return;
@@ -1027,12 +1078,12 @@ __device__ __forceinline__ void qsa_local_body(QSA_LOCAL_PARAMS) {
         for (int u = 0; u < kPre; ++u) {
             const int i = t + u * LT;
             sv[u] = 0.0f; pv[u] = -1;
-            if (i < cn) { sv[u] = sc[lo + i]; pv[u] = tb[lo + i]; }
+            if (i < cn) { sv[u] = sc[lo + i]; pv[u] = qsa_page_of(tb, lo + i, b_base, m, tree_vpg); }
         }
 #pragma unroll
         for (int u = 0; u < kPre; ++u) {
             const int i = t + u * LT;
-            if (i < cn) sh_key[i] = keyof<Signed>(sv[u], pv[u]);
+            if (i < cn) sh_key[i] = keyof_page<Signed>(sv[u], pv[u], tree_vpg);
         }
     }
     gen_lds_barrier();
@@ -1061,7 +1112,7 @@ __device__ __forceinline__ void qsa_local_body(QSA_LOCAL_PARAMS) {
          * over many workgroups instead of the merge's few. The merge breaks ties by list
          * position (block-ordered), never by index. A taken candidate has k != 0, so its
          * page is live. */
-        di[slot] = tb[lo + i];
+        di[slot] = qsa_page_of(tb, lo + i, b_base, m, tree_vpg);
     }
     if (t == 0) cc[(size_t)m * kParWMax + c] =
         (int32_t)(r.n_take < (uint32_t)topk ? r.n_take : (uint32_t)topk) | (over ? kParOver : 0);
@@ -1072,7 +1123,7 @@ template <bool Signed, int LT, class CH>
 __global__ __launch_bounds__(LT) void qsa_local_kernel(QSA_LOCAL_PARAMS) {
     if (CH::on) gen_chain_wait();
     qsa_local_body<Signed, LT>(score, bt, nc, pos, cu, ck, ci, cc, nb, topk, ratio, nseq, s_ld,
-                               t_ld, chunk, nchunk);
+                               t_ld, chunk, nchunk, tree_vpg);
     if (CH::on) gen_chain_done();
 }
 #undef QSA_LOCAL_PARAMS
@@ -1085,7 +1136,7 @@ __global__ __launch_bounds__(LT) void qsa_local_kernel(QSA_LOCAL_PARAMS) {
     const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,                            \
     const int32_t* __restrict__ cu,                                                             \
     uint32_t* __restrict__ ck, int32_t* __restrict__ ci, int32_t* __restrict__ cc,              \
-    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int chunk, int nchunk
+    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int chunk, int nchunk, int tree_vpg
 template <bool Signed>
 __device__ __forceinline__ void qsa_local_wide_body(QSA_LOCAL_WIDE_PARAMS) {
     __shared__ uint32_t wide[kWideBins];
@@ -1105,18 +1156,19 @@ __device__ __forceinline__ void qsa_local_wide_body(QSA_LOCAL_WIDE_PARAMS) {
     const int seq = sh_seq;
     const int p   = pos ? pos[m] : 0;
     const int own = (p + 1) / ratio;
-    int n = nc[seq] < nb ? nc[seq] : nb;
-    if (own < n) n = own;
+    const int b_base = nc[seq] < nb ? nc[seq] : nb;
+    const int n = qsa_eff_n(b_base, own, nb, tree_vpg);
 
     const int lo = c * chunk;
     if (lo >= n) return;
     const int hi = (lo + chunk) < n ? (lo + chunk) : n;
     const int cn = hi - lo;
 
-    const float*   sc = score + (size_t)m * s_ld + lo;
-    const int32_t* tb = bt    + (size_t)seq * t_ld + lo;
-    uint32_t*      dk = ck + (size_t)(m * kParWMax + c) * topk;
-    int32_t*       di = ci + (size_t)(m * kParWMax + c) * topk;
+    const float*   sc  = score + (size_t)m * s_ld + lo;
+    const int32_t* tb0 = bt    + (size_t)seq * t_ld;
+    const int32_t* tb  = tb0   + lo;
+    uint32_t*      dk  = ck + (size_t)(m * kParWMax + c) * topk;
+    int32_t*       di  = ci + (size_t)(m * kParWMax + c) * topk;
 
     bool done = false;
     if (cn > topk && cn >= kSampMinN && topk <= kMergeAbove) {
@@ -1124,7 +1176,8 @@ __device__ __forceinline__ void qsa_local_wide_body(QSA_LOCAL_WIDE_PARAMS) {
         for (int i = t; i < kSamp; i += kThreads) {
             const int  r = i / kSampRun, j = i % kSampRun;
             const long b = (long)r * (cn - kSampRun) / (kSampRuns - 1) + j;
-            samp[i] = keyof<Signed>(sc[b], tb[b]);
+            samp[i] =
+                keyof_page<Signed>(sc[b], qsa_page_of(tb0, lo + (int)b, b_base, m, tree_vpg), tree_vpg);
         }
         gen_lds_barrier();
         uint32_t ms = (uint32_t)(((uint64_t)topk * 2u * kSamp + (uint64_t)cn - 1u) / (uint64_t)cn) + 8u;
@@ -1141,7 +1194,7 @@ __device__ __forceinline__ void qsa_local_wide_body(QSA_LOCAL_WIDE_PARAMS) {
         for (int b0 = 0; b0 < cn; b0 += kThreads * kPer) {
             const int bb = b0 + t * kPer;
             uint32_t kk[kPer];
-            if (vec && bb + kPer <= cn) {
+            if (vec && bb + kPer <= cn && lo + bb + kPer <= b_base) {
                 const float4 s0 = *(const float4*)(sc + bb), s1 = *(const float4*)(sc + bb + 4);
                 const int4   p0 = *(const int4*)(tb + bb),   p1 = *(const int4*)(tb + bb + 4);
                 kk[0] = keyof<Signed>(s0.x, p0.x); kk[1] = keyof<Signed>(s0.y, p0.y);
@@ -1151,7 +1204,11 @@ __device__ __forceinline__ void qsa_local_wide_body(QSA_LOCAL_WIDE_PARAMS) {
             } else {
 #pragma unroll
                 for (int e = 0; e < kPer; ++e)
-                    kk[e] = bb + e < cn ? keyof<Signed>(sc[bb + e], tb[bb + e]) : 0u;
+                    kk[e] = bb + e < cn
+                                ? keyof_page<Signed>(sc[bb + e],
+                                                     qsa_page_of(tb0, lo + bb + e, b_base, m, tree_vpg),
+                                                     tree_vpg)
+                                : 0u;
             }
             uint32_t mine = 0u, mlive = 0u;
 #pragma unroll
@@ -1206,7 +1263,7 @@ __device__ __forceinline__ void qsa_local_wide_body(QSA_LOCAL_WIDE_PARAMS) {
                 const uint32_t slot = tbase + bef_t + (uint32_t)__popc(mt & ((1u << lane) - 1u));
                 if (take && slot < (uint32_t)topk) {
                     dk[slot] = k;
-                    di[slot] = tb[lblk[i]];
+                    di[slot] = qsa_page_of(tb0, lo + (int)lblk[i], b_base, m, tree_vpg);
                 }
                 ebase += tot_e;
                 tbase += tot_t;
@@ -1232,7 +1289,8 @@ __device__ __forceinline__ void qsa_local_wide_body(QSA_LOCAL_WIDE_PARAMS) {
                 gen_lds_barrier();
                 const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
                 for (int b = t; b < cn; b += kThreads) {
-                    const uint32_t k = keyof<Signed>(sc[b], tb[b]);
+                    const uint32_t k =
+                        keyof_page<Signed>(sc[b], qsa_page_of(tb0, lo + b, b_base, m, tree_vpg), tree_vpg);
                     if (k != 0u && (k & mask) == (fixed & mask))
                         atomicAdd(&hist[(k >> shift) & 255u], 1u);
                 }
@@ -1264,7 +1322,8 @@ __device__ __forceinline__ void qsa_local_wide_body(QSA_LOCAL_WIDE_PARAMS) {
         uint32_t ebase = 0u, tbase = 0u;
         for (int b0 = 0; b0 < cn; b0 += kThreads) {
             const int b = b0 + t;
-            const uint32_t k = b < cn ? keyof<Signed>(sc[b], tb[b]) : 0u;
+            const uint32_t k =
+                b < cn ? keyof_page<Signed>(sc[b], qsa_page_of(tb0, lo + b, b_base, m, tree_vpg), tree_vpg) : 0u;
             const bool hi = (k != 0u) && (all || k > T);
             const bool eq = (k != 0u) && !all && (k == T);
             const uint32_t me = subwarp_ballot32(eq);
@@ -1282,7 +1341,7 @@ __device__ __forceinline__ void qsa_local_wide_body(QSA_LOCAL_WIDE_PARAMS) {
             const uint32_t slot = tbase + bef_t + (uint32_t)__popc(mt & ((1u << lane) - 1u));
             if (take && slot < (uint32_t)topk) {
                 dk[slot] = k;
-                di[slot] = tb[b];
+                di[slot] = qsa_page_of(tb0, lo + b, b_base, m, tree_vpg);
             }
             ebase += tot_e;
             tbase += tot_t;
@@ -1297,7 +1356,7 @@ template <bool Signed, class CH>
 __global__ __launch_bounds__(kThreads) void qsa_local_wide_kernel(QSA_LOCAL_WIDE_PARAMS) {
     if (CH::on) gen_chain_wait();
     qsa_local_wide_body<Signed>(score, bt, nc, pos, cu, ck, ci, cc, nb, topk, ratio, nseq, s_ld,
-                                t_ld, chunk, nchunk);
+                                t_ld, chunk, nchunk, tree_vpg);
     if (CH::on) gen_chain_done();
 }
 #undef QSA_LOCAL_WIDE_PARAMS
@@ -1310,7 +1369,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
     const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ cu,
     int32_t* __restrict__ sel, int32_t* __restrict__ nsel, int32_t* __restrict__ seqused,
-    int nb, int topk, int ratio, int nseq, int t_ld, int o_ld, int nchunk) {
+    int nb, int topk, int ratio, int nseq, int t_ld, int o_ld, int nchunk, int tree_vpg) {
     /* CH `r4dchain` is the chained form (gen_chain.h): no block or thread returns before the end. */
     if (CH::on) gen_chain_wait();
 
@@ -1331,8 +1390,8 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
     const int seq = sh_seq;
     const int p   = pos ? pos[m] : 0;
     const int own = (p + 1) / ratio;
-    int n = nc[seq] < nb ? nc[seq] : nb;
-    if (own < n) n = own;
+    const int b_base = nc[seq] < nb ? nc[seq] : nb;
+    const int n = qsa_eff_n(b_base, own, nb, tree_vpg);
 
     /* Chunk offsets: the first wave loads a chunk's count a lane and takes their prefix, one
      * round trip for all of them (nchunk <= kParWMax lanes). */
@@ -1414,8 +1473,8 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
          * padding loop overwrite ties with -1. The exception is the same as there: topk or
          * fewer live blocks, all of them emitted. */
         uint32_t out = all ? n_hi : (uint32_t)topk;
-        const int32_t part = (n < nb && (p + 1) % ratio != 0) ? tb[n] : -1;
-        if (part >= 0) ou[out++] = part;
+        const int32_t part = qsa_part_page(tb, n, own, b_base, nb, m, p, ratio, tree_vpg);
+        if (part >= 0 || (tree_vpg > 0 && part <= -2)) ou[out++] = part;
         for (uint32_t i = out; i < (uint32_t)(topk + 1); ++i) ou[i] = -1;
         nsel[m] = (int32_t)out;
         const int32_t su = (int32_t)((out == 0) ? 0
@@ -1445,7 +1504,7 @@ static inline int64_t par_scratch_bytes(long long topk) {
 template <bool Signed>
 static int gen_qsa_select_bf16_emit(long score, long bt, long nc, long pos, long cu, long sel,
                                    long nsel, long seqused, int M, int nb, int topk, int ratio,
-                                   int nseq, int s_ld, int t_ld, int o_ld,
+                                   int nseq, int s_ld, int t_ld, int o_ld, int tree_vpg,
                                    void* scratch, long long scratch_bytes, RadStream stream,
                                    bool chain) {
     if (!score || !bt || !nc || !cu || !sel || !nsel || !seqused) return GEN_NO(RAD_E_INVAL);
@@ -1475,20 +1534,20 @@ static int gen_qsa_select_bf16_emit(long score, long bt, long nc, long pos, long
                  (size_t)chunk * sizeof(uint32_t),                                              \
                  (const float*)score, (const int32_t*)bt, (const int32_t*)nc,                   \
                  (const int32_t*)pos, (const int32_t*)cu, ck, ci, cc, nb, topk,                 \
-                 ratio, nseq, s_ld, t_ld, chunk, nchunk)
+                 ratio, nseq, s_ld, t_ld, chunk, nchunk, tree_vpg)
 #define GEN_QLOCW(CH_)                                                                          \
         GEN_EMIT(stream, (qsa_local_wide_kernel<Signed, CH_>),                                  \
                  dim3((unsigned)(M * nchunk)), dim3(kThreads), 0,                               \
                  (const float*)score, (const int32_t*)bt, (const int32_t*)nc,                   \
                  (const int32_t*)pos, (const int32_t*)cu, ck, ci, cc, nb, topk,                 \
-                 ratio, nseq, s_ld, t_ld, chunk, nchunk)
+                 ratio, nseq, s_ld, t_ld, chunk, nchunk, tree_vpg)
 #define GEN_QMRG(CH_)                                                                           \
         GEN_EMIT(stream, (qsa_merge_kernel<Signed, CH_>), dim3((unsigned)M),                    \
                  dim3(kMergeThreads), (size_t)nchunk * topk * sizeof(uint32_t),                 \
                  (const uint32_t*)ck, (const int32_t*)ci, (const int32_t*)cc,                   \
                  (const int32_t*)bt, (const int32_t*)nc, (const int32_t*)pos,                   \
                  (const int32_t*)cu, (int32_t*)sel, (int32_t*)nsel, (int32_t*)seqused,          \
-                 nb, topk, ratio, nseq, t_ld, o_ld, nchunk)
+                 nb, topk, ratio, nseq, t_ld, o_ld, nchunk, tree_vpg)
         int rc = RAD_OK;
         if (split_wide) {
             rc = chain ? GEN_QLOCW(r4dchain) : GEN_QLOCW(GenUnchained);
@@ -1513,7 +1572,7 @@ static int gen_qsa_select_bf16_emit(long score, long bt, long nc, long pos, long
                         (const float*)score, (const int32_t*)bt, (const int32_t*)nc,
                         (const int32_t*)pos, (const int32_t*)cu, (int32_t*)sel,
                         (int32_t*)nsel, (int32_t*)seqused, nb, topk, ratio, nseq, s_ld, t_ld,
-                        o_ld);
+                        o_ld, tree_vpg);
     }
 
     /* Never more than the table width. */
@@ -1524,7 +1583,8 @@ static int gen_qsa_select_bf16_emit(long score, long bt, long nc, long pos, long
     GEN_EMIT(stream, (qsa_select_kernel<Signed, CH_>), dim3((unsigned)M), dim3(kThreads),       \
              (size_t)cap * sizeof(uint32_t), (const float*)score, (const int32_t*)bt,           \
              (const int32_t*)nc, (const int32_t*)pos, (const int32_t*)cu, (int32_t*)sel,        \
-             (int32_t*)nsel, (int32_t*)seqused, nb, topk, ratio, nseq, s_ld, t_ld, o_ld, cap)
+             (int32_t*)nsel, (int32_t*)seqused, nb, topk, ratio, nseq, s_ld, t_ld, o_ld, cap,   \
+             tree_vpg)
     const int rc = chain ? GEN_QSEL(r4dchain) : GEN_QSEL(GenUnchained);
 #undef GEN_QSEL
     return rc;
@@ -1553,10 +1613,11 @@ extern "C" int gen_rad_qsa_select(const RadArgs* a, RadStream stream) {
     const RadTensor* su = gen_opt(a, QL_SEQ);
     if (!sc || !bt || !nc || !po || !cu || !se || !ns || !su) return GEN_NO(RAD_E_INVAL);
     if (sc->rank != 2 || bt->rank != 2 || se->rank != 2) return GEN_NO(RAD_E_SHAPE);
-    const long long topk  = gen_geti_or(a, "topk", 0);
-    const long long ratio = gen_geti_or(a, "ratio", 0);
-    const long long sgn   = gen_geti_or(a, "signed", 0);
-    if (topk <= 0 || ratio <= 0) return GEN_NO(RAD_E_INVAL);
+    const long long topk     = gen_geti_or(a, "topk", 0);
+    const long long ratio    = gen_geti_or(a, "ratio", 0);
+    const long long sgn      = gen_geti_or(a, "signed", 0);
+    const long long tree_vpg = gen_geti_or(a, "tree_vpg", 0);
+    if (topk <= 0 || ratio <= 0 || tree_vpg < 0) return GEN_NO(RAD_E_INVAL);
     if (sgn != 0 && sgn != 1) return GEN_NO(RAD_E_INVAL);
     /* nb = min of the two widths, as in gen_qsa_score_bf16.hip. */
     const long long M = sc->shape[0];
@@ -1577,7 +1638,7 @@ extern "C" int gen_rad_qsa_select(const RadArgs* a, RadStream stream) {
     return emit(gen_addr(sc), gen_addr(bt), gen_addr(nc), gen_addr(po),
                 gen_addr(cu), gen_addr(se), gen_addr(ns), gen_addr(su),
                 (int)M, (int)nb, (int)topk, (int)ratio, (int)nseq,
-                (int)sp, (int)tp, (int)op, a->scratch, a->scratch_bytes,
+                (int)sp, (int)tp, (int)op, (int)tree_vpg, a->scratch, a->scratch_bytes,
                 stream, gen_geti_or(a, "chain", 0) != 0);
 }
 

@@ -71,6 +71,9 @@ struct QsaIndexer {
         int64_t     hier_group      = 16;
         int64_t     hier_nsup       = 512;
         int64_t     hier_min_blocks = 4096;
+        int64_t     l2_rows         = 0;   /* rows of Wire::l2_ub when dedicated (0 = max_tok) */
+        int64_t     attn_head_dim   = 0;   /* full-attn head_dim for qsa_tree_prep */
+        int64_t     attn_n_head_kv  = 0;   /* full-attn n_head_kv for qsa_tree_prep */
     };
 
     /* `qk` is the whole projection (`heads` query heads, then one raw key head); `q` is the query
@@ -112,9 +115,14 @@ struct QsaIndexer {
         /* Phase 5A multi-seq window clamp buffers (when plane_rows > 0) */
         rad_buf wcu     = 0;   /* [max_seqs + 1] i32 */
         rad_buf wmeta   = 0;   /* [2] i32: {w0, win} */
-        /* Phase 5C L2 super-block transient buffers (when hier_mode > 0) */
+        /* Phase 5C L2 super-block buffers (persistent per layer when l2_tag != 0) */
         rad_buf l2_mid  = 0;   /* [max_sblocks, head_dim] bf16 */
         rad_buf l2_rad  = 0;   /* [max_sblocks, head_dim] bf16 */
+        rad_buf l2_tag  = 0;   /* [max_sblocks] i64 persistent content tag (optional) */
+        rad_buf l2_ub   = 0;   /* [l2_rows, max_sblocks] f32 dedicated L2 UB plane (optional) */
+        /* 0-ULP sparse QSA tree-verify transient buffers (optional, T <= 64) */
+        rad_buf tree_bk = 0;   /* [64 * 17, head_dim] bf16 */
+        rad_buf tree_kv = 0;   /* [64 * 18, attn_n_head_kv, 4, 2 * attn_head_dim] bf16 */
     };
 
     Geom       g{};
@@ -129,7 +137,8 @@ struct QsaIndexer {
      * bound, since the cos/sin table is filled only for steps at or under it. */
     int64_t     qprep_rows = 0;
     rad_op      op_work = 0, op_bkey = 0, op_tail = 0, op_wpt = 0, op_score = 0, op_select = 0;
-    rad_op      op_wcu = 0, op_l2_build = 0, op_l2_score = 0, op_l2_refine = 0;
+    rad_op      op_wcu = 0, op_l2_build = 0, op_l2_score = 0, op_l2_refine = 0, op_tree_prep = 0;
+    rad_op      op_select_tree = 0;
 
     bool on() const { return op_rope != 0; }
 
@@ -149,7 +158,7 @@ struct QsaIndexer {
      * makes it at every layer. */
     void step(RadCtx* c, const ActQ& in, const RadBatch* batch,
               const int32_t* win_cu = nullptr, int use = kQsaSelect, bool first = true,
-              int32_t* wmeta_h = nullptr) const;
+              int32_t* wmeta_h = nullptr, bool sparse_tree = false) const;
     /* Stores the pass's block keys and tail exactly as step() does, with no query, score or
      * selection (see AttnGatedQ::store_kv). */
     void store(RadCtx* c, const ActQ& in, const RadBatch* batch) const;
@@ -343,28 +352,68 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                     {w.wmeta}, {w.wcu});
         if (!op_wcu) return RAD_E_INVAL;
     }
+    op_tree_prep   = 0;
+    op_select_tree = 0;
+    if (w.tree_bk && w.tree_kv && w.score && c.kv_attn && c.ratio == 4 &&
+        c.attn_head_dim > 0 && c.attn_n_head_kv > 0 && !g.rope_mc &&
+        g.yarn.factor == 0.0f && rad_op_declared(b, "qsa_tree_prep")) {
+        const int64_t thi = g.max_tok < 64 ? g.max_tok : 64;
+        const rad_op htp = RAD_OP_OPT(
+            b, "qsa_tree_prep",
+            RAD_PARAMS(RAD_RANGE("M", 1, thi), RAD_INT("n", c.head_dim),
+                       RAD_INT("ratio", c.ratio), RAD_INT("ring", c.ring),
+                       RAD_INT("rotary_dim", c.rot),
+                       RAD_INT("head_dim", c.attn_head_dim),
+                       RAD_INT("n_head_kv", c.attn_n_head_kv),
+                       RAD_F64("eps", g.eps), RAD_F64("theta", g.theta),
+                       RAD_F64("scale", g.rope_scale), RAD_F64("wadd", g.wadd_qk),
+                       RAD_STR("dtype", g.dtype)),
+            RAD_WEIGHTS(w_kn));
+        if (htp && rad_op_resolved(b, htp)) {
+            op_tree_prep = rw(b, htp, {w.qk, w.q, w.score}, {w.tree_bk, w.tree_kv, w.score});
+            const rad_op hst = RAD_OP_OPT(
+                b, "qsa_select",
+                RAD_PARAMS(RAD_RANGE("M", 1, thi),
+                           RAD_INT("blocks", c.max_blocks), RAD_INT("topk", c.topk),
+                           RAD_INT("ratio", c.ratio), RAD_INT("seqs", g.max_seqs),
+                           RAD_INT("tree_vpg", 18)),
+                RAD_NOWEIGHTS);
+            if (hst && rad_op_resolved(b, hst))
+                op_select_tree = rw(b, hst, {w.score, w.nc}, {w.sel, w.nsel, w.sequ});
+        }
+    }
     if (c.hier_mode > 0 && c.head_dim == 128 && c.heads == 4 && w.l2_mid && w.l2_rad) {
-        const int64_t hrows = c.plane_rows > 0 ? c.plane_rows : g.max_tok;
-        op_l2_build = rw(b, RAD_OP(b, "qsa_l2_build",
-                            RAD_PARAMS(RAD_INT("blocks", c.max_blocks), RAD_INT("n", c.head_dim),
-                                       RAD_INT("group", c.hier_group), RAD_STR("dtype", g.dtype)),
-                            RAD_NOWEIGHTS),
-                         {w.nc}, {w.l2_mid, w.l2_rad});
+        const rad_buf ub_buf = w.l2_ub ? w.l2_ub : w.score;
+        const int64_t hrows  = w.l2_ub ? (c.l2_rows > 0 ? c.l2_rows : g.max_tok)
+                                       : (c.plane_rows > 0 ? c.plane_rows : g.max_tok);
+        const rad_op hlb = RAD_OP(b, "qsa_l2_build",
+                               RAD_PARAMS(RAD_INT("blocks", c.max_blocks), RAD_INT("n", c.head_dim),
+                                          RAD_INT("group", c.hier_group), RAD_STR("dtype", g.dtype)),
+                               RAD_NOWEIGHTS);
+        if (w.l2_tag)
+            op_l2_build = rw(b, hlb, {w.nc, w.l2_tag}, {w.l2_mid, w.l2_rad, w.l2_tag});
+        else
+            op_l2_build = rw(b, hlb, {w.nc}, {w.l2_mid, w.l2_rad});
+
         op_l2_score = rw(b, RAD_OP(b, "qsa_l2_score",
                             RAD_PARAMS(RAD_RANGE("M", 1, hrows), RAD_INT("blocks", c.max_blocks),
                                        RAD_INT("n", c.head_dim), RAD_INT("heads", c.heads),
                                        RAD_INT("group", c.hier_group), RAD_STR("dtype", g.dtype)),
                             RAD_NOWEIGHTS),
-                         {w.q, w.l2_mid, w.l2_rad, w.nc}, {w.score});
-        op_l2_refine = rw(b, RAD_OP(b, "qsa_l2_refine",
-                             RAD_PARAMS(RAD_RANGE("M", 1, hrows), RAD_INT("blocks", c.max_blocks),
-                                        RAD_INT("n", c.head_dim), RAD_INT("heads", c.heads),
-                                        RAD_INT("topk", c.topk), RAD_INT("ratio", c.ratio),
-                                        RAD_INT("group", c.hier_group), RAD_INT("n_sup", c.hier_nsup),
-                                        RAD_INT("exact", c.hier_mode == 1 ? 1 : 0),
-                                        RAD_STR("dtype", g.dtype)),
-                             RAD_NOWEIGHTS),
-                          {w.q, w.score, w.nc}, {w.sel, w.nsel, w.sequ});
+                         {w.q, w.l2_mid, w.l2_rad, w.nc}, {ub_buf});
+
+        const rad_op hlr = RAD_OP(b, "qsa_l2_refine",
+                               RAD_PARAMS(RAD_RANGE("M", 1, hrows), RAD_INT("blocks", c.max_blocks),
+                                          RAD_INT("n", c.head_dim), RAD_INT("heads", c.heads),
+                                          RAD_INT("topk", c.topk), RAD_INT("ratio", c.ratio),
+                                          RAD_INT("group", c.hier_group), RAD_INT("n_sup", c.hier_nsup),
+                                          RAD_INT("exact", c.hier_mode == 1 ? 1 : 0),
+                                          RAD_STR("dtype", g.dtype)),
+                               RAD_NOWEIGHTS);
+        if (op_tree_prep)
+            op_l2_refine = rw(b, hlr, {w.q, ub_buf, w.nc, w.tree_bk}, {w.sel, w.nsel, w.sequ});
+        else
+            op_l2_refine = rw(b, hlr, {w.q, ub_buf, w.nc}, {w.sel, w.nsel, w.sequ});
         if (!op_l2_build || !op_l2_score || !op_l2_refine) return RAD_E_INVAL;
     }
 
@@ -417,18 +466,22 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
                         brows(w.page, work),
                         bpos,
                         brows(w.nc, S),
-                        kv_cache(kv_bk, layer));
+                        kv_cache(kv_bk, layer),
+                        batch->num_accepted ? praw(batch->num_accepted, RAD_I32, S) : RAD_NONE,
+                        batch->spec_parent ? praw(batch->spec_parent, RAD_I32, T) : RAD_NONE);
         if (part == 2) return true;
-        /* Sequences with t1 - t0 <= ring - ratio + 1 already parked their tail alias-free inside
-         * op_wpt; wider chunks finish the tail store in op_tail behind it. */
+        /* Sequences with (t1 - t0) + back <= ring - ratio + 1 already parked their tail alias-free
+         * inside op_wpt; wider chunks finish the tail store in op_tail behind it. */
         const int64_t max_q = batch->max_q_len > 0 ? batch->max_q_len : T;
-        if (max_q > c.ring - c.ratio + 1)
+        const int64_t max_back = batch->num_accepted ? g.max_spec : 0;
+        if (max_q + max_back > c.ring - c.ratio + 1)
             RAD_ISSUE_N(c_, op_tail, T,
                         bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         kv_cache(c.kv_tail, layer),
-                        praw2(tlb->state_index, RAD_I32, S, tw));
+                        praw2(tlb->state_index, RAD_I32, S, tw),
+                        batch->spec_parent ? praw(batch->spec_parent, RAD_I32, T) : RAD_NONE);
         return true;
     }
 
@@ -484,7 +537,8 @@ inline void QsaIndexer::store(RadCtx* c_, const ActQ& in, const RadBatch* batch)
 }
 
 inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
-                             const int32_t* win_cu, int use, bool first, int32_t* wmeta_h) const {
+                             const int32_t* win_cu, int use, bool first, int32_t* wmeta_h,
+                             bool sparse_tree) const {
     if (!on()) return;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const int64_t qw = c.heads * c.head_dim;
@@ -564,27 +618,88 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
      * in one pass over the step, and a row two windows share is written twice with the same
      * bytes. */
     const int64_t PR = c.plane_rows > 0 ? c.plane_rows : T;
-    /* Phase 5C: PHOTON 2-level hierarchical QSA on long single-seq prefill chunks. */
-    if (op_l2_build && S == 1 && T >= 64 && live > c.hier_min_blocks) {
-        const int64_t live2 = (live + c.hier_group - 1) / c.hier_group;
+    const bool run_sparse_tree = sparse_tree && op_tree_prep && S == 1 && T <= 64 &&
+                                 batch->spec_parent && atb->slot_mapping;
+    /* 128-CU BF16 WMMA qsa_score_mx + qsa_tree_prep + 128-CU split-and-merge qsa_select_tree:
+     * 0-ULP exact sparse QSA tree verify from 0 to 1M tokens without scalar L2 refine overhead. */
+    if (run_sparse_tree && op_select_tree && !op_l2_build) {
+        const int64_t koff = c.heads * c.head_dim;
+        int64_t live_t = (reach / c.ratio) + 18;
+        if (live_t > c.max_blocks) live_t = c.max_blocks;
+        if (live_t < 1) live_t = 1;
+        const RadKVGroupBatch* tlb = kv_batch(batch, c.kv_tail);
+        const int64_t tw = (tlb && tlb->state_index_pitch > 0) ? tlb->state_index_pitch : 1;
+        RAD_ISSUE_N(c_, op_score, T,
+                    brows(w.q, T), kv_cache(kv_bk, layer),
+                    praw2(bkb->block_table, RAD_I32, 1, bkb->block_table_pitch),
+                    praw(batch->cu_seqlens, RAD_I32, 2), brows(w.nc, 1),
+                    bcol_at(w.score, 0, c.max_blocks, 0, live_t, T));
+        RAD_ISSUE_N(c_, op_tree_prep, T,
+                    bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
+                    praw(batch->positions, RAD_I32, T),
+                    praw(batch->spec_parent, RAD_I32, T),
+                    kv_cache(c.kv_tail, layer),
+                    praw2(tlb->state_index, RAD_I32, 1, tw),
+                    RAD_W(w_kn),
+                    kv_cache(c.kv_attn, layer),
+                    praw2(atb->block_table, RAD_I32, 1, atb->block_table_pitch),
+                    praw(atb->slot_mapping, RAD_I32, T),
+                    brows(w.tree_bk, T * 17),
+                    brows(w.tree_kv, T * 18),
+                    brows(w.q, T),
+                    bcol_at(w.score, 0, c.max_blocks, 0, live_t, T));
+        RAD_ISSUE_N(c_, op_select_tree, T,
+                    bcol_at(w.score, 0, c.max_blocks, 0, live_t, T),
+                    praw2(atb->block_table, RAD_I32, 1, atb->block_table_pitch),
+                    brows(w.nc, 1), praw(batch->positions, RAD_I32, T),
+                    praw(batch->cu_seqlens, RAD_I32, 2),
+                    brows(w.sel, T), brows(w.nsel, T), brows(w.sequ, T));
+        return;
+    }
+    /* Optional 2-level hierarchical QSA when RADIANCE_QSA_HIER=exact|topn is explicitly asked. */
+    if (op_l2_build && S == 1 && (live > c.hier_min_blocks || run_sparse_tree)) {
+        const int64_t koff = c.heads * c.head_dim;
+        if (run_sparse_tree) {
+            const RadKVGroupBatch* tlb = kv_batch(batch, c.kv_tail);
+            const int64_t tw = (tlb && tlb->state_index_pitch > 0) ? tlb->state_index_pitch : 1;
+            RAD_ISSUE_N(c_, op_tree_prep, T,
+                        bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
+                        praw(batch->positions, RAD_I32, T),
+                        praw(batch->spec_parent, RAD_I32, T),
+                        kv_cache(c.kv_tail, layer),
+                        praw2(tlb->state_index, RAD_I32, 1, tw),
+                        RAD_W(w_kn),
+                        kv_cache(c.kv_attn, layer),
+                        praw2(atb->block_table, RAD_I32, 1, atb->block_table_pitch),
+                        praw(atb->slot_mapping, RAD_I32, T),
+                        brows(w.tree_bk, T * 17),
+                        brows(w.tree_kv, T * 18));
+        }
+        const int64_t max_sb = (c.max_blocks + c.hier_group - 1) / c.hier_group;
+        const int64_t live2  = (live + c.hier_group - 1) / c.hier_group;
+        const rad_buf ub_buf = w.l2_ub ? w.l2_ub : w.score;
+        const int64_t ub_pitch = w.l2_ub ? max_sb : c.max_blocks;
+        const int64_t L2R    = w.l2_ub ? (c.l2_rows > 0 ? c.l2_rows : T) : PR;
         RAD_ISSUE_N(c_, op_l2_build, live2,
                     kv_cache(kv_bk, layer),
                     praw2(bkb->block_table, RAD_I32, 1, bkb->block_table_pitch),
-                    brows(w.nc, 1), brows(w.l2_mid, live2), brows(w.l2_rad, live2));
-        for (int64_t w0 = 0; w0 < T; w0 += PR) {
-            const int64_t win = (w0 + PR <= T) ? PR : (T - w0);
+                    brows(w.nc, 1), brows(w.l2_mid, live2), brows(w.l2_rad, live2),
+                    w.l2_tag ? brows(w.l2_tag, live2) : RAD_NONE);
+        for (int64_t w0 = 0; w0 < T; w0 += L2R) {
+            const int64_t win = (w0 + L2R <= T) ? L2R : (T - w0);
             RAD_ISSUE_N(c_, op_l2_score, win,
                         brow_slice(w.q, w0, win, qw),
                         brows(w.l2_mid, live2), brows(w.l2_rad, live2), brows(w.nc, 1),
-                        bcol_at(w.score, 0, c.max_blocks, 0, live2, win));
+                        bcol_at(ub_buf, 0, ub_pitch, 0, live2, win));
             RAD_ISSUE_N(c_, op_l2_refine, win,
                         brow_slice(w.q, w0, win, qw), kv_cache(kv_bk, layer),
                         praw2(bkb->block_table, RAD_I32, 1, bkb->block_table_pitch),
                         praw2(atb->block_table, RAD_I32, 1, atb->block_table_pitch),
                         brows(w.nc, 1), praw(batch->positions + w0, RAD_I32, win),
-                        bcol_at(w.score, 0, c.max_blocks, 0, live2, win),
+                        bcol_at(ub_buf, 0, ub_pitch, 0, live2, win),
                         brow_slice(w.sel, w0, win, c.topk + 1), brow_slice(w.nsel, w0, win, 1),
-                        brow_slice(w.sequ, w0, win, 1));
+                        brow_slice(w.sequ, w0, win, 1),
+                        run_sparse_tree ? brows(w.tree_bk, win * 17) : RAD_NONE);
         }
         return;
     }
