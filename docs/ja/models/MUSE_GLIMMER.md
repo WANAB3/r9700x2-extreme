@@ -17,15 +17,15 @@
 
 | ワークロード / カテゴリ（`B=1`, `T=0.7`） | `IQ8R-V4-DF2`（`34.22 GiB`, 8-bit GPTQ） | `IQ4R-V4-DF2`（`22.36 GiB`, MAD-Trellis GPTQ） |
 |---|---:|---:|
-| **BetterBench 加重総合（`B=1` 単一ストリーム）** | **`214.9 tok/s`**（update p99 `28.6 ms`, TTFT p50 `103 ms`） | **`317.5 tok/s`**（update p99 `20.5 ms`, TTFT p50 `111 ms`） |
-| `file_edit` | **`284.0 tok/s`**（`8.22 tok/step`；Greedy **`341.7 tok/s`**） | **`520.4 tok/s`**（`9.23 tok/step`；`--diagnose` **`714 tok/s`**） |
+| **BetterBench 加重総合（`B=1` 単一ストリーム）** | **`221.6 tok/s`**（update p99 `29.2 ms`, TTFT p50 `99 ms`；20-pass `214.9`） | **`317.5 tok/s`**（update p99 `20.5 ms`, TTFT p50 `111 ms`） |
+| `file_edit` | **`333.3 tok/s`**（`9.10 tok/step`；Greedy **`341.7 tok/s`**） | **`520.4 tok/s`**（`9.23 tok/step`；`--diagnose` **`714 tok/s`**） |
 | `math` | **`308.6 tok/s`**（`8.59 tok/step`） | **`432.7 tok/s`**（`8.55 tok/step`） |
-| `json` | **`315.5 tok/s`**（`8.55 tok/step`） | **`451.7 tok/s`**（`8.82 tok/step`；Greedy **`477.6 tok/s`**、`--diagnose` **`648 tok/s`**） |
+| `json` | **`342.9 tok/s`**（`7.34–8.55 tok/step`） | **`454.9 tok/s`**（`9.14 tok/step`；Greedy **`483.8 tok/s`**、短スキーマ **`581.6 tok/s`**） |
 | `summarization` | **`249.5 tok/s`**（`medium` 時 `267.5`） | **`359.1 tok/s`**（`7.32 tok/step`） |
-| `code` | **`236.1 tok/s`**（`6.46 tok/step`） | **`337.9 tok/s`**（`6.48 tok/step`） |
+| `code` | **`236.8 tok/s`**（`6.68 tok/step`；Greedy **`244.1 tok/s`**） | **`337.9 tok/s`**（`6.48 tok/step`） |
 | `chat` | **`186.0 tok/s`**（`medium` 時 `238.9`） | **`214.5 tok/s`**（`4.24 tok/step`） |
 | `prose` / `reasoning` | **`139.3 / 133.5 tok/s`**（`--diagnose` ピーク **`561 tok/s`**） | **`190.6 / 182.3 tok/s`**（`--diagnose` `404 / 462 tok/s`） |
-| Cold Prefill `2K / 8K / 16K`（`--prefill` & `--diagnose`） | **`4,375.8 / 4,810.5 / 4,800.0 tok/s`**（2 レーン `rs_ag` `15/15` 0-ULP 一致） | **`4,586.4 / 5,130.3 / 5,121.0 tok/s`**（トレリス展開共有＋QKVG 結合＋Prefill GHQ 融合） |
+| Cold Prefill `2K / 8K / 16K`（`RADIANCE_P2P_SDMA=1`, 0-CU SDMA） | **`4,583.5 / 5,273.8 / 5,201.7 tok/s`**（8K `+9.6%` vs シェーダ P2P `4,963.4`） | **`4,690.3 / 5,694.7 / 5,547.1 tok/s`**（8K `+11.0%` vs SDMA 導入前 `5,130.3`） |
 
 ---
 
@@ -76,6 +76,7 @@ CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-byt
 | `MAX_MODEL_LEN` | `262144` | コンテキスト長（`bf16` KV） |
 | `MAX_NUM_SEQS` | `2` | 最大同時シーケンス数 |
 | `PORT` | `8080` | HTTP サーバーポート |
+| `RADIANCE_P2P_SDMA` | `1` | ゼロ CU ハードウェア SDMA 2-shot P2P Prefill（`0` でシェーダ P2P へフォールバック） |
 
 </details>
 
@@ -85,6 +86,7 @@ CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-byt
 
 - **`GQA=16` 融合デコード ＆ 15 ノード投機ツリー検証**: `r4dchain` 対応の `attn_decode_ghq_h128_gqa16{,w}_bf16kv` および `attn_tree_decode_{,_ghq}_h128_gqa16{,w}_bf16kv` により、全 52 層（SWA `window=2048` 39 層 ＋ Full NoPE 13 層）で Split-KV 結合・`sigmoid(gate) * attn_out`・FWHT-128・INT8 量子化を単一カーネルへ融合（`481` AQL records/step、`IQ4R-V4-DF2` `19.4 ms/step`、`IQ8R-V4-DF2` `27.8 ms/step`）。
 - **`int4` ＋ `16 KiB` LDS 0-ULP 層間 All-Reduce + Dual-RMSNorm + `cvec` + FWHT-128（`ar_rmsnorm_had_quant_i8g`）**: ローカル `x` のレジスタ保持・Fine-grained P2P 受信の 128-bit `int4` 化・`16 KiB` LDS での post-norm／残差加算／rank-1 拒否方向射影／pre-norm／FWHT-128 INT8 量子化の一括処理（2 GPU セルフテスト `30/30 PASS`）。
-- **2-Shot INT8+Scale All-Gather ＆ 2 レーン並列 Prefill**: `ar_rs_sandwich_quant_ag_i8g_kernel` で後半 PCIe 転送量を半減し、2 レーンピンポン `step_pipelined` と組み合わせて `15/15` トークン 0-ULP 完全一致を実現。
+- **ゼロ CU ハードウェア SDMA 2-Shot P2P エンジン ＆ 2 レーン並列 Prefill（`RADIANCE_P2P_SDMA=1`）**: `rad_aql_p2p_sdma_rsag_begin`/`end`（`core/device/aql.cpp`, `libr4d/r4d_fused_quant.hip`）により、Reduce-Scatter（`x[peer_r0..]`）と INT8+Scale All-Gather（`q`, `res`, `s`）の PCIe 転送をすべて `HSA_AMD_SDMA_ENGINE_0`（双方向実測 **`55.34 GB/s`** ＝ PCIe Gen5 x8 理論限界の `87.8%`、使用 CU `0`・同時演算の速度低下 `0.0%`）と AQL 2 シグナル `barrier2` パケットへオフロード（偶奇 `M` 含む Greedy `4/4` SHA-256 0-ULP 完全一致、8K/16K Cold Prefill で `IQ4R-V4-DF2` `5,695 / 5,547 tok/s`・`IQ8R-V4-DF2` `5,274 / 5,202 tok/s` に到達）。
+- **小ペイロード Decode P2P 高速化（`THR=512 + r4dchain`）**: 512 スレッド版 `ar_rmsnorm_had_quant_i8g` での `r4dchain` 解禁、PCIe `while_wait()` 中の RMSNorm gain＋拒否ベクトル事前ロード、層あたり 6 回の `__syncthreads()` を有効 reduction wave のみの LDS バリアへ置換、2-rank 小ペイロード `all_reduce` ブロック数の自動最適化（単体 `M=16` 1-shot AR `-29%`、実モデル `ar_rmsnorm_had_quant_i8g` `-12.4%` → `26.3 µs/call`）、および上流 `r4d_ar_seq.h` `drain=4` のグローバルストア未完了バグ修正を統合。
 
 - **`558.9 GB/s`（GDDR6 物理帯域 `87.3%`）0-ULP `kTrellisMad` ホイスト・レジスタハンドシェイク P2P AR・Prefill トレリス展開共有・Online Suffix × DFlash-2 ハイブリッド投機**: K ループ内の剰余演算と MAD 定数ロードをホイスト（`19968×6656` `M=16` Cold で `558.9 GB/s` に到達）、`attn_prefill_ghq_h128_gqa16{,w}_bf16kv` 融合＋4 射影結合 `gemm_iqr_multi_tiled`＋2 スロット展開キャッシュ、DFlash-2 全層の `group=128` 回転 `i8` 化（`M<=64` `op_ckv_multi`/`op_qkv_multi`＋`op_gug`）、無劣化 Online Suffix × DFlash-2 木接ぎ木（`draft-suffix: on`、`9/9` SHA-256 完全一致）、および Linux 6.17 `kcompactd0` / KFD SVM ストールを根絶する `HSA_USE_SVM=0` 既定化を統合。

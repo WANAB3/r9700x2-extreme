@@ -40,6 +40,7 @@
 #include "r4d_common.h"   // r4d_act_threads: the workgroup width, shared with the int8 path
 #include "r4d_fwht.h"     // the in-register rotation the `_had_` forms put before the absmax
 #include "r4d_q8.h"       // the 8-bit codes: E4M3, or int8 for an int8 trunk linear
+#include <dlfcn.h>
 
 namespace {
 
@@ -75,6 +76,21 @@ __device__ __forceinline__ float block_sum(float v, float* lds) {
     float s = 0.0f;
 #pragma unroll
     for (uint32_t w = 0; w < NW; ++w) s += lds[w];
+    return s;
+}
+
+// LDS-only barrier variant for lanes_sumsq reductions (only waves 0..kR4dSumLanes/kWave-1 contribute
+// non-zero non-negative partial sums; skips vector-cache invalidation when operands sit in LDS).
+template <uint32_t NW>
+__device__ __forceinline__ float block_sum_sumsq_lds(float v, float* lds) {
+    constexpr uint32_t kActiveW = NW < (kR4dSumLanes / kWave) ? NW : (kR4dSumLanes / kWave);
+    v = r4d_wave_sum(v);
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    if (wave < kActiveW && lane == 0) lds[wave] = v;
+    r4d_lds_barrier();
+    float s = 0.0f;
+#pragma unroll
+    for (uint32_t w = 0; w < kActiveW; ++w) s += lds[w];
     return s;
 }
 
@@ -579,10 +595,14 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     const uint32_t lane = tid & (ARQ_WV - 1), wave = tid / ARQ_WV;
     const int lig = (int)(lane & (ARQ_LPG - 1)), gw = (int)(lane / ARQ_LPG);
 
-    constexpr int kArqRegCap = 4;
+    constexpr int kArqRegCap = (THR >= 1024u) ? 1 : ((THR >= 512u) ? 2 : 4);
     int4 loc_x[kArqRegCap];
     int4 loc_p[kArqRegCap];
     int4 loc_r[kArqRegCap];
+    float4 loc_wp0[kArqRegCap], loc_wp1[kArqRegCap];
+    int4 loc_wph[kArqRegCap];
+    int32_t pref_sw = 0;
+    bool wp_preloaded = false;
     bool x_cached = false;
     bool p2p_fast = false;
     if constexpr (WIRE == 0) {
@@ -642,10 +662,33 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                 },
                 [&]() {
                     if (x_cached) {
+                        wp_preloaded = true;
 #pragma unroll
                         for (int it = 0; it < kArqRegCap; ++it) {
                             const int lk = (int)tid + it * (int)THR;
-                            if (lk < wpr) loc_r[it] = rr4_pre[lk];
+                            if (lk < wpr) {
+                                loc_r[it] = rr4_pre[lk];
+                                if constexpr (WF32) {
+                                    loc_wp0[it] = ((const float4*)wp)[2 * lk + 0];
+                                    loc_wp1[it] = ((const float4*)wp)[2 * lk + 1];
+                                } else {
+                                    loc_wph[it] = ((const int4*)wp)[lk];
+                                }
+                            }
+                        }
+                        if (cvec_v && cvec_on) {
+                            pref_sw = cvec_on[r0];
+                            if (pref_sw != 0) {
+                                const long roff = (pref_sw > 0 ? (long)pref_sw : -(long)pref_sw) - 1L;
+                                const float* __restrict__ d =
+                                    cvec_v + ((roff >= 0 && roff + (long)n <= cvec_v_len) ? roff : 0L);
+                                float warm = 0.0f;
+                                for (uint32_t i = tid * 4u; i + 3u < n; i += THR * 4u) {
+                                    const float4 dv = *(const float4*)(d + i);
+                                    warm += dv.x;
+                                }
+                                if (warm == 1.234567e30f) lds[0] = warm;
+                            }
                         }
                     }
                 },
@@ -937,7 +980,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                 r4d_lds_barrier();
                 const float s1s = lanes_sumsq(s_row, n);
                 const float peps = post_eps > 0.0f ? post_eps : eps;
-                const float s1 = rsqrtf(block_sum<THR / kWave>(s1s, lds) / (float)n + peps);
+                const float s1 = rsqrtf(block_sum_sumsq_lds<THR / kWave>(s1s, lds) / (float)n + peps);
                 r4d_lds_barrier();
 
                 int4* const rr4 = (int4*)rr;
@@ -950,8 +993,8 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                             ua.v = sr4[k];
                             ur.v = loc_r[it];
                             if constexpr (WF32) {
-                                const float4 g0 = ((const float4*)wp)[2 * k + 0];
-                                const float4 g1 = ((const float4*)wp)[2 * k + 1];
+                                const float4 g0 = wp_preloaded ? loc_wp0[it] : ((const float4*)wp)[2 * k + 0];
+                                const float4 g1 = wp_preloaded ? loc_wp1[it] : ((const float4*)wp)[2 * k + 1];
                                 const float gf[8] = { g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w };
 #pragma unroll
                                 for (int j = 0; j < 8; ++j) {
@@ -960,7 +1003,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                                 }
                             } else {
                                 union { int4 v; uint16_t u[8]; } uw;
-                                uw.v = ((const int4*)wp)[k];
+                                uw.v = wp_preloaded ? loc_wph[it] : ((const int4*)wp)[k];
 #pragma unroll
                                 for (int j = 0; j < 8; ++j) {
                                     const uint16_t pv = f2bf(bf2f(ua.u[j]) * s1 * (bf2f(uw.u[j]) + wadd));
@@ -997,45 +1040,58 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                     }
                 }
 
-                const int32_t sw = (cvec_v && cvec_on) ? cvec_on[row] : 0;
+                const int32_t sw = (x_cached && wp_preloaded) ? pref_sw
+                                                              : ((cvec_v && cvec_on) ? cvec_on[row] : 0);
                 if (sw < 0) {
-                    __syncthreads();
+                    r4d_lds_barrier();
                     const long roff = -(long)sw - 1L;
                     const float* __restrict__ d =
                         cvec_v + ((roff >= 0 && roff + (long)n <= cvec_v_len) ? roff : 0L);
                     for (uint32_t i = tid; i < n; i += THR)
                         s_row[i] = f2bf(bf2f(s_row[i]) + cvec_scale * d[i]);
-                    __syncthreads();
+                    r4d_lds_barrier();
                 } else if (sw > 0) {
-                    __syncthreads();
+                    r4d_lds_barrier();
                     const long roff = (long)sw - 1L;
                     const float* __restrict__ d =
                         cvec_v + ((roff >= 0 && roff + (long)n <= cvec_v_len) ? roff : 0L);
                     float acc = 0.0f;
                     if (tid < kR4dSumLanes) {
-                        for (uint32_t i = tid; i < n; i += kR4dSumLanes) acc += bf2f(s_row[i]) * d[i];
+                        uint32_t i = tid;
+                        for (; i + 3u * kR4dSumLanes < n; i += 4u * kR4dSumLanes) {
+                            const float d0 = d[i], d1 = d[i + kR4dSumLanes];
+                            const float d2 = d[i + 2u * kR4dSumLanes], d3 = d[i + 3u * kR4dSumLanes];
+                            const float x0 = bf2f(s_row[i]), x1 = bf2f(s_row[i + kR4dSumLanes]);
+                            const float x2 = bf2f(s_row[i + 2u * kR4dSumLanes]), x3 = bf2f(s_row[i + 3u * kR4dSumLanes]);
+                            acc += x0 * d0;
+                            acc += x1 * d1;
+                            acc += x2 * d2;
+                            acc += x3 * d3;
+                        }
+                        for (; i < n; i += kR4dSumLanes) acc += bf2f(s_row[i]) * d[i];
                         acc = r4d_wave_sum(acc);
                         if ((tid & (kWave - 1u)) == 0u) lds[tid / kWave] = acc;
                     }
-                    __syncthreads();
+                    r4d_lds_barrier();
                     float dp = 0.0f;
 #pragma unroll
                     for (uint32_t wv = 0; wv < kR4dSumLanes / kWave; ++wv) dp += lds[wv];
                     dp *= cvec_scale;
-                    __syncthreads();
+                    r4d_lds_barrier();
                     for (uint32_t i = tid; i < n; i += THR)
                         s_row[i] = f2bf(bf2f(s_row[i]) - dp * d[i]);
-                    __syncthreads();
+                    r4d_lds_barrier();
+                } else {
+                    r4d_lds_barrier();
                 }
                 for (int k = (int)tid; k < wpr; k += (int)THR) rr4[k] = sr4[k];
-                if (sw == 0) r4d_lds_barrier();
 
                 const float ss_lds = lanes_sumsq(s_row, n);
-                const float rs = rsqrtf(block_sum<THR / kWave>(ss_lds, lds) / (float)n + eps);
+                const float rs = rsqrtf(block_sum_sumsq_lds<THR / kWave>(ss_lds, lds) / (float)n + eps);
                 norm_quant_row<WF32, THR, HI8, SUB, QZ>(
                     s_row, w, y ? y + (size_t)row * y_ld : nullptr, q + (size_t)row * q_ld, s,
                     (size_t)row * s_ld, n, nkb, rs, wadd);
-                __syncthreads();
+                if (row + 1 < r1) r4d_lds_barrier();
                 continue;
             }
         }
@@ -1438,6 +1494,216 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
     });
 }
 
+// Local M/2 sandwich norm + cvec + FWHT-128 + INT8 quant between Hardware SDMA Shot 1 and Shot 2.
+// Zero P2P traffic and zero cross-GPU spin-wait, so WGPs retire immediately back to Lane 0.
+template <bool WF32, uint32_t SUB, uint32_t kThr>
+__global__ __launch_bounds__(kThr) void rs_local_sandwich_quant_i8g_kernel(
+    uint16_t* __restrict__ x, const uint16_t* __restrict__ peer_x, uint16_t* __restrict__ res,
+    const void* __restrict__ w, const void* __restrict__ wp, uint8_t* __restrict__ q,
+    float* __restrict__ s, int my_r0, int my_rows, uint32_t n, uint32_t nkb, float eps,
+    float post_eps, float wadd, const float* __restrict__ cvec_v, long cvec_v_len,
+    const int32_t* __restrict__ cvec_on, float cvec_scale) {
+    __shared__ float lds[kThr / kWave];
+    __shared__ __attribute__((aligned(16))) uint16_t s_rs_row[8192];
+    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const uint32_t tid = threadIdx.x;
+    const int my_b0 = (int)(((long)b * my_rows) / nb), my_b1 = (int)(((long)(b + 1) * my_rows) / nb);
+    const float peps = post_eps > 0.0f ? post_eps : eps;
+    const bool use_lds_rs = (n <= 8192u && (n & 7u) == 0u && (((uintptr_t)wp & 15u) == 0u));
+
+    for (int r = my_b0; r < my_b1; ++r) {
+        const int row = my_r0 + r;
+        if (use_lds_rs) {
+            int4* const xr4 = (int4*)(x + (size_t)row * n);
+            const int4* const pr4 = (const int4*)(peer_x + (size_t)r * n);
+            int4* const rr4 = (int4*)(res + (size_t)row * n);
+            int4* const sr4 = (int4*)s_rs_row;
+            const int r_wpr = (int)(n >> 3);
+            for (int k = (int)tid; k < r_wpr; k += (int)kThr) {
+                const int4 va = arq_bf16x8_add(xr4[k], pr4[k]);
+                xr4[k] = va;
+                sr4[k] = va;
+            }
+            r4d_lds_barrier();
+            const float s1s = lanes_sumsq(s_rs_row, n);
+            const float s1 = rsqrtf(block_sum_sumsq_lds<kThr / kWave>(s1s, lds) / (float)n + peps);
+            r4d_lds_barrier();
+            for (int k = (int)tid; k < r_wpr; k += (int)kThr) {
+                union { int4 v; uint16_t u[8]; } ua, ur, uh;
+                ua.v = sr4[k];
+                ur.v = rr4[k];
+                if constexpr (WF32) {
+                    const float4 g0 = ((const float4*)wp)[2 * k + 0];
+                    const float4 g1 = ((const float4*)wp)[2 * k + 1];
+                    const float gf[8] = { g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w };
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const uint16_t pv = f2bf(bf2f(ua.u[j]) * s1 * (gf[j] + wadd));
+                        uh.u[j] = f2bf(bf2f(ur.u[j]) + bf2f(pv));
+                    }
+                } else {
+                    union { int4 v; uint16_t u[8]; } uw;
+                    uw.v = ((const int4*)wp)[k];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const uint16_t pv = f2bf(bf2f(ua.u[j]) * s1 * (bf2f(uw.u[j]) + wadd));
+                        uh.u[j] = f2bf(bf2f(ur.u[j]) + bf2f(pv));
+                    }
+                }
+                sr4[k] = uh.v;
+            }
+            const int32_t sw = (cvec_v && cvec_on) ? cvec_on[row] : 0;
+            if (sw < 0) {
+                r4d_lds_barrier();
+                const long roff = -(long)sw - 1L;
+                const float* __restrict__ d =
+                    cvec_v + ((roff >= 0 && roff + (long)n <= cvec_v_len) ? roff : 0L);
+                for (uint32_t i = tid; i < n; i += kThr)
+                    s_rs_row[i] = f2bf(bf2f(s_rs_row[i]) + cvec_scale * d[i]);
+                r4d_lds_barrier();
+            } else if (sw > 0) {
+                r4d_lds_barrier();
+                const long roff = (long)sw - 1L;
+                const float* __restrict__ d =
+                    cvec_v + ((roff >= 0 && roff + (long)n <= cvec_v_len) ? roff : 0L);
+                float acc = 0.0f;
+                if (tid < kR4dSumLanes) {
+                    uint32_t i = tid;
+                    for (; i + 3u * kR4dSumLanes < n; i += 4u * kR4dSumLanes) {
+                        const float d0 = d[i], d1 = d[i + kR4dSumLanes];
+                        const float d2 = d[i + 2u * kR4dSumLanes], d3 = d[i + 3u * kR4dSumLanes];
+                        const float x0 = bf2f(s_rs_row[i]), x1 = bf2f(s_rs_row[i + kR4dSumLanes]);
+                        const float x2 = bf2f(s_rs_row[i + 2u * kR4dSumLanes]), x3 = bf2f(s_rs_row[i + 3u * kR4dSumLanes]);
+                        acc += x0 * d0;
+                        acc += x1 * d1;
+                        acc += x2 * d2;
+                        acc += x3 * d3;
+                    }
+                    for (; i < n; i += kR4dSumLanes) acc += bf2f(s_rs_row[i]) * d[i];
+                    acc = r4d_wave_sum(acc);
+                    if ((tid & (kWave - 1u)) == 0u) lds[tid / kWave] = acc;
+                }
+                r4d_lds_barrier();
+                float dp = 0.0f;
+#pragma unroll
+                for (uint32_t wv = 0; wv < kR4dSumLanes / kWave; ++wv) dp += lds[wv];
+                dp *= cvec_scale;
+                r4d_lds_barrier();
+                for (uint32_t i = tid; i < n; i += kThr)
+                    s_rs_row[i] = f2bf(bf2f(s_rs_row[i]) - dp * d[i]);
+                r4d_lds_barrier();
+            } else {
+                r4d_lds_barrier();
+            }
+            for (int k = (int)tid; k < r_wpr; k += (int)kThr) rr4[k] = sr4[k];
+            const float ss = lanes_sumsq(s_rs_row, n);
+            const float rs = rsqrtf(block_sum_sumsq_lds<kThr / kWave>(ss, lds) / (float)n + eps);
+            norm_quant_row<WF32, kThr, true, SUB, true>(
+                s_rs_row, w, nullptr, q + (size_t)row * n, s, (size_t)row * nkb, n, nkb, rs, wadd);
+            if (r + 1 < my_b1) r4d_lds_barrier();
+            continue;
+        }
+        uint16_t* __restrict__ xr = x + (size_t)row * n;
+        const uint16_t* __restrict__ pr = peer_x + (size_t)r * n;
+        uint16_t* __restrict__ rr = res + (size_t)row * n;
+        float s1s = 0.0f;
+        for (uint32_t i = tid; i < n; i += kThr) {
+            const uint16_t a = f2bf(bf2f(xr[i]) + bf2f(pr[i]));
+            xr[i] = a;
+            if constexpr (kThr == kR4dSumLanes) { const float av = bf2f(a); s1s += av * av; }
+        }
+        if constexpr (kThr != kR4dSumLanes) { __syncthreads(); s1s = lanes_sumsq(xr, n); }
+        const float s1 = rsqrtf(block_sum<kThr / kWave>(s1s, lds) / (float)n + peps);
+        __syncthreads();
+        const int32_t sw = (cvec_v && cvec_on) ? cvec_on[row] : 0;
+        float ss = 0.0f;
+        if (sw != 0) {
+            for (uint32_t i = tid; i < n; i += kThr) {
+                const float g1 = WF32 ? ((const float*)wp)[i] : bf2f(((const uint16_t*)wp)[i]);
+                const uint16_t pv = f2bf(bf2f(xr[i]) * s1 * (g1 + wadd));
+                rr[i] = f2bf(bf2f(rr[i]) + bf2f(pv));
+            }
+            if (sw < 0) {
+                const long roff = -(long)sw - 1L;
+                const float* __restrict__ d =
+                    cvec_v + ((roff >= 0 && roff + (long)n <= cvec_v_len) ? roff : 0L);
+                for (uint32_t i = tid; i < n; i += kThr) {
+                    const uint16_t h = f2bf(bf2f(rr[i]) + cvec_scale * d[i]);
+                    rr[i] = h;
+                    if constexpr (kThr == kR4dSumLanes) { const float v = bf2f(h); ss += v * v; }
+                }
+            } else {
+                __syncthreads();
+                const long roff = (long)sw - 1L;
+                const float* __restrict__ d =
+                    cvec_v + ((roff >= 0 && roff + (long)n <= cvec_v_len) ? roff : 0L);
+                float acc = 0.0f;
+                if (tid < kR4dSumLanes) {
+                    for (uint32_t i = tid; i < n; i += kR4dSumLanes) acc += bf2f(rr[i]) * d[i];
+                    acc = r4d_wave_sum(acc);
+                    if ((tid & (kWave - 1u)) == 0u) lds[tid / kWave] = acc;
+                }
+                __syncthreads();
+                float dp = 0.0f;
+#pragma unroll
+                for (uint32_t wv = 0; wv < kR4dSumLanes / kWave; ++wv) dp += lds[wv];
+                dp *= cvec_scale;
+                __syncthreads();
+                for (uint32_t i = tid; i < n; i += kThr) {
+                    const uint16_t h = f2bf(bf2f(rr[i]) - dp * d[i]);
+                    rr[i] = h;
+                    if constexpr (kThr == kR4dSumLanes) { const float v = bf2f(h); ss += v * v; }
+                }
+            }
+        } else {
+            for (uint32_t i = tid; i < n; i += kThr) {
+                const float g1 = WF32 ? ((const float*)wp)[i] : bf2f(((const uint16_t*)wp)[i]);
+                const uint16_t pv = f2bf(bf2f(xr[i]) * s1 * (g1 + wadd));
+                const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(pv));
+                rr[i] = h;
+                if constexpr (kThr == kR4dSumLanes) { const float v = bf2f(h); ss += v * v; }
+            }
+        }
+        if constexpr (kThr != kR4dSumLanes) { __syncthreads(); ss = lanes_sumsq(rr, n); }
+        const float rs = rsqrtf(block_sum<kThr / kWave>(ss, lds) / (float)n + eps);
+        norm_quant_row<WF32, kThr, true, SUB, true>(
+            rr, w, nullptr, q + (size_t)row * n, s, (size_t)row * nkb, n, nkb, rs, wadd);
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(256) void rs_unpack_shot2_kernel(
+    const int4* __restrict__ ms2, int4* __restrict__ peer_q4, int4* __restrict__ peer_r4,
+    uint32_t* __restrict__ peer_su, size_t peer_q_w16, size_t peer_r_w16, size_t peer_s_u32) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t st = (size_t)gridDim.x * blockDim.x;
+    for (size_t k = idx; k < peer_q_w16; k += st) peer_q4[k] = ms2[k];
+    if (peer_r4) {
+        const int4* __restrict__ ms2_r = ms2 + peer_q_w16;
+        for (size_t k = idx; k < peer_r_w16; k += st) peer_r4[k] = ms2_r[k];
+    }
+    const uint32_t* __restrict__ ms2_su = (const uint32_t*)(ms2 + peer_q_w16 + peer_r_w16);
+    for (size_t k = idx; k < peer_s_u32; k += st) peer_su[k] = ms2_su[k];
+}
+
+using AqlP2pSdmaBeginFn = int (*)(uint64_t, int, RadStream, const void*, size_t, size_t, const void**);
+using AqlP2pSdmaEndFn   = int (*)(uint64_t, int, RadStream, size_t, const void* const*, const size_t*, int, const void**);
+
+struct AqlP2pSdmaApi {
+    AqlP2pSdmaBeginFn begin = nullptr;
+    AqlP2pSdmaEndFn   end   = nullptr;
+};
+
+static const AqlP2pSdmaApi& aql_p2p_sdma_api() {
+    static const AqlP2pSdmaApi api = []() {
+        AqlP2pSdmaApi a;
+        a.begin = reinterpret_cast<AqlP2pSdmaBeginFn>(dlsym(RTLD_DEFAULT, "rad_aql_p2p_sdma_rsag_begin"));
+        a.end   = reinterpret_cast<AqlP2pSdmaEndFn>(dlsym(RTLD_DEFAULT, "rad_aql_p2p_sdma_rsag_end"));
+        return a;
+    }();
+    return api;
+}
+
 }  // namespace
 
 // `w` is the norm gain, f32 when `w_f32` and bf16 otherwise (see r4d_model_bf16's rmsnorm). `y`
@@ -1685,8 +1951,8 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
     if (cvec_v && (!hi8 || !wp || !res || wire != 0 || !qz)) return -14;
     static const int kPipeNb = []() {
         const char* e = std::getenv("RADIANCE_MUSE_PIPE_NB");
-        const int v = e ? std::atoi(e) : 24;
-        return (v >= 1 && v <= 64) ? v : 24;
+        const int v = e ? std::atoi(e) : 16;
+        return (v >= 1 && v <= 64) ? v : 16;
     }();
     static const uint32_t kPipeThr = []() {
         const char* e = std::getenv("RADIANCE_MUSE_PIPE_THR");
@@ -1720,6 +1986,64 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
         r_ld == n && q_ld == n && s_ld == nkb &&
         ((((uintptr_t)x | (uintptr_t)res | (uintptr_t)q) & 15u) == 0u) &&
         s2_bytes <= (size_t)slot_stride16 * 16u) {
+        const AqlP2pSdmaApi& sdma = aql_p2p_sdma_api();
+        if (!stage && M >= 256 && (n & 15u) == 0u && sdma.begin && sdma.end) {
+            const int r0_rows = (M + 1) >> 1, r1_rows = M - r0_rows;
+            const int my_r0 = (rank == 0) ? 0 : r0_rows;
+            const int my_rows = (rank == 0) ? r0_rows : r1_rows;
+            const int peer_r0 = (rank == 0) ? r0_rows : 0;
+            const int peer_rows = (rank == 0) ? r1_rows : r0_rows;
+            const size_t s1_b = (size_t)peer_rows * (size_t)n * 2u;
+            const size_t s1_off_b = (size_t)r0_rows * (size_t)n * 2u;
+            const size_t my_q_b = (size_t)my_rows * (size_t)n;
+            const size_t my_r_b = (rs_ag == 2) ? (size_t)my_rows * (size_t)n * 2u : 0u;
+            const size_t my_s_b = (size_t)my_rows * (size_t)nkb * 4u;
+            const size_t peer_q_b = (size_t)peer_rows * (size_t)n;
+            const size_t peer_r_b = (rs_ag == 2) ? (size_t)peer_rows * (size_t)n * 2u : 0u;
+            const size_t peer_s_b = (size_t)peer_rows * (size_t)nkb * 4u;
+            const size_t s2_max_b = (my_q_b + my_r_b + my_s_b > peer_q_b + peer_r_b + peer_s_b)
+                                        ? (my_q_b + my_r_b + my_s_b)
+                                        : (peer_q_b + peer_r_b + peer_s_b);
+            const uintptr_t a0 = (uintptr_t)my_scratch < (uintptr_t)peer_scratch
+                                     ? (uintptr_t)my_scratch : (uintptr_t)peer_scratch;
+            const uintptr_t a1 = (uintptr_t)my_scratch < (uintptr_t)peer_scratch
+                                     ? (uintptr_t)peer_scratch : (uintptr_t)my_scratch;
+            const uint64_t pair_key = (uint64_t)a0 ^ (((uint64_t)a1 << 1) | 1ULL);
+            const void* my_s1_dst = nullptr;
+            if (sdma.begin(pair_key, rank, (RadStream)stream,
+                           (const uint16_t*)x + (size_t)peer_r0 * n,
+                           s1_b, (s1_off_b - s1_b) + s2_max_b, &my_s1_dst) == RAD_OK) {
+                int nb_loc = overlap ? 16 : 32;
+                if (nb_loc > my_rows) nb_loc = my_rows;
+#define R4D_RSLOC_LAUNCH(wf_, sub_)                                                                               hipLaunchKernelGGL((rs_local_sandwich_quant_i8g_kernel<wf_, sub_, 512u>),                                            dim3((uint32_t)nb_loc), dim3(512u), 0, (hipStream_t)stream,                                       (uint16_t*)x, (const uint16_t*)my_s1_dst, (uint16_t*)res,                                         (const void*)w, (const void*)wp, (uint8_t*)q, (float*)s,                                          my_r0, my_rows, (uint32_t)n, (uint32_t)nkb, eps,                                                  post_eps > 0.0f ? post_eps : eps, wadd,                                                           (const float*)cvec_v, cvec_v_len, (const int32_t*)cvec_on,                                        cvec_scale)
+                if (w_f32) { if (wide) R4D_RSLOC_LAUNCH(true, 2u); else R4D_RSLOC_LAUNCH(true, 1u); }
+                else       { if (wide) R4D_RSLOC_LAUNCH(false, 2u); else R4D_RSLOC_LAUNCH(false, 1u); }
+#undef R4D_RSLOC_LAUNCH
+                const void* s2_srcs[3];
+                size_t s2_lens[3];
+                int n_segs = 0;
+                s2_srcs[n_segs] = (const uint8_t*)q + (size_t)my_r0 * n;
+                s2_lens[n_segs++] = my_q_b;
+                if (rs_ag == 2) {
+                    s2_srcs[n_segs] = (const uint16_t*)res + (size_t)my_r0 * n;
+                    s2_lens[n_segs++] = my_r_b;
+                }
+                s2_srcs[n_segs] = (const float*)s + (size_t)my_r0 * nkb;
+                s2_lens[n_segs++] = my_s_b;
+                const void* my_s2_dst = nullptr;
+                if (sdma.end(pair_key, rank, (RadStream)stream, s1_off_b, s2_srcs, s2_lens, n_segs,
+                             &my_s2_dst) != RAD_OK)
+                    return -4;
+                const int nb_unp = overlap ? 8 : 16;
+                hipLaunchKernelGGL(rs_unpack_shot2_kernel, dim3((uint32_t)nb_unp), dim3(256u), 0,
+                                   (hipStream_t)stream, (const int4*)my_s2_dst,
+                                   (int4*)((uint8_t*)q + (size_t)peer_r0 * n),
+                                   (rs_ag == 2) ? (int4*)((uint16_t*)res + (size_t)peer_r0 * n) : nullptr,
+                                   (uint32_t*)((float*)s + (size_t)peer_r0 * nkb),
+                                   peer_q_b >> 4, peer_r_b >> 4, peer_s_b >> 2);
+                return hipGetLastError() == hipSuccess ? 0 : -4;
+            }
+        }
         int nb_rs = overlap ? kPipeNb : (nb > 24 ? 24 : nb);
         if (nb_rs > (M >> 1)) nb_rs = (M >> 1);
         if (nb_rs > nbw) nb_rs = nbw;
@@ -1754,8 +2078,8 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
 
     static const int kDecodeThr = []() {
         const char* e = std::getenv("RADIANCE_ARQ_DECODE_THR");
-        const int v = e ? std::atoi(e) : 1024;
-        return (v == 256 || v == 512 || v == 1024) ? v : 1024;
+        const int v = e ? std::atoi(e) : 512;
+        return (v == 256 || v == 512 || v == 1024) ? v : 512;
     }();
     unsigned int* sbar = nullptr;
     if (kSubrowNb > 0 && overlap == 0 && wire == 0 && M >= 1 && M < kSubrowNb) {
@@ -1776,7 +2100,7 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                   : (nthreads ? nthreads : r4d_act_threads(M, n));
     if (thr != 256 && thr != 512 && thr != 1024) return -6;
     const bool pad = wire == 6 && (n % ARQ_CE) != 0;
-    const bool ch = chain && M <= 64 && (hi8 || !qz) && (thr == 1024 || thr == 256);
+    const bool ch = chain && M <= 64 && (hi8 || !qz) && (thr == 1024 || thr == 512 || thr == 256);
 #define R4D_ARQ_HP(wf, rs, T, W, PO, H, PD, SUB, CH, QZ)                                         \
     hipLaunchKernelGGL((ar_rmsnorm_quant_fp8_kernel<wf, rs, T, W, PO, H, PD, SUB, CH, QZ>),       \
                        dim3((uint32_t)nb),                                                       \
@@ -1808,11 +2132,12 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
          else if (rs && wp) R4D_ARQ_T(wf, rs, T, 0, true, CH);                                   \
          else R4D_ARQ_T(wf, rs, T, 0, false, CH); } while (0)
 #define R4D_ARQ(wf, rs)                                                                          \
-    do { if (ch && thr == 1024) R4D_ARQ_W(wf, rs, 1024, r4dchain);                               \
-         else if (ch)           R4D_ARQ_W(wf, rs, 256, r4dchain);                                \
-         else if (thr == 1024)  R4D_ARQ_W(wf, rs, 1024, R4dUnchained);                           \
-         else if (thr == 512)   R4D_ARQ_W(wf, rs, 512, R4dUnchained);                            \
-         else                   R4D_ARQ_W(wf, rs, 256, R4dUnchained); } while (0)
+    do { if (ch && thr == 1024)      R4D_ARQ_W(wf, rs, 1024, r4dchain);                          \
+         else if (ch && thr == 512)  R4D_ARQ_W(wf, rs, 512, r4dchain);                           \
+         else if (ch)                R4D_ARQ_W(wf, rs, 256, r4dchain);                           \
+         else if (thr == 1024)       R4D_ARQ_W(wf, rs, 1024, R4dUnchained);                      \
+         else if (thr == 512)        R4D_ARQ_W(wf, rs, 512, R4dUnchained);                       \
+         else                        R4D_ARQ_W(wf, rs, 256, R4dUnchained); } while (0)
     if (w_f32) { if (res) R4D_ARQ(true, true);  else R4D_ARQ(true, false); }
     else       { if (res) R4D_ARQ(false, true); else R4D_ARQ(false, false); }
 #undef R4D_ARQ

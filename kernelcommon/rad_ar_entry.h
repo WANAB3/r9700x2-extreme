@@ -1178,7 +1178,8 @@ static int ar_setup(const RadArgs* a, ArCall* c, int shard_nb) {
      * blocks so PCIe Gen5 x8 P2P and local BF16 reduce use 32 WGPs instead of 9. */
     if (!shard_nb && in->world == 2 && cfgv.nblocks <= 0 && basis > 0 && basis <= 65536) {
         const int cap2 = 32 < in->max_blocks ? 32 : in->max_blocks;
-        long nb2 = basis / 256;
+        const long nt_eff = (c->nthreads >= 64 && c->nthreads <= 1024) ? (c->nthreads & ~31) : 1024;
+        long nb2 = (basis + nt_eff - 1) / nt_eff;
         if (nb2 < 4) nb2 = 4;
         if (nb2 > cap2) nb2 = cap2;
         if (nb2 > basis) nb2 = basis;

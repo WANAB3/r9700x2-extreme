@@ -116,7 +116,8 @@ if(RAD_HIP_FOUND)
   foreach(sym hipLaunchKernel hipMemcpy2DAsync hipMemcpyAsync hipMemsetAsync hipMemset hipStreamSynchronize
               hipEventRecord hipStreamWaitEvent hipGetLastError hipPeekAtLastError
               __hipRegisterFatBinary __hipRegisterFunction __hipUnregisterFatBinary
-              __hipRegisterVar __hipRegisterManagedVar __hipRegisterSurface __hipRegisterTexture)
+              __hipRegisterVar __hipRegisterManagedVar __hipRegisterSurface __hipRegisterTexture
+              rad_aql_p2p_sdma_rsag_begin rad_aql_p2p_sdma_rsag_end)
     target_link_options(rad_core INTERFACE "LINKER:--export-dynamic-symbol=${sym}")
   endforeach()
 endif()

@@ -1575,6 +1575,40 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     return RAD_OK;
 }
 
+int barrier2(Stream* s, hsa_signal_t dep0, hsa_signal_t dep1, hsa_signal_t done, int acq, int rel,
+             uint64_t* out_idx = nullptr) {
+    s->lock();
+    sync_profiler(s);
+    uint64_t idx = 0;
+    const int rc = reserve(s, &idx);
+    if (rc < 0) { s->unlock(); return rc; }
+    s->prev_chained = false;
+    s->unbarred = 0;
+    s->plain_inflight = false;
+    s->peer_inflight = false;
+    s->chain_frontier = s->chain_issued;
+    s->frontier_open = false;
+    if (out_idx) *out_idx = idx;
+    auto* p = reinterpret_cast<hsa_barrier_and_packet_t*>(
+        static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) + (idx & s->mask));
+    p->reserved0 = 0;
+    p->reserved1 = 0;
+    p->dep_signal[0] = dep0;
+    p->dep_signal[1] = dep1;
+    for (int i = 2; i < 5; ++i) p->dep_signal[i].handle = 0;
+    p->reserved2 = 0;
+    p->completion_signal = done;
+    if (acq == HSA_FENCE_SCOPE_SYSTEM) {
+        s->last_sys_acq = (int64_t)idx;
+        s->epoch = G().dev[(size_t)s->ord].host_epoch.load(std::memory_order_acquire);
+    }
+    publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
+    s->last_barrier_wr = s->wr;
+    s->last_barrier_acq = acq;
+    s->unlock();
+    return RAD_OK;
+}
+
 int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t shm, uint8_t fence) {
     const uint64_t gx = (uint64_t)g.x * b.x, gy = (uint64_t)g.y * b.y, gz = (uint64_t)g.z * b.z;
     if (!gx || !gy || !gz) return RAD_OK;
@@ -5940,6 +5974,228 @@ hipError_t hipGetLastError(void) {
 hipError_t hipPeekAtLastError(void) {
     if (t_ours) return t_err;
     return real().peek ? real().peek() : hipSuccess;
+}
+
+/* ---- Two-rank Hardware SDMA P2P exchange for prefill Reduce-Scatter + All-Gather (0 CUs).
+ *
+ * Uses ROCr's hardware SDMA engine 0 (`hsa_amd_memory_async_copy_on_engine`) coupled directly to
+ * this backend's AQL streams via GPU-only HSA signals and 2-input `hsa_barrier_and_packet_t`
+ * packets, with a dedicated double-buffered fine-grained P2P bounce pair per collective group so
+ * ongoing Lane-0 tiled GEMMs suffer zero CU preemption and `seq_ctrs`/`my_scratch` stay untouched.
+ */
+namespace {
+constexpr size_t   kP2pSdmaRing      = 64;
+constexpr size_t   kP2pSdmaMaxSegs   = 3;
+constexpr size_t   kP2pSdmaSlotBytes = 144ULL << 20;
+
+struct P2pSdmaRingSlot {
+    hsa_signal_t          in[2]{};
+    hsa_signal_t          mid[2][kP2pSdmaMaxSegs - 1]{};
+    hsa_signal_t          done[2]{};
+    hsa_agent_t           agent[2]{};
+    hsa_queue_t*          wait_q[2]{nullptr, nullptr};
+    uint64_t              wait_idx[2]{0, 0};
+    std::atomic<uint64_t> drained[2]{0, 0};
+    std::atomic<uint64_t> armed[2]{0, 0};
+    std::atomic<uint64_t> published{0};
+};
+
+struct P2pSdmaGroup {
+    bool                  signals_ok = false;
+    std::once_flag        sig_once;
+    void*                 buf[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
+    std::atomic<int>      buf_state[2]{0, 0};   /* 0 = uninit, 1 = ok, -1 = failed */
+    uint64_t              call_seq[2]{0, 0};
+    P2pSdmaRingSlot       ring[kP2pSdmaRing];
+};
+
+std::mutex                                         g_p2p_sdma_mu;
+std::unordered_map<uint64_t, std::unique_ptr<P2pSdmaGroup>> g_p2p_sdma_groups;
+
+int p2p_sdma_enabled() {
+    static const int en = []() -> int {
+        const char* e = std::getenv("RADIANCE_P2P_SDMA");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    return en;
+}
+
+P2pSdmaGroup* p2p_sdma_get_group(uint64_t key) {
+    P2pSdmaGroup* g = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_p2p_sdma_mu);
+        auto& up = g_p2p_sdma_groups[key];
+        if (!up) up = std::make_unique<P2pSdmaGroup>();
+        g = up.get();
+    }
+    std::call_once(g->sig_once, [g]() {
+        bool ok = true;
+        for (size_t i = 0; i < kP2pSdmaRing && ok; ++i) {
+            P2pSdmaRingSlot& sl = g->ring[i];
+            for (int r = 0; r < 2 && ok; ++r) {
+                if (hsa_amd_signal_create(0, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &sl.in[r]) !=
+                        HSA_STATUS_SUCCESS ||
+                    hsa_amd_signal_create(0, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &sl.done[r]) !=
+                        HSA_STATUS_SUCCESS) {
+                    ok = false;
+                    break;
+                }
+                for (size_t m = 0; m < kP2pSdmaMaxSegs - 1; ++m) {
+                    if (hsa_amd_signal_create(0, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY,
+                                              &sl.mid[r][m]) != HSA_STATUS_SUCCESS) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        g->signals_ok = ok;
+    });
+    return g->signals_ok ? g : nullptr;
+}
+
+bool p2p_sdma_ensure_rank_buf(P2pSdmaGroup* g, int rank, Stream* s) {
+    int st = g->buf_state[rank].load(std::memory_order_acquire);
+    if (st == 1) return true;
+    if (st == -1) return false;
+    if (!rad::card_has_room(s->ord, (int64_t)(2 * kP2pSdmaSlotBytes), "p2p sdma bounce")) {
+        g->buf_state[rank].store(-1, std::memory_order_release);
+        return false;
+    }
+    void* b0 = nullptr;
+    void* b1 = nullptr;
+    if (hipExtMallocWithFlags(&b0, kP2pSdmaSlotBytes, hipDeviceMallocFinegrained) != hipSuccess ||
+        hipExtMallocWithFlags(&b1, kP2pSdmaSlotBytes, hipDeviceMallocFinegrained) != hipSuccess) {
+        if (b0) (void)hipFree(b0);
+        if (b1) (void)hipFree(b1);
+        g->buf_state[rank].store(-1, std::memory_order_release);
+        return false;
+    }
+    g->buf[rank][0] = b0;
+    g->buf[rank][1] = b1;
+    g->buf_state[rank].store(1, std::memory_order_release);
+    return true;
+}
+
+int p2p_sdma_run_shot(P2pSdmaGroup* g, int rank, Stream* s, uint64_t shot_seq,
+                      size_t dst_off, const void* const* srcs, const size_t* seg_bytes,
+                      int n_segs, int buf_p) {
+    if (n_segs < 1 || (size_t)n_segs > kP2pSdmaMaxSegs) return RAD_E_INVAL;
+    const int peer = 1 - rank;
+    P2pSdmaRingSlot& sl = g->ring[shot_seq & (kP2pSdmaRing - 1)];
+
+    /* Wait until the previous lap (64 shots = 32 layers earlier) has drained from both queues,
+     * and rendezvous before re-arming signals to 1 so neither rank sees the peer's new 1 as old. */
+    if (shot_seq >= kP2pSdmaRing) {
+        const uint64_t prev_tag = (shot_seq / kP2pSdmaRing) * 2ULL;
+        while (sl.published.load(std::memory_order_acquire) < prev_tag) _mm_pause();
+        for (int r = 0; r < 2; ++r) {
+            while (hsa_signal_load_scacquire(sl.done[r]) != 0) _mm_pause();
+            if (sl.wait_q[r]) {
+                while (hsa_queue_load_read_index_scacquire(sl.wait_q[r]) <= sl.wait_idx[r])
+                    _mm_pause();
+            }
+        }
+        sl.drained[rank].store(shot_seq + 1, std::memory_order_release);
+        while (sl.drained[peer].load(std::memory_order_acquire) != shot_seq + 1) {
+            if (G().faulted.load(std::memory_order_acquire)) return RAD_E_DEVICE;
+            _mm_pause();
+        }
+    }
+
+    hsa_signal_store_screlease(sl.in[rank], 1);
+    for (int m = 0; m < n_segs - 1; ++m) hsa_signal_store_screlease(sl.mid[rank][m], 1);
+    hsa_signal_store_screlease(sl.done[rank], 1);
+    sl.agent[rank] = s->agent;
+    sl.armed[rank].store(shot_seq + 1, std::memory_order_release);
+
+    /* Rendezvous before enqueueing barrier2 so done[peer] is guaranteed armed to 1 and peer buf is ready. */
+    while (sl.armed[peer].load(std::memory_order_acquire) != shot_seq + 1) {
+        if (G().faulted.load(std::memory_order_acquire)) return RAD_E_DEVICE;
+        _mm_pause();
+    }
+    if (g->buf_state[rank].load(std::memory_order_acquire) != 1 ||
+        g->buf_state[peer].load(std::memory_order_acquire) != 1) {
+        sl.published.fetch_add(1, std::memory_order_acq_rel);
+        return RAD_E_UNSUPPORTED;
+    }
+
+    if (const int rc = barrier(s, hsa_signal_t{0}, sl.in[rank], HSA_FENCE_SCOPE_NONE,
+                               HSA_FENCE_SCOPE_SYSTEM);
+        rc < 0) {
+        hsa_signal_store_screlease(sl.in[rank], 0);
+        for (int m = 0; m < n_segs - 1; ++m) hsa_signal_store_screlease(sl.mid[rank][m], 0);
+        hsa_signal_store_screlease(sl.done[rank], 0);
+        return rc;
+    }
+
+    char* peer_dst = static_cast<char*>(g->buf[peer][buf_p]) + dst_off;
+    size_t cur_off = 0;
+    for (int i = 0; i < n_segs; ++i) {
+        hsa_signal_t dep = (i == 0) ? sl.in[rank] : sl.mid[rank][i - 1];
+        hsa_signal_t sig = (i + 1 == n_segs) ? sl.done[rank] : sl.mid[rank][i];
+        const hsa_status_t st = hsa_amd_memory_async_copy_on_engine(
+            peer_dst + cur_off, sl.agent[peer], srcs[i], s->agent, seg_bytes[i],
+            1, &dep, sig, HSA_AMD_SDMA_ENGINE_0, false);
+        if (st != HSA_STATUS_SUCCESS) {
+            for (int m = i; m < n_segs - 1; ++m) hsa_signal_store_screlease(sl.mid[rank][m], 0);
+            hsa_signal_store_screlease(sl.done[rank], 0);
+            return RAD_E_DEVICE;
+        }
+        cur_off += seg_bytes[i];
+    }
+
+    sl.wait_q[rank] = s->q;
+    const int brc = barrier2(s, sl.done[rank], sl.done[peer], hsa_signal_t{0},
+                             HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_NONE, &sl.wait_idx[rank]);
+    sl.published.fetch_add(1, std::memory_order_acq_rel);
+    return brc;
+}
+}  // namespace
+
+__attribute__((visibility("default"))) int rad_aql_p2p_sdma_rsag_begin(uint64_t pair_key, int rank, RadStream rs,
+                                const void* x_peer_src, size_t s1_bytes, size_t s2_total_bytes,
+                                const void** out_my_s1_dst) {
+    if (!p2p_sdma_enabled() || !pair_key || (rank != 0 && rank != 1) || !x_peer_src ||
+        !out_my_s1_dst || s1_bytes == 0 || s2_total_bytes == 0)
+        return RAD_E_UNSUPPORTED;
+    Stream* s = ours(rs);
+    if (!s || capturing() || G().dev.size() < 2) return RAD_E_UNSUPPORTED;
+    const size_t s2_off = (s1_bytes + 255u) & ~(size_t)255u;
+    if (s2_off + s2_total_bytes > kP2pSdmaSlotBytes) return RAD_E_UNSUPPORTED;
+
+    P2pSdmaGroup* g = p2p_sdma_get_group(pair_key);
+    if (!g) return RAD_E_UNSUPPORTED;
+    (void)p2p_sdma_ensure_rank_buf(g, rank, s);
+
+    const uint64_t cseq = g->call_seq[rank];
+    const int buf_p = (int)(cseq & 1ULL);
+    const void* segs[1] = { x_peer_src };
+    const size_t lens[1] = { s1_bytes };
+    const int rc = p2p_sdma_run_shot(g, rank, s, 2ULL * cseq, 0, segs, lens, 1, buf_p);
+    if (rc != RAD_OK) return rc;
+    g->call_seq[rank] = cseq + 1;
+    *out_my_s1_dst = g->buf[rank][buf_p];
+    return RAD_OK;
+}
+
+__attribute__((visibility("default"))) int rad_aql_p2p_sdma_rsag_end(uint64_t pair_key, int rank, RadStream rs,
+                              size_t s1_bytes, const void* const* s2_srcs,
+                              const size_t* s2_bytes, int n_segs,
+                              const void** out_my_s2_dst) {
+    Stream* s = ours(rs);
+    if (!s || (rank != 0 && rank != 1) || !s2_srcs || !s2_bytes || !out_my_s2_dst)
+        return RAD_E_INVAL;
+    P2pSdmaGroup* g = p2p_sdma_get_group(pair_key);
+    if (!g || g->call_seq[rank] == 0) return RAD_E_STATE;
+    const uint64_t cseq = g->call_seq[rank] - 1;
+    const int buf_p = (int)(cseq & 1ULL);
+    const size_t s2_off = (s1_bytes + 255u) & ~(size_t)255u;
+    const int rc = p2p_sdma_run_shot(g, rank, s, 2ULL * cseq + 1ULL, s2_off,
+                                     s2_srcs, s2_bytes, n_segs, buf_p);
+    if (rc != RAD_OK) return rc;
+    *out_my_s2_dst = static_cast<const char*>(g->buf[rank][buf_p]) + s2_off;
+    return RAD_OK;
 }
 
 }  // extern "C"
