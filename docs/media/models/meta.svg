@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-label="Meta Muse Glimmer">
+  <defs>
+    <linearGradient id="g-meta" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="6" fill="url(#g-meta)"/>
+  <path d="M5.2 14.8 C5.2 10.6 7.5 7.8 9.6 7.8 C11.1 7.8 12.0 9.4 12.0 11.2 C12.0 9.4 12.9 7.8 14.4 7.8 C16.5 7.8 18.8 10.6 18.8 14.8 C18.8 16.4 17.8 17.3 16.6 17.3 C15.2 17.3 14.2 15.8 12.0 12.4 C9.8 15.8 8.8 17.3 7.4 17.3 C6.2 17.3 5.2 16.4 5.2 14.8 Z" fill="none" stroke="#FFFFFF" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-label="DeepSeek">
+  <defs>
+    <linearGradient id="g-ds" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="6" fill="url(#g-ds)"/>
+  <path d="M5 13.5 C7.5 9.5 11 7.5 15.5 8.2 C17.5 8.5 18.8 9.8 19.2 11.4 C17.4 10.8 16 11.3 15.2 12.6 C14.3 14.2 12.4 16.4 8.5 16.4 C6.8 16.4 5.6 15.2 5 13.5 Z" fill="#FFFFFF"/>
+  <circle cx="14.6" cy="10.4" r="1.1" fill="#1D4ED8"/>
+</svg>

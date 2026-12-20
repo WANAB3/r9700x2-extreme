@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-label="Qwen">
+  <defs>
+    <linearGradient id="g-qwen" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="6" fill="url(#g-qwen)"/>
+  <path d="M12 4.5 L14.1 9.9 L19.5 12 L14.1 14.1 L12 19.5 L9.9 14.1 L4.5 12 L9.9 9.9 Z" fill="#FFFFFF"/>
+  <circle cx="12" cy="12" r="2.1" fill="#6366F1"/>
+</svg>

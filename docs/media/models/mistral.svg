@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-label="Mistral">
+  <defs>
+    <linearGradient id="g-mistral" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="55%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="6" fill="url(#g-mistral)"/>
+  <rect x="5" y="6" width="3" height="12" rx="0.8" fill="#FFFFFF"/>
+  <rect x="16" y="6" width="3" height="12" rx="0.8" fill="#FFFFFF"/>
+  <rect x="8.5" y="8.5" width="3" height="3" rx="0.6" fill="#FFFFFF"/>
+  <rect x="12.5" y="8.5" width="3" height="3" rx="0.6" fill="#FFFFFF"/>
+  <rect x="10.5" y="11.5" width="3" height="3" rx="0.6" fill="#FFFFFF"/>
+</svg>
