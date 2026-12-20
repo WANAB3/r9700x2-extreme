@@ -1199,6 +1199,36 @@ static const RadConstraint cAttnTreeDecodeGqH128G16Bf16[] = {
     C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
+static const RadConstraint cAttnPrefillH128G16Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH128G16Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeGqH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnTreeDecodeH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnTreeDecodeGqH128G16Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
 static const RadConstraint cAttnTreeDecodeH128Gqa16wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
@@ -4396,6 +4426,48 @@ ROW_DEV("attn_tree_decode_ghq_h128_gqa16_bf16kv", "attn_paged_tree_gate_had_quan
     "attn_tree_decode_h128_gqa16_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows",
     "bf16 query and kv cache, i32 parents, bf16 gated out, int8 rotated codes + f32 scales",
     R4D_PRIO_ATTN_DECODE, cAttnTreeDecodeGqH128G16Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_tree_decode_ghq_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_bs4_i8", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 16 queries per kv head, paged block 4, varlen",
+    D_2,
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16Bs4I8, r4d_rad_attn_prefill_h128_gqa16_bs4_i8, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_bs4_bf16kv", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 16 queries per kv head, paged block 4, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16Bs4Bf16, r4d_rad_attn_prefill_h128_gqa16_bs4_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_h128_gqa16_bs4_i8", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 16 queries per kv head, paged block 4, q_len*gqa <= 256, no window",
+    D_1,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bs4I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bs4_i8, r4d_rad_attn_decode_h128_gqa16_bs4_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h128_gqa16_bs4_bf16kv", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 16 queries per kv head, paged block 4, q_len*gqa <= 256, no window",
+    D_7,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bs4Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bs4_bf16, r4d_rad_attn_decode_h128_gqa16_bs4_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_ghq_h128_gqa16_bs4_bf16kv", "attn_paged_gate_had_quant", "attn",
+    D_13,
+    "attn_decode_h128_gqa16_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128",
+    "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeGqH128G16Bs4Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_ghq_h128_gqa16_bs4_bf16, r4d_rad_attn_decode_h128_gqa16_bs4_scratch, nullptr, nullptr, nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant),
+
+ROW_DEV("attn_tree_decode_h128_gqa16_bs4_bf16kv", "attn_paged_tree", "attn",
+    "paged causal tree-verify decode attention (bf16 kv cache, 4-token QSA blocks)",
+    "head_dim 128, 16 queries per kv head, paged block 4, q_len <= 16, no window",
+    "bf16 query and kv cache, i32 parents, bf16 out, f16 partials",
+    R4D_PRIO_ATTN_DECODE, cAttnTreeDecodeH128G16Bs4Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_tree_decode_h128_gqa16_bs4_bf16, r4d_rad_attn_decode_h128_gqa16_bs4_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_tree_decode_ghq_h128_gqa16_bs4_bf16kv", "attn_paged_tree_gate_had_quant", "attn",
+    "paged causal tree-verify decode attention with output gate and rotated int8 quantiser in the merge (4-token QSA blocks)",
+    "attn_tree_decode_h128_gqa16_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows",
+    "bf16 query and kv cache, i32 parents, bf16 gated out, int8 rotated codes + f32 scales",
+    R4D_PRIO_ATTN_DECODE, cAttnTreeDecodeGqH128G16Bs4Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_tree_decode_ghq_h128_gqa16_bs4_bf16, r4d_rad_attn_decode_h128_gqa16_bs4_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("attn_vit_h72_bf16", "attn_dense", "attn",
     "dense non-causal vision-encoder attention, varlen over images / windows",

@@ -60,6 +60,9 @@ const RadQuantOption kGptqOptions[] = {
       "0: this trellis rule's GPTQ stays on the host loop, not on --gpus (split work)" },
     LQ_CALIB_OPTION("every value is rounded to nearest"),
     { "damp", RAD_P_F64, "0.01", "the Hessian's damping, a fraction of its mean diagonal" },
+    { "ridge", RAD_P_F64, "0.0",
+      "Ledoit-Wolf shrinkage of off-diagonal Hessian entries toward diag(H) in [0, 1]: "
+      "(1-ridge)*H + ridge*diag(H) + damp*mean(diag)*I" },
     { "act_order", RAD_P_INT, "0",
       "1: quantise the columns by descending input energy, stored in that order with the "
       "permutation as the encoding's transform (a kernel permutes its activation to match)" },
@@ -162,6 +165,9 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
 
     const char* dir = rad_param_gets(o, n_o, "calib", nullptr);
     const double damp = rad_param_getf(o, n_o, "damp", 0.01);
+    const double ridge = rad_param_getf(o, n_o, "ridge", 0.0);
+    if (!(ridge >= 0.0 && ridge <= 1.0))
+        return refuse(w, "ridge= must be in [0, 1]");
     const bool act = rad_param_geti(o, n_o, "act_order", 0) != 0;
     /* A trellis's columns are independent codes, so GPTQ may take them in any order while they
      * stay stored in column order: the order is the quantiser's alone. */
@@ -181,7 +187,7 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
         }
     };
     Gram uf;
-    if (tord) uf = gptq_factor_ordered(dir, w->name, K, g.fwht, damp, &perm);
+    if (tord) uf = gptq_factor_ordered(dir, w->name, K, g.fwht, damp, &perm, ridge);
     else if (act) perm = gptq_act_order(dir, w->name, K, g.fwht);
     if (act || tord) {
         /* A weight with no recording has no order to take: its columns stay in their own. */
@@ -209,7 +215,7 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
         return refuse(w, "tcq_order=1 runs the columns out of order, so it takes one static scale a "
                          "row (block=1x*, no dyn, scale2 or row blocks)");
 
-    if (!tord) uf = gptq_factor(dir, w->name, K, g.fwht, damp, act ? perm.data() : nullptr);
+    if (!tord) uf = gptq_factor(dir, w->name, K, g.fwht, damp, act ? perm.data() : nullptr, ridge);
     const float* u = uf ? uf->data() : nullptr;
 
     std::vector<int32_t> codes((size_t)(N * K));
@@ -240,12 +246,12 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
     }
     if (!x0.empty() && rescale) {
         const Gram h = calib_gram(dir, w->name, K, g.fwht, "gptq rescale");
-        if (h) gptq_rescale_rows(x0.data(), src, sc, N, K, h->data());
+        if (h) gptq_rescale_rows(x0.data(), src, sc, N, K, h->data(), ridge);
     }
     if (planes) grid_store_scales(g, sc, p);
     if (!x0.empty() && cd > 0) {
         const Gram h = calib_gram(dir, w->name, K, g.fwht, "gptq cd");
-        if (h) gptq_refine(g, x0.data(), src, codes.data(), sc, N, K, h->data(), damp, cd);
+        if (h) gptq_refine(g, x0.data(), src, codes.data(), sc, N, K, h->data(), damp, cd, ridge);
     }
     if (!planes) return RAD_OK;
     const int64_t V = g.vq.empty() ? 1 : g.vdim;            /* one code a vector */

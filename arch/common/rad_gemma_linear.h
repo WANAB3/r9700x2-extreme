@@ -83,17 +83,28 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
     RadEncoding enc{};
     const bool known = weight_enc(b, wn, &enc);
     /* A builder with no model behind it (a test, a synthetic tool) answers RAD_E_NOTFOUND, and
-     * the weight is read as plain bf16. */
-    const bool plain = !known || (rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
+     * the weight is read as plain bf16. bf16x12 packs bf16 losslessly in 12.25 bits/weight and
+     * runs gemm_nt with dtype="bf16x12" (byte-identical to bf16). */
+    const bool x12 = known && rad_enc_is(&enc, "bf16x12") && enc.n_planes > 0;
+    const bool plain = !known || x12 || (rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
                                   enc.plane[0].dtype == RAD_BF16);
     int64_t parts[RAD_MAX_ROW_PARTS] = {0};
     int np = 0;
     for (int64_t p : row_parts) if (np < RAD_MAX_ROW_PARTS) parts[np++] = p;
 
     if (plain) {
-        w = decl_w(b, wn, RAD_BF16, { N, K }, RAD_ACCESS_PER_TOKEN, shard, grp, 0, row_parts);
+        w = decl_w(b, wn, x12 ? enc.plane[0].dtype : (uint32_t)RAD_BF16, { N, K },
+                   RAD_ACCESS_PER_TOKEN, shard, grp, 0, row_parts);
         if (!w) return RAD_E_INVAL;
-        op = decl_gemm_nt(b, g, N, K, w, a, y);
+        if (x12) {
+            op = rw(b, RAD_OP(b, "gemm_nt",
+                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", N), RAD_INT("K", K),
+                                  RAD_STR("dtype", "bf16x12")),
+                       RAD_WEIGHTS(w)),
+                    { a }, { y });
+        } else {
+            op = decl_gemm_nt(b, g, N, K, w, a, y);
+        }
         return op ? RAD_OK : RAD_E_INVAL;
     }
 
