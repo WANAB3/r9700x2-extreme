@@ -18779,10 +18779,10 @@ static void iqr_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int B, i
     if (tbl) {
         static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7, RAD_U8 };
         rad_enc_clear(&p.enc);
-        rad_enc_copy_str(p.enc.scheme, "table");
+        rad_enc_copy_str(p.enc.scheme, "affine");
         rad_enc_add_plane(&p.enc, "codes", kU[B], 1, 1);
         rad_enc_add_plane(&p.enc, "scale", RAD_BF16, 1, 128);
-        rad_enc_add_table(&p.enc, "table", RAD_I8, (int64_t)1 << B, 1);
+        rad_enc_add_table(&p.enc, "table", RAD_I8, 1, (int64_t)1 << B);
         rad_enc_copy_str(p.enc.transform, "fwht128");
         p.size(N, K);
         for (auto& v : p.data[(size_t)p.find("codes")]) v = (uint8_t)rnd();
@@ -32131,6 +32131,206 @@ static void ar_jq_worker(ArJq* t) {
     for (void* p : { x, r, w, q, s, y }) if (p) st_free(p);
 }
 
+struct ArDf2Step {
+    int64_t T, bsz;
+    bool with_q;
+    int drain;
+    std::vector<uint16_t> src[2], delta, base, x_in, w_bf16;
+    std::vector<uint16_t> x_out[2], y_out[2];
+    std::vector<uint8_t>  q_out[2];
+    std::vector<float>    s_out[2];
+};
+
+struct ArDf2Worker {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0;
+    int64_t H = 6656, taps = 2, cgrp = 16;
+    std::vector<ArDf2Step>* steps = nullptr;
+    void* inst = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+};
+
+static void ar_df2_worker(ArDf2Worker* w) {
+    if (st_set_device(w->dev) != hipSuccess) { w->rc_init = RAD_E_DEVICE; return; }
+    const int64_t H = w->H, NG = H / w->cgrp, maxT = 64;
+    std::vector<RadParam> pi = {
+        PI("world_size", 2), PI("T", maxT), PI("hidden_size", H), PI("taps", w->taps),
+        PI("group_size", w->cgrp), PI("NG", NG), PI("block_size", 8),
+        PF("eps", 1e-6), PS("dtype", "bf16"), PF("wadd", 1.0), PI("q_group", 128), PI("wire", 0)
+    };
+    w->rc_init = w->row->init(pi.data(), (int)pi.size(), w->rank, 2, &w->inst);
+    if (w->rc_init != RAD_OK) return;
+
+    void *d_src = nullptr, *d_del = nullptr, *d_bas = nullptr, *d_x = nullptr, *d_w = nullptr;
+    void *d_y = nullptr, *d_q = nullptr, *d_s = nullptr;
+    if (hipMalloc(&d_src, (size_t)(maxT * H * 2)) != hipSuccess ||
+        hipMalloc(&d_del, (size_t)(maxT * w->taps * NG * 2)) != hipSuccess ||
+        hipMalloc(&d_bas, (size_t)(w->taps * H * 2)) != hipSuccess ||
+        hipMalloc(&d_x,   (size_t)(maxT * H * 2)) != hipSuccess ||
+        hipMalloc(&d_w,   (size_t)(H * 2)) != hipSuccess ||
+        hipMalloc(&d_y,   (size_t)(maxT * H * 2)) != hipSuccess ||
+        hipMalloc(&d_q,   (size_t)(maxT * H)) != hipSuccess ||
+        hipMalloc(&d_s,   (size_t)(maxT * (H / 128) * 4)) != hipSuccess) {
+        w->rc_launch = RAD_E_NOMEM;
+    } else {
+        for (ArDf2Step& s : *w->steps) {
+            const int64_t T_cur = s.T, nkb = H / 128;
+            st_memcpy(d_src, s.src[w->rank].data(), (size_t)(T_cur * H * 2), hipMemcpyHostToDevice);
+            st_memcpy(d_del, s.delta.data(), (size_t)(T_cur * w->taps * NG * 2), hipMemcpyHostToDevice);
+            st_memcpy(d_bas, s.base.data(), (size_t)(w->taps * H * 2), hipMemcpyHostToDevice);
+            st_memcpy(d_x,   s.x_in.data(), (size_t)(T_cur * H * 2), hipMemcpyHostToDevice);
+            st_memcpy(d_w,   s.w_bf16.data(), (size_t)(H * 2), hipMemcpyHostToDevice);
+            std::vector<RadTensor> ts = {
+                T(d_src, RAD_BF16, { T_cur, H }),
+                T(d_del, RAD_BF16, { T_cur, w->taps * NG }),
+                T(d_bas, RAD_BF16, { w->taps, H }),
+                T(d_x,   RAD_BF16, { T_cur, H }),
+                T(d_w,   RAD_BF16, { H }),
+                T(d_y,   RAD_BF16, { T_cur, H }),
+                T(d_q,   RAD_I8,   { T_cur, H }),
+                T(d_s,   RAD_F32,  { T_cur, nkb }),
+            };
+            if (!s.with_q) { absent(ts[6]); absent(ts[7]); }
+            std::vector<RadParam> pl = {
+                PI("world_size", 2), PI("T", T_cur), PI("hidden_size", H), PI("taps", w->taps),
+                PI("group_size", w->cgrp), PI("NG", NG), PI("block_size", s.bsz),
+                PF("eps", 1e-6), PS("dtype", "bf16"), PF("wadd", 1.0), PI("q_group", 128),
+                PI("wire", 0), PI("drain", s.drain)
+            };
+            RadArgs a{};
+            a.t = ts.data(); a.n_t = (int)ts.size();
+            a.p = pl.data(); a.n_p = (int)pl.size();
+            a.instance = w->inst; a.rank = w->rank; a.world_size = 2;
+            const int rc = w->row->launch(&a, nullptr);
+            st_stream_sync(nullptr);
+            if (rc != RAD_OK) { w->rc_launch = rc; break; }
+            s.x_out[w->rank].resize((size_t)(T_cur * H));
+            s.y_out[w->rank].resize((size_t)(T_cur * H));
+            st_memcpy(s.x_out[w->rank].data(), d_x, (size_t)(T_cur * H * 2), hipMemcpyDeviceToHost);
+            st_memcpy(s.y_out[w->rank].data(), d_y, (size_t)(T_cur * H * 2), hipMemcpyDeviceToHost);
+            if (s.with_q) {
+                s.q_out[w->rank].resize((size_t)(T_cur * H));
+                s.s_out[w->rank].resize((size_t)(T_cur * nkb));
+                st_memcpy(s.q_out[w->rank].data(), d_q, (size_t)(T_cur * H), hipMemcpyDeviceToHost);
+                st_memcpy(s.s_out[w->rank].data(), d_s, (size_t)(T_cur * nkb * 4), hipMemcpyDeviceToHost);
+            }
+        }
+    }
+    for (void* p : { d_src, d_del, d_bas, d_x, d_w, d_y, d_q, d_s }) if (p) st_free(p);
+    if (w->row->fini && w->inst) w->row->fini(w->inst);
+}
+
+static void ar_dflash_conv_case(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    const RadKernelInfo* ref = find(pl, "dflash_conv_add_rmsnorm_bf16");
+    if (!row || !ref) { ok(name, false, "row absent"); return; }
+    if (devs.size() < 2) { skip(name, "needs 2 gfx1201 cards"); return; }
+    const size_t nl = std::strlen(name);
+    const bool host = nl > 5 && std::strcmp(name + nl - 5, "_host") == 0;
+    if (!host && !ar_peer_path_ok(devs, 2)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
+    const int64_t H = 6656, taps = 2, cgrp = 16, NG = H / cgrp, nkb = H / 128;
+    const struct { int64_t T, bsz; bool q; int drain; } seq[] = {
+        { 8,  8,  true,  3 }, { 16, 16, true,  3 }, { 32, 16, false, 3 },
+        { 8,  8,  true,  4 }, { 16, 16, true,  4 }, { 24, 8,  true,  4 },
+        { 48, 16, true,  4 }, { 64, 16, false, 4 }, { 16, 16, true,  3 },
+    };
+    std::vector<ArDf2Step> steps;
+    for (size_t idx = 0; idx < sizeof(seq) / sizeof(seq[0]); ++idx) {
+        ArDf2Step s{};
+        s.T = seq[idx].T; s.bsz = seq[idx].bsz; s.with_q = seq[idx].q;
+        s.drain = host ? 3 : seq[idx].drain;
+        for (int r = 0; r < 2; ++r) {
+            s.src[r].resize((size_t)(s.T * H));
+            for (size_t i = 0; i < s.src[r].size(); ++i)
+                s.src[r][i] = h_to_bf16(0.031f * (float)((i * 17 + r * 23 + idx * 11) % 67) - 1.0f);
+        }
+        s.delta.resize((size_t)(s.T * taps * NG));
+        for (size_t i = 0; i < s.delta.size(); ++i)
+            s.delta[i] = h_to_bf16(0.015f * (float)((i * 13 + idx * 7) % 53) - 0.4f);
+        s.base.resize((size_t)(taps * H));
+        for (size_t i = 0; i < s.base.size(); ++i)
+            s.base[i] = h_to_bf16(0.012f * (float)((i * 19 + idx * 5) % 59) - 0.35f);
+        s.x_in.resize((size_t)(s.T * H));
+        for (size_t i = 0; i < s.x_in.size(); ++i)
+            s.x_in[i] = h_to_bf16(0.021f * (float)((i * 29 + idx * 3) % 61) - 0.6f);
+        s.w_bf16.resize((size_t)H);
+        for (size_t i = 0; i < (size_t)H; ++i)
+            s.w_bf16[i] = h_to_bf16(0.005f * (float)((i * 31) % 47) - 0.1f);
+        steps.push_back(std::move(s));
+    }
+
+    ArDf2Worker wk[2];
+    wk[0] = { row, 0, devs[0], H, taps, cgrp, &steps };
+    wk[1] = { row, 1, devs[1], H, taps, cgrp, &steps };
+    std::thread t0(ar_df2_worker, &wk[0]), t1(ar_df2_worker, &wk[1]);
+    t0.join(); t1.join();
+    st_set_device(devs[0]);
+    const bool ok_run = wk[0].rc_init == RAD_OK && wk[1].rc_init == RAD_OK &&
+                        wk[0].rc_launch == RAD_OK && wk[1].rc_launch == RAD_OK;
+    ok((std::string(name) + " back-to-back varying T=8..64 (normal + 20us late-push drain=4) init & launch").c_str(),
+       ok_run, "rc=" + std::to_string(wk[0].rc_init) + "/" + std::to_string(wk[0].rc_launch) + "," +
+                       std::to_string(wk[1].rc_init) + "/" + std::to_string(wk[1].rc_launch));
+    if (!ok_run) return;
+
+    size_t bad = 0;
+    for (const ArDf2Step& s : steps) {
+        std::vector<uint16_t> ssum((size_t)(s.T * H));
+        for (size_t i = 0; i < ssum.size(); ++i)
+            ssum[i] = h_to_bf16(h_bf16(s.src[0][i]) + h_bf16(s.src[1][i]));
+        void* d_src = dalloc(ssum.size() * 2);
+        void* d_del = dalloc(s.delta.size() * 2);
+        void* d_bas = dalloc(s.base.size() * 2);
+        void* d_x   = dalloc(s.x_in.size() * 2);
+        void* d_w   = dalloc(s.w_bf16.size() * 2);
+        void* d_y   = dalloc(ssum.size() * 2);
+        void* d_q   = dalloc((size_t)(s.T * H));
+        void* d_s   = dalloc((size_t)(s.T * nkb * 4));
+        st_memcpy(d_src, ssum.data(), ssum.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_del, s.delta.data(), s.delta.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_bas, s.base.data(), s.base.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_x,   s.x_in.data(), s.x_in.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_w,   s.w_bf16.data(), s.w_bf16.size() * 2, hipMemcpyHostToDevice);
+        std::vector<RadTensor> ts = {
+            T(d_src, RAD_BF16, { s.T, H }), T(d_del, RAD_BF16, { s.T, taps * NG }),
+            T(d_bas, RAD_BF16, { taps, H }), T(d_x, RAD_BF16, { s.T, H }),
+            T(d_w, RAD_BF16, { H }), T(d_y, RAD_BF16, { s.T, H }),
+        };
+        std::vector<RadParam> pr = {
+            PI("T", s.T), PI("hidden_size", H), PI("taps", taps), PI("group_size", cgrp),
+            PI("NG", NG), PI("block_size", s.bsz), PF("eps", 1e-6), PS("dtype", "bf16"),
+            PF("wadd", 1.0)
+        };
+        if (s.with_q) {
+            ts.push_back(T(d_q, RAD_I8, { s.T, H }));
+            ts.push_back(T(d_s, RAD_F32, { s.T, nkb }));
+            pr.push_back(PI("q_group", 128));
+        }
+        const int rc = launch_row(ref, ts, pr);
+        if (rc != RAD_OK) { ++bad; continue; }
+        std::vector<uint16_t> wx(ssum.size()), wy(ssum.size());
+        st_memcpy(wx.data(), d_x, wx.size() * 2, hipMemcpyDeviceToHost);
+        st_memcpy(wy.data(), d_y, wy.size() * 2, hipMemcpyDeviceToHost);
+        for (int r = 0; r < 2; ++r) {
+            if (s.x_out[r] != wx || s.y_out[r] != wy) ++bad;
+        }
+        if (s.with_q) {
+            std::vector<uint8_t> wq((size_t)(s.T * H));
+            std::vector<float> ws((size_t)(s.T * nkb));
+            st_memcpy(wq.data(), d_q, wq.size(), hipMemcpyDeviceToHost);
+            st_memcpy(ws.data(), d_s, ws.size() * 4, hipMemcpyDeviceToHost);
+            for (int r = 0; r < 2; ++r) {
+                if (s.q_out[r] != wq || std::memcmp(s.s_out[r].data(), ws.data(), ws.size() * 4) != 0)
+                    ++bad;
+            }
+        }
+    }
+    ok((std::string(name) + " byte-identical across all 9 varying-T & late-push launches on both ranks").c_str(),
+       bad == 0, "bad=" + std::to_string(bad));
+}
+
 static void ar_junction_quant_case(const Plugin& pl, const std::vector<int>& devs, const char* name) {
     const bool fp8 = std::strstr(name, "_fp8") != nullptr;
     const bool iq8r = std::strstr(name, "_iq8r") != nullptr;
@@ -41029,6 +41229,13 @@ static void device_phase(const Plugin& pl) {
     }
     /* And its bf16 form (ar_rmsnorm), whose norm half is the same device function unquantised. */
     skip_pair("ar_rmsnorm_bf16", "two-rank fusion: needs a peer rank");
+    for (const std::string& n : { std::string("ar_dflash_conv_add_rmsnorm_bf16"),
+                                  std::string("ar_dflash_conv_add_rmsnorm_bf16_host") }) {
+        if (!sel(n.c_str())) continue;
+        if (!g_case) std::printf("\ncross-rank, fused with DFlash2 conv + add_rmsnorm\n");
+        std::printf("  %s\n", n.c_str());
+        ar_dflash_conv_case(pl, devs, n.c_str());
+    }
 
     dfree_all();
 }

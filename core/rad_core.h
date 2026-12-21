@@ -1421,7 +1421,7 @@ struct Config {
      * `draft_suffix_min_score`) in place of the head's draft. Lossless: the proposal's rows are never
      * coupled. Off by default: every step is the head's. */
     bool        draft_suffix = false;
-    int         draft_suffix_min_match = 6;
+    int         draft_suffix_min_match = 4;
     int         draft_suffix_max = 7;
     float       draft_suffix_min_score = 0.3f;
     /* The head's own rounds when --draft-suffix raised `n_spec` (the verify window) past them; 0 =

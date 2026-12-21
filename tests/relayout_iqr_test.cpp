@@ -177,9 +177,25 @@ std::vector<uint8_t> reference(W& w, const Case& c, int64_t N, int64_t K, int64_
     const int ic = w.find("codes");
     const int64_t nkb = K / 128, rbc = w.row_bytes(ic);
     const int64_t ub = unit_bytes(f) * 8, lb = lane_bits(f);
+    const bool direct_lut4 = (c.kind == kTable && c.B == 4 && c.V == 1 && c.L == 0 && f.scale == kBf16 && f.lrb == 0);
     const int per = c.kind == kGrid ? 4 / c.V : 4;
     for (int64_t rt = 0; rt < N / 16; ++rt)
-        for (int64_t kb = 0; kb < nkb; ++kb)
+        for (int64_t kb = 0; kb < nkb; ++kb) {
+            if (direct_lut4) {
+                for (int h = 0; h < 2; ++h)
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int64_t row = rt * 16 + (lane & 15);
+                        const int64_t k_lane = kb * 128 + h * 64 + (lane >> 4) * 8;
+                        const int64_t base_bit = (((rt * nkb + kb) * 2 + h) * 32 + lane) * 128;
+                        for (int t_i = 0; t_i < 4; ++t_i)
+                            for (int b_i = 0; b_i < 4; ++b_i) {
+                                const uint32_t c_lo = rad_load_bits(w.data[(size_t)ic].data() + row * rbc, 4, k_lane + t_i * 16 + b_i);
+                                const uint32_t c_hi = rad_load_bits(w.data[(size_t)ic].data() + row * rbc, 4, k_lane + t_i * 16 + 4 + b_i);
+                                d[(size_t)(base_bit >> 3) + t_i * 4 + b_i] = (uint8_t)(c_lo | (c_hi << 4));
+                            }
+                    }
+                continue;
+            }
             for (int lane = 0; lane < 32; ++lane)
                 for (int r = 0; r < 16; ++r)
                     for (int e = 0; e < per; ++e) {
@@ -192,6 +208,7 @@ std::vector<uint8_t> reference(W& w, const Case& c, int64_t N, int64_t K, int64_
                         for (int b = 0; b < c.B; ++b)
                             if (code >> b & 1u) d[(size_t)((bit + b) >> 3)] |= (uint8_t)(1u << ((bit + b) & 7));
                     }
+        }
     uint8_t* aux = d.data() + aux_off(f, N, K);
     const int ia = w.find(aux_role(c) ? aux_role(c) : "codes");
     if (c.kind == kZero) {

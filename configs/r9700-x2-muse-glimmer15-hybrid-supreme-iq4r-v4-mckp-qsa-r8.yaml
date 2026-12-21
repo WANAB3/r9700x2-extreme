@@ -3,7 +3,7 @@
 #   Quantization:   IQ4R-V4-MCKP (~4.65 bpw Fisher-MCKP mixed u4/u5/u6/u7 kTrellisMad + Split-K=4 i8 attn_k/v, untouched BF16 lm_head; 5-domain KLD 0.01519 / Top-1 96.68% / PPL +0.64% vs Stock BF16)
 #   Sparse Attn:    100% From-Scratch Distilled High-Compression QSA-R8 v2 (13 full-attn layers, budget=2048, block_size=8, topk=256, 16K-128K multi-domain + NIAH, 95.63% of r8 Oracle, zero third-party weights)
 #   Speculation:    Official DFlash-2 (u2 + 32-row exact BF16 rerank / u4 layers, 0-to-1M adaptive 15/23-node tree + Multi-Seq M<=64 + 23-tok Suffix)
-#   Target HW:      2x AMD Radeon AI PRO R9700 (gfx1201, 64 GiB VRAM, TP=2, 17.75 GiB/card BF16 KV = 2.52M tokens = 2.4-2.5x 1M sessions in VRAM, 1M cold prefill 4,605.0 tok/s, B=16 521.4 tok/s wall)
+#   Target HW:      2x AMD Radeon AI PRO R9700 (gfx1201, 64 GiB VRAM, TP=2, 17.75 GiB/card BF16 KV = 2.52M tokens = 2.4-2.5x 1M sessions in VRAM, 1M cold prefill 5,371.4 tok/s (peak 5,931.0 tok/s), B=16 521.4 tok/s wall)
 
 server:
   host: 0.0.0.0

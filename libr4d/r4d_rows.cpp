@@ -2428,6 +2428,16 @@ static const RadConstraint cDflashConvAddRmsNorm[] = {
     C_GE("group_size", 1), C_LE("group_size", 256),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cArDflashConvAddRmsNorm[] = {
+    C_GE("T", 1), C_LE("T", 64),
+    C_DIV("hidden_size", 128), C_GE("hidden_size", 128), C_LE("hidden_size", 8192),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_GE("group_size", 4), C_LE("group_size", 256),
+    C_GE("block_size", 4),
+    C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2),
+    C_P2P,
+};
 
 /* =================================================================================== tunables
  *
@@ -2744,7 +2754,7 @@ static const RadConstraint cSampleCand[] = { C_GE("n_cand", 1), C_LE("n_cand", 4
 static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
 /* The activation width the column loop vectorises over; M is unbounded -- the kernel chunks rows. */
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
-static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C_DIV("n_embd", 16),
+static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 9), C_LE("M", 64), C_DIV("n_embd", 16),
                                                  C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "256 2048 3072 4096 5120 6656"),
                                                  C_IN("dtype", "bf16") };
@@ -3282,7 +3292,7 @@ ROW_DEV_NOTUNE("logits_gemm_bf16", "logits_gemm", "vocab",
 
 ROW_DEV_NOTUNE("logits_gemm_bf16_wmma", "logits_gemm", "vocab",
     "logits_gemm_bf16 on the wave-matrix for the verify/draft band: a wave a 16-column tile, the weight fragment reused over the MT 16-row tiles, no split reduction",
-    "17 <= M <= 64, dense rows, n_embd a multiple of 16",
+    "9 <= M <= 64, dense rows, n_embd a multiple of 16",
     "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate. NOT byte-identical to logits_gemm_bf16: the WMMA summation order differs (opt-in row, off by default)",
     R4D_PRIO_LOGITS_WMMA, cLogitsGemmWmma, r4d_rad_logits_gemm_wmma, nullptr, nullptr, nullptr, r4d_shape_logits_gemm),
 
@@ -5478,6 +5488,13 @@ ROW_DEV_NOTUNE("dflash_conv_add_rmsnorm_bf16", "dflash_conv_add_rmsnorm", "dflas
     R4D_PRIO_ONLY, cDflashConvAddRmsNorm, r4d_rad_dflash_conv_add_rmsnorm, nullptr, nullptr,
     nullptr, r4d_shape_dflash_conv_add_rmsnorm),
 
+ROW_DEV("ar_dflash_conv_add_rmsnorm_bf16", "ar_dflash_conv_add_rmsnorm", "dflash",
+    "fused 2-rank exact P2P all-reduce + DFlash2 finish conv + in-place residual add + RMSNorm (+ optional FWHT-128 int8 quant)",
+    "exactly 2 ranks over P2P; T 1..64 a multiple of block_size (>= 4); hidden_size 128..8192 a multiple of 128; taps 2 or 4; pow2 group_size 4..256",
+    "bf16 src / delta / base in, bf16 x inout, f32 or bf16 w in, bf16 y out, optional i8 q + f32 scale; byte-identical to all_reduce(src) + dflash_conv_add_rmsnorm",
+    R4D_PRIO_ONLY, cArDflashConvAddRmsNorm, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini,
+    r4d_rad_ar_dflash_conv_add_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_dflash_conv_add_rmsnorm),
+
 /* QSA (docs/QSA.md). The work list: one workgroup per potential block. */
 
 /* One workgroup per token; most exit on the second compare. */
@@ -6493,7 +6510,7 @@ extern "C" int rad_kernel_chain(int i) {
          * convolution and the verify-height reductions */
                 "gemm_fp8a8_nt_m16", "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16",
                 "add_rmsnorm_bf16",
-                "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
+                "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16", "ar_dflash_conv_add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
         "gemm_i8a8_multi_m16", "gemm_iq8r_multi_m64", "gemm_iqr_multi_m64", "gemm_i8a8_gated", "gemm_iq8r_gated",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,

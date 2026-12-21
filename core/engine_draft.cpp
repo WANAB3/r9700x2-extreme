@@ -2119,15 +2119,21 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     }();
     static const float kAdaptTreeThresh = []() {
         const char* e = std::getenv("RADIANCE_ADAPTIVE_TREE_THRESH");
-        if (!e || !*e) return 6.4f;
+        if (!e || !*e) return 12.5f;
         const float v = std::strtof(e, nullptr);
-        return (v >= 1.0f && v <= 63.0f) ? v : 6.4f;
+        return (v >= 1.0f && v <= 63.0f) ? v : 12.5f;
+    }();
+    static const float kAdaptTreeLongThresh = []() {
+        const char* e = std::getenv("RADIANCE_ADAPTIVE_TREE_LONG_THRESH");
+        if (!e || !*e) return 7.8f;
+        const float v = std::strtof(e, nullptr);
+        return (v >= 1.0f && v <= 63.0f) ? v : 7.8f;
     }();
     static const float kAdaptTreeFloor = []() {
         const char* e = std::getenv("RADIANCE_ADAPTIVE_TREE_FLOOR");
-        if (!e || !*e) return 4.6f;
+        if (!e || !*e) return 1.5f;
         const float v = std::strtof(e, nullptr);
-        return (v >= 0.0f && v <= 63.0f) ? v : 4.6f;
+        return (v >= 0.0f && v <= 63.0f) ? v : 1.5f;
     }();
     static const int kAdaptTreeNarrow = []() {
         const char* e = std::getenv("RADIANCE_ADAPTIVE_TREE_MIN");
@@ -2172,21 +2178,21 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                 tree_acc_ema_[(size_t)card] = 5.8f;
                 tree_narrow_[(size_t)card]  = 1;
             }
+            int64_t seq_ctx = 0;
             for (size_t j = 0; j < bplan.e.size(); ++j) {
-                if (bplan.e[j].seq == seq && bplan.e[j].n_spec > 0 &&
-                    j < so.first_row.size() && so.first_row[j] >= 0 &&
-                    j < so.accepted.size()) {
-                    const float acc = (float)so.accepted[j];
-                    tree_acc_ema_[(size_t)card] =
-                        0.55f * tree_acc_ema_[(size_t)card] + 0.45f * acc;
+                if (bplan.e[j].seq == seq) {
+                    seq_ctx = bplan.e[j].ctx_len;
                     break;
                 }
             }
             if (n <= 2) {
+                const float eff_thresh = (seq_ctx >= 24576)
+                                       ? std::min(kAdaptTreeThresh, kAdaptTreeLongThresh)
+                                       : kAdaptTreeThresh;
                 const float ema = tree_acc_ema_[(size_t)card];
                 const bool prev_nar = tree_narrow_[(size_t)card] != 0;
-                const bool hi_nar = prev_nar ? (ema >= kAdaptTreeThresh - 0.5f)
-                                             : (ema >= kAdaptTreeThresh);
+                const bool hi_nar = prev_nar ? (ema >= eff_thresh - 0.5f)
+                                             : (ema >= eff_thresh);
                 const bool lo_nar = prev_nar ? (ema < kAdaptTreeFloor + 0.3f)
                                              : (ema < kAdaptTreeFloor);
                 const bool use_nar = hi_nar || lo_nar;

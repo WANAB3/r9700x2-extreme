@@ -26,6 +26,8 @@ done
 QUANT="${MUSE_QUANT:-hybrid-iq5r-qsa-r8}"
 case "${1:-}" in
   --hybrid-iq5r-qsa-r8|hybrid-iq5r-qsa-r8|--iq5r-qsa-r8|iq5r-qsa-r8|--qsa-r8|qsa-r8|--hybrid|hybrid) QUANT="hybrid-iq5r-qsa-r8"; shift ;;
+  --hybrid-lut4-qsa-r8|hybrid-lut4-qsa-r8|--lut4-qsa-r8|lut4-qsa-r8|--fast|fast|--monster|monster) QUANT="hybrid-lut4-qsa-r8"; shift ;;
+  --hybrid-iq4r-i8head-qsa-r8|hybrid-iq4r-i8head-qsa-r8|--iq4r-i8head-qsa-r8|iq4r-i8head-qsa-r8) QUANT="hybrid-iq4r-i8head-qsa-r8"; shift ;;
   --hybrid-iq4r-qsa-r8|hybrid-iq4r-qsa-r8|--iq4r-qsa-r8|iq4r-qsa-r8|--qsa-r8-fast|qsa-r8-fast) QUANT="hybrid-iq4r-qsa-r8"; shift ;;
   --hybrid-iq4r-qsa|hybrid-iq4r-qsa|--qsa|qsa|--qsa-r4|qsa-r4) QUANT="hybrid-iq4r-qsa"; shift ;;
   --hybrid-bf16x12-qsa|hybrid-bf16x12-qsa|--hybrid-lossless|hybrid-lossless) QUANT="hybrid-bf16x12-qsa"; shift ;;
@@ -50,6 +52,20 @@ case "$QUANT" in
     DEFAULT_MODEL="/mnt/hdd20t/models/muse15-quant/rad/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad"
     BASE_CFG="$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq5r-v4-mckp-qsa-r8.yaml"
     PLACEHOLDER="/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad"
+    DEFAULT_MAX_LEN="1048576"
+    DEFAULT_MAX_SEQS="16"
+    ;;
+  hybrid-lut4-qsa-r8)
+    DEFAULT_MODEL="/mnt/hdd20t/models/muse15-quant/rad/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad"
+    BASE_CFG="$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml"
+    PLACEHOLDER="/path/to/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad"
+    DEFAULT_MAX_LEN="1048576"
+    DEFAULT_MAX_SEQS="16"
+    ;;
+  hybrid-iq4r-i8head-qsa-r8)
+    DEFAULT_MODEL="/mnt/hdd20t/models/muse15-quant/rad/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad"
+    BASE_CFG="$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8.yaml"
+    PLACEHOLDER="/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad"
     DEFAULT_MAX_LEN="1048576"
     DEFAULT_MAX_SEQS="16"
     ;;
@@ -109,6 +125,9 @@ case "$QUANT" in
     ;;
 esac
 
+if [ -z "${MUSE_MODEL:-}" ] && [ ! -f "$DEFAULT_MODEL" ] && [ -f "$HOME/models/rad/$(basename "$DEFAULT_MODEL")" ]; then
+  DEFAULT_MODEL="$HOME/models/rad/$(basename "$DEFAULT_MODEL")"
+fi
 MODEL_PATH="${MUSE_MODEL:-$DEFAULT_MODEL}"
 CVEC_PATH="${MUSE_CVEC:-$HOME/models/Muse-Glimmer-1.5-30B-refusal-direction/Muse-Glimmer-1.5-30B-refusal-direction.gguf}"
 PORT="${PORT:-8080}"

@@ -172,6 +172,7 @@ struct DraftHeadQ2 {
 
     rad_weight w_dh      = 0;
     rad_weight w_dhs     = 0;
+    bool       head_i4   = false;
     bool       head_i8   = false;
     bool       head_bf16 = false;
     rad_op     op_dquant  = 0;
@@ -185,6 +186,7 @@ struct DraftHeadQ2 {
     int declare_weights(RadBuilder* b, const char* dhn, const char* scale_name,
                         int64_t hrows, int64_t K, int shard, RadWeightGroup grp,
                         bool allow_i8_bf16 = false, bool verify_u2 = false) {
+        head_i4 = false;
         head_i8 = false;
         head_bf16 = false;
         if (allow_i8_bf16) {
@@ -196,7 +198,17 @@ struct DraftHeadQ2 {
                       dhe.plane[0].block[1] == 1 &&
                       (sc = rad_enc_plane(&dhe, "scale")) && sc->dtype == RAD_F16 &&
                       sc->block[0] == 1 && sc->block[1] == W2_GROUP;
-            if (head_i8) {
+            head_i4 = !head_i8 && head_known && rad_enc_is(&dhe, "affine") && dhe.n_planes == 2 &&
+                      !dhe.transform[0] && dhe.plane[0].dtype == RAD_I4 &&
+                      dhe.plane[0].block[1] == 1 &&
+                      (sc = rad_enc_plane(&dhe, "scale")) && sc->dtype == RAD_F16 &&
+                      sc->block[0] == 1 && sc->block[1] == W2_GROUP;
+            if (head_i4) {
+                w_dh  = decl_view(b, dhn, nullptr, "codes", RAD_I4, { hrows, K },
+                                  RAD_ACCESS_PER_TOKEN, shard, grp);
+                w_dhs = decl_view(b, scale_name, dhn, "scale", RAD_F16,
+                                  { hrows, K / W2_GROUP }, RAD_ACCESS_PER_TOKEN, shard, grp);
+            } else if (head_i8) {
                 w_dh  = decl_view(b, dhn, nullptr, "codes", RAD_I8, { hrows, K },
                                   RAD_ACCESS_PER_TOKEN, shard, grp);
                 w_dhs = decl_view(b, scale_name, dhn, "scale", RAD_F16,
@@ -250,6 +262,9 @@ struct DraftHeadQ2 {
                                RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                     RAD_WEIGHTS(w_dh)),
                  { x_in }, { dlog })
+            : head_i4
+            ? decl_gemm_q(b, max_m, hrows, g.n_embd, W2_GROUP, "w4a8", w_dh, w_dhs,
+                          { dq, ds }, dlog)
             : head_i8
             ? decl_gemm_q(b, max_m, hrows, g.n_embd, W2_GROUP, "w8a8", w_dh, w_dhs,
                           { dq, ds }, dlog)
@@ -284,7 +299,7 @@ struct DraftHeadQ2 {
         } else {
             RAD_ISSUE_N(c, op_dquant, S, brows(x_in, S), brows(dq, S), brows(ds, S), RAD_B(dsum));
             RAD_ISSUE_N(c, op_dlogits, S, brows(dq, S), brows(ds, S), RAD_W(w_dh), RAD_W(w_dhs),
-                        brows(dlog, S), head_i8 ? RAD_NONE : RAD_B(dsum), RAD_NONE);
+                        brows(dlog, S), (head_i8 || head_i4) ? RAD_NONE : RAD_B(dsum), RAD_NONE);
         }
     }
 

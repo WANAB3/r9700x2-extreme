@@ -351,6 +351,9 @@ struct Dflash2 {
     rad_op op_aconv_q_lo[MAX_LAYERS] = {}, op_fconv_q_lo[MAX_LAYERS] = {};
     rad_op op_aconv_an[MAX_LAYERS] = {}, op_fconv_an[MAX_LAYERS] = {}, op_fconv_final = 0;
     rad_op op_aconv_an_lo[MAX_LAYERS] = {}, op_fconv_an_lo[MAX_LAYERS] = {}, op_fconv_final_lo = 0;
+    rad_op op_aconv_ar_an[MAX_LAYERS] = {}, op_fconv_ar_an[MAX_LAYERS] = {}, op_fconv_ar_final = 0;
+    rad_op op_aconv_ar_an_lo[MAX_LAYERS] = {}, op_fconv_ar_an_lo[MAX_LAYERS] = {}, op_fconv_ar_final_lo = 0;
+    int64_t ar_conv_rows = 0;
     /* The reads beside the query pass's all-reduces (cfg.prefetch), each the GEMMs that follow
      * in their order: beside the attention's, the feed-forward's coefficient projection, then
      * gate_up; beside the feed-forward's, the next layer's attention coefficient projection, then
@@ -1304,6 +1307,106 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                 if (rad_op_reads(b, op_fconv_final, &w.attn, 1) < 0) return RAD_E_INVAL;
                 if (block_lo && rad_op_reads(b, op_fconv_final_lo, &w.attn, 1) < 0)
                     return RAD_E_INVAL;
+
+                /* Optional 2-rank exact P2P all_reduce + dflash_conv_add_rmsnorm fusion (T <= 64),
+                 * eliminating 10 standalone all_reduce launches + HBM round-trips per decode step. */
+                const char* ar_env = std::getenv("RADIANCE_DF2_FUSE_AR");
+                const bool want_ar_conv = (!ar_env || std::strcmp(ar_env, "0") != 0) &&
+                                          op_ar != 0 && g.world == 2 && g.wire_exact &&
+                                          cfg.block >= 4 && (!block_lo || block_lo >= 4) &&
+                                          rad_op_declared(b, "ar_dflash_conv_add_rmsnorm");
+                if (want_ar_conv) {
+                    const int64_t ar_hi = qrows < 64 ? qrows : 64;
+                    auto decl_ar_can_one = [&](int64_t bsz, rad_weight base_w, rad_weight norm_w,
+                                               double mult, bool with_q) -> rad_op {
+                        if (ar_hi < bsz) return 0;
+                        if (with_q) {
+                            const rad_op hq = RAD_OP_OPT(
+                                b, "ar_dflash_conv_add_rmsnorm",
+                                RAD_PARAMS(RAD_RANGE("T", 1, ar_hi),
+                                           RAD_INT("hidden_size", g.n_embd),
+                                           RAD_INT("taps", cfg.taps),
+                                           RAD_INT("group_size", cfg.group),
+                                           RAD_INT("NG", NG),
+                                           RAD_INT("block_size", bsz),
+                                           RAD_F64("eps", g.eps),
+                                           RAD_INT("world_size", g.world),
+                                           RAD_STR("dtype", g.dtype),
+                                           RAD_F64("wadd", g.wadd),
+                                           RAD_INT("q_group", qgr)),
+                                RAD_WEIGHTS(base_w, norm_w));
+                            return (hq && rad_op_resolved(b, hq))
+                                ? rw(b, hq, {w.h, w.coef, w.x}, {w.x, w.h2, w.h2q, w.h2s})
+                                : (rad_op)0;
+                        }
+                        const rad_op h = (mult != 1.0)
+                            ? RAD_OP_OPT(b, "ar_dflash_conv_add_rmsnorm",
+                                         RAD_PARAMS(RAD_RANGE("T", 1, ar_hi),
+                                                    RAD_INT("hidden_size", g.n_embd),
+                                                    RAD_INT("taps", cfg.taps),
+                                                    RAD_INT("group_size", cfg.group),
+                                                    RAD_INT("NG", NG),
+                                                    RAD_INT("block_size", bsz),
+                                                    RAD_F64("eps", g.eps),
+                                                    RAD_INT("world_size", g.world),
+                                                    RAD_STR("dtype", g.dtype),
+                                                    RAD_F64("wadd", g.wadd),
+                                                    RAD_F64("mult", mult)),
+                                         RAD_WEIGHTS(base_w, norm_w))
+                            : RAD_OP_OPT(b, "ar_dflash_conv_add_rmsnorm",
+                                         RAD_PARAMS(RAD_RANGE("T", 1, ar_hi),
+                                                    RAD_INT("hidden_size", g.n_embd),
+                                                    RAD_INT("taps", cfg.taps),
+                                                    RAD_INT("group_size", cfg.group),
+                                                    RAD_INT("NG", NG),
+                                                    RAD_INT("block_size", bsz),
+                                                    RAD_F64("eps", g.eps),
+                                                    RAD_INT("world_size", g.world),
+                                                    RAD_STR("dtype", g.dtype),
+                                                    RAD_F64("wadd", g.wadd)),
+                                         RAD_WEIGHTS(base_w, norm_w));
+                        return (h && rad_op_resolved(b, h))
+                            ? rw(b, h, {w.h, w.coef, w.x}, {w.x, w.h2})
+                            : (rad_op)0;
+                    };
+                    bool all_ar = true;
+                    for (int64_t l = 0; all_ar && l < g.n_layer; ++l) {
+                        const int i = (int)l;
+                        op_aconv_ar_an[i] = decl_ar_can_one(cfg.block, w_acb[i], w_fnorm[i], 1.0, op_aconv_an_has_q[i]);
+                        all_ar = op_aconv_ar_an[i] != 0;
+                        if (all_ar && block_lo) {
+                            op_aconv_ar_an_lo[i] = decl_ar_can_one(block_lo, w_acb[i], w_fnorm[i], 1.0, op_aconv_an_has_q[i]);
+                            all_ar = op_aconv_ar_an_lo[i] != 0;
+                        }
+                        if (all_ar && l + 1 < g.n_layer) {
+                            op_fconv_ar_an[i] = decl_ar_can_one(cfg.block, w_fcb[i], w_anorm[i + 1], 1.0, op_fconv_an_has_q[i]);
+                            all_ar = op_fconv_ar_an[i] != 0;
+                            if (all_ar && block_lo) {
+                                op_fconv_ar_an_lo[i] = decl_ar_can_one(block_lo, w_fcb[i], w_anorm[i + 1], 1.0, op_fconv_an_has_q[i]);
+                                all_ar = op_fconv_ar_an_lo[i] != 0;
+                            }
+                        }
+                    }
+                    if (all_ar) {
+                        op_fconv_ar_final = decl_ar_can_one(cfg.block, w_fcb[g.n_layer - 1], w_norm, cfg.omul, false);
+                        all_ar = op_fconv_ar_final != 0;
+                        if (all_ar && block_lo) {
+                            op_fconv_ar_final_lo = decl_ar_can_one(block_lo, w_fcb[g.n_layer - 1], w_norm, cfg.omul, false);
+                            all_ar = op_fconv_ar_final_lo != 0;
+                        }
+                    }
+                    if (all_ar) {
+                        if (rad_op_reads(b, op_fconv_ar_final, &w.attn, 1) < 0) return RAD_E_INVAL;
+                        if (block_lo && rad_op_reads(b, op_fconv_ar_final_lo, &w.attn, 1) < 0)
+                            return RAD_E_INVAL;
+                        ar_conv_rows = ar_hi;
+                    } else {
+                        for (int i = 0; i < MAX_LAYERS; ++i)
+                            op_aconv_ar_an[i] = op_fconv_ar_an[i] = op_aconv_ar_an_lo[i] = op_fconv_ar_an_lo[i] = 0;
+                        op_fconv_ar_final = op_fconv_ar_final_lo = 0;
+                        ar_conv_rows = 0;
+                    }
+                }
             } else {
                 for (int i = 0; i < MAX_LAYERS; ++i)
                     op_aconv_an[i] = op_fconv_an[i] = op_aconv_an_lo[i] = op_fconv_an_lo[i] = 0;
@@ -1544,6 +1647,10 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     const rad_op* aconv_an = lo ? op_aconv_an_lo    : op_aconv_an;
     const rad_op* fconv_an = lo ? op_fconv_an_lo    : op_fconv_an;
     const rad_op  fconv_fn = lo ? op_fconv_final_lo : op_fconv_final;
+    const bool use_ar_conv = ar_conv_rows > 0 && T <= ar_conv_rows && (T % blk) == 0;
+    const rad_op* aconv_ar_an = lo ? op_aconv_ar_an_lo    : op_aconv_ar_an;
+    const rad_op* fconv_ar_an = lo ? op_fconv_ar_an_lo    : op_fconv_ar_an;
+    const rad_op  fconv_ar_fn = lo ? op_fconv_ar_final_lo : op_fconv_ar_final;
 
     RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.x, T));
     if (op_embed_ar)
@@ -1674,10 +1781,12 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
         /* Reduce before the closing convolution. It is linear with coefficients from the
          * replicated norm, so either order gives the same result; reducing first keeps x's
          * update agreed across ranks. */
-        if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
-        if (aconv_an[i]) {
+        const rad_op ac_op = (use_ar_conv && aconv_ar_an[i]) ? aconv_ar_an[i] : aconv_an[i];
+        if (op_ar && !(use_ar_conv && aconv_ar_an[i]))
+            RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
+        if (ac_op) {
             const bool hq = op_aconv_an_has_q[i];
-            RAD_ISSUE_N(c, aconv_an[i], T, brows(w.h, T), bcol(w.coef, half, half, T),
+            RAD_ISSUE_N(c, ac_op, T, brows(w.h, T), bcol(w.coef, half, half, T),
                         wrow_slice(w_acb[i], 1, 1, cfg.taps * g.n_embd),
                         brows(w.x, T), RAD_W(w_fnorm[i]), brows(w.h2, T),
                         hq ? brows(w.h2q, T) : RAD_NONE, hq ? brows(w.h2s, T) : RAD_NONE);
@@ -1738,9 +1847,11 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
             RAD_ISSUE_N(c, op_dn[i], T, brows(w.ffq, T), brows(w.ffs, T),
                         RAD_W(w_dn[i].w), RAD_W(w_dn[i].s), brows(w.h, T), RAD_NONE, w_dn[i].bref());
         for (int j = 0; j < 2; ++j) prefetch_beside(c, op_pff[i][j], pff_w[i][j], T);
-        if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
         {
-            const rad_op     fin_op = (l + 1 < g.n_layer) ? fconv_an[i] : fconv_fn;
+            const rad_op     fin_ar = (l + 1 < g.n_layer) ? fconv_ar_an[i] : fconv_ar_fn;
+            const bool       fuse_f = use_ar_conv && fin_ar != 0;
+            if (op_ar && !fuse_f) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
+            const rad_op     fin_op = fuse_f ? fin_ar : ((l + 1 < g.n_layer) ? fconv_an[i] : fconv_fn);
             const rad_weight fin_wt = (l + 1 < g.n_layer) ? w_anorm[i + 1] : w_norm;
             if (fin_op) {
                 const bool hq = (l + 1 < g.n_layer) && op_fconv_an_has_q[i];

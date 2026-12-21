@@ -75,6 +75,7 @@ struct QsaIndexer {
         int64_t     l2_rows         = 0;   /* rows of Wire::l2_ub when dedicated (0 = max_tok) */
         int64_t     attn_head_dim   = 0;   /* full-attn head_dim for qsa_tree_prep */
         int64_t     attn_n_head_kv  = 0;   /* full-attn n_head_kv for qsa_tree_prep */
+        int64_t     qprep_rows      = 0;   /* max rows for fused op_qprep (0 = qk_fuse_rows) */
     };
 
     /* `qk` is the whole projection (`heads` query heads, then one raw key head); `q` is the query
@@ -240,7 +241,7 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * comes from the same function as the attention block's. */
     const bool qprep_neox = !std::strcmp(c.mode, "neox") || !std::strcmp(c.mode, "mrope") ||
                             g.rope_mc;
-    qprep_rows = qk_fuse_rows(g);
+    qprep_rows = c.qprep_rows > 0 ? c.qprep_rows : qk_fuse_rows(g);
     if (w.cos_sin && qprep_neox && qprep_rows > 0 && (c.head_dim % 32) == 0 &&
         rad_op_declared(b, "qk_norm_rope_gate"))
         op_qprep = rw(b, RAD_OP(b, "qk_norm_rope_gate",
@@ -361,7 +362,7 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     if (want_tp_split) {
         const int64_t tp_rw = 2 * c.topk + 4;
-        const int64_t l_hi  = sc_rows < 64 ? sc_rows : 64;
+        const int64_t l_hi  = sc_rows < 128 ? sc_rows : 128;
         const rad_op hs = RAD_OP(b, "qsa_score",
                          RAD_PARAMS(RAD_RANGE("M", 1, sc_rows), RAD_INT("n", c.head_dim),
                                     RAD_INT("heads", c.heads), RAD_INT("blocks", sc_cols),

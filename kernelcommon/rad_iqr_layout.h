@@ -347,12 +347,38 @@ struct BitOut {
  * plane) and its bit in the stored codes plane: the one definition of halo_iqr.h's order, walked
  * forwards by the relayout and backwards by the unrelayout. `per_tile(rt, visit)` gives a worker a
  * whole 16-row tile so it can read its rows once. */
+inline constexpr bool is_direct_lut4(const Form& f) {
+#if RAD_IQR_USE_HSIMD_PAR
+    return f.kind == kTable && f.bits == 4 && f.lv == 0 && f.L == 0 && f.lrb == 0 && f.scale == kBf16;
+#else
+    (void)f;
+    return false;
+#endif
+}
+
 template <typename V>
 void walk_tile(const Form& f, long long K, long long rt, V visit) {
     const long long nkb = K / 128;
     const long long ub = unit_bytes(f) * 8;
     const int B = (int)f.bits;
     for (long long kb = 0; kb < nkb; ++kb) {
+        if (is_direct_lut4(f)) {
+            for (int h = 0; h < 2; ++h) {
+                for (int lane = 0; lane < 32; ++lane) {
+                    const long long r = rt * 16 + (lane & 15);
+                    const long long k_lane = kb * 128 + h * 64 + (lane >> 4) * 8;
+                    const long long base_bit = (((rt * nkb + kb) * 2 + h) * 32 + lane) * 128;
+                    for (int t = 0; t < 4; ++t) {
+                        for (int b = 0; b < 4; ++b) {
+                            const long long bbit = base_bit + (t * 4 + b) * 8;
+                            visit(r, k_lane + t * 16 + b,     bbit);
+                            visit(r, k_lane + t * 16 + 4 + b, bbit + 4);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         const long long u0 = (rt * nkb + kb) * ub;
         for (int lane = 0; lane < 32; ++lane) {
             const long long l0 = u0 + (long long)lane * lane_bits(f), k0 = kb * 128 + 4 * lane;
@@ -429,6 +455,34 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
 #else
                 iqr_trellis_tile(rows, rb, B, g.nkb, d + rt * g.nkb * ub);
 #endif
+                continue;
+            }
+            if (is_direct_lut4(f)) {
+                for (long long kb = 0; kb < g.nkb; ++kb) {
+                    uint8_t* u = d + (rt * g.nkb + kb) * ub;
+                    uint32_t any = 0;
+                    for (int h = 0; h < 2; ++h) {
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const uint8_t* row_p = rows + (lane & 15) * rb;
+                            const long long k_lane = kb * 128 + h * 64 + (lane >> 4) * 8;
+                            uint8_t* dst16 = u + h * 512 + lane * 16;
+                            for (int t = 0; t < 4; ++t) {
+                                uint32_t src8 = 0;
+                                std::memcpy(&src8, row_p + ((k_lane + t * 16) >> 1), 4);
+                                if (!refuse.empty()) {
+                                    for (int e = 0; e < 8; ++e)
+                                        any |= refuse[(src8 >> (4 * e)) & 0xFu];
+                                }
+                                for (int b = 0; b < 4; ++b) {
+                                    const uint32_t c_lo = (src8 >> (4 * b)) & 0xFu;
+                                    const uint32_t c_hi = (src8 >> (4 * (4 + b))) & 0xFu;
+                                    dst16[t * 4 + b] = (uint8_t)(c_lo | (c_hi << 4));
+                                }
+                            }
+                        }
+                    }
+                    if (any) bad = RAD_E_FORMAT;
+                }
                 continue;
             }
             for (long long kb = 0; kb < g.nkb; ++kb) {

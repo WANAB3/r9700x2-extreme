@@ -100,7 +100,7 @@ enum {
 #ifdef R4D_LOGITS_WMMA_PRIO
     R4D_PRIO_LOGITS_WMMA    = R4D_LOGITS_WMMA_PRIO,
 #else
-    R4D_PRIO_LOGITS_WMMA    = 40,
+    R4D_PRIO_LOGITS_WMMA    = 56,
 #endif
 
     /* Runtime LoRA: the tiled rows serve a subset of the scalar rows' dtypes at every M, so they
@@ -613,6 +613,7 @@ int  r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm(const RadArgs*, RadStream);
+int  r4d_rad_ar_dflash_conv_add_rmsnorm(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r4d_ar_rmsnorm_had_quant_i8g_ex(long peer_scratch, long my_scratch, long peer_flags,
                                      long my_flags, long seq_ctrs, long slot_stride16,

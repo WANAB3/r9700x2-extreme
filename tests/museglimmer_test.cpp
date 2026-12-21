@@ -2458,4 +2458,71 @@ TEST(museglimmer_qsa_declares_bs8_and_steps_dense_vs_sparse) {
     CHECK_EQ(count_issued(isd, "qsa_select_merge"), 2);
 }
 
+TEST(museglimmer_qsa_r8_pr128_and_df2_ar_fusion) {
+    struct ScopedEnv {
+        ScopedEnv() { setenv("RADIANCE_MUSE_DF2_REPL", "0", 1); }
+        ~ScopedEnv() { unsetenv("RADIANCE_MUSE_DF2_REPL"); }
+    } env_guard;
+    MetaKV mk = muse_dflash2_meta();
+    RadModelMeta mm = *mk.meta();
+    mm.n_embd = 512;
+    mm.n_head = 32;
+    mm.n_head_kv = 2;
+    mm.head_dim = 128;
+    mm.n_ff = 1024;
+    mk = MetaKV(mm);
+    set_layer_sched(mk);
+    mk.set("draft.hidden_size", "512")
+      .set("draft.num_attention_heads", "8")
+      .set("draft.num_key_value_heads", "4");
+    for (const char* pre : { "", "text_config." }) {
+        mk.set((std::string(pre) + "indexer_n_heads").c_str(), "4")
+          .set((std::string(pre) + "indexer_kv_heads").c_str(), "1")
+          .set((std::string(pre) + "indexer_head_dim").c_str(), "128")
+          .set((std::string(pre) + "indexer_compress_ratio").c_str(), "8")
+          .set((std::string(pre) + "indexer_budget").c_str(), "2048")
+          .set((std::string(pre) + "indexer_rotary_dim").c_str(), "64")
+          .set((std::string(pre) + "indexer_rope_theta").c_str(), "10000000.0");
+    }
+
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+    RadEncoding mad4 = muse_iqr_v4_enc(RAD_U4, 256);
+
+    RadBuilder b;
+    b.encs = muse_dflash2_iqr_encs(false);
+    const char* projs[7] = { "attn_q", "attn_gate", "attn_k", "attn_v", "attn_output",
+                             "ffn_gate_up", "ffn_down" };
+    for (int l = 0; l < 8; ++l)
+        for (const char* prj : projs) {
+            const bool use_i8 = std::strcmp(prj, "attn_k") == 0 || std::strcmp(prj, "attn_v") == 0;
+            b.encs.emplace_back("blk." + std::to_string(l) + "." + prj + ".weight",
+                                use_i8 ? i8h : mad4);
+        }
+
+    RadBuildCtx ctx = spec_ctx(0, 2, 3);
+    ctx.draft_tree = 1;
+    ctx.max_tok = 8192;
+    ctx.max_ctx = 1048576;
+    REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+    CHECK(m.qsa_on);
+    CHECK_EQ(m.qsacfg.ratio, 8);
+    CHECK_EQ(m.qsacfg.topk, 256);
+    CHECK_EQ(m.qsacfg.plane_rows, 128);
+    CHECK_EQ(m.qsacfg.qprep_rows, 8192);
+    CHECK_EQ(m.df2.ar_conv_rows, 32);
+    for (int l = 0; l < 8; ++l)
+        if (l == 3 || l == 7) CHECK_EQ(m.layers[(size_t)l].qsa.qprep_rows, 8192);
+
+    /* Query pass (T = 16) issues fused ar_dflash_conv_add_rmsnorm (10 junctions across 5 df2 layers)
+     * instead of 10 standalone all_reduce + dflash_conv_add_rmsnorm pairs. */
+    const auto vq = run_draft_step(b, 2, 0, 2);
+    const auto isq = issued_ops(b, *vq[2]);
+    CHECK_EQ(count_issued(isq, "ar_dflash_conv_add_rmsnorm"), 4);
+    CHECK_EQ(count_issued(isq, "dflash_conv_add_rmsnorm"), 0);
+    CHECK_EQ(count_issued(isq, "all_reduce"), 1);
+}
+
 RAD_TEST_MAIN()
+

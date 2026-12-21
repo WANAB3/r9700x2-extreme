@@ -302,11 +302,12 @@ __global__ __launch_bounds__(1024) void r4d_logits_wmma_kernel(
 extern "C" int r4d_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, int N, int a_ld,
                                          int c_ld, long stream) {
   if (!a || !w || !c) return -1;
-  if (M < 17 || M > 64 || K <= 0 || N <= 0) return -2;
+  if (M < 9 || M > 64 || K <= 0 || N <= 0) return -2;
   if (K % 16) return -3;
   if ((long)N * K > 0xFFFFFFFFL) return -3;      // the weight offset is 32-bit unsigned
   if ((a_ld && a_ld != K) || (c_ld && c_ld != N)) return -3;   // dense rows only
-  const int WV = 8, SK = 1, MT = (M + 15) / 16;
+  const int SK = (K >= 2048 && (K % 32) == 0) ? 2 : 1;
+  const int WV = (SK == 2) ? 4 : 8, MT = (M + 15) / 16;
   const int ntiles = (N + 15) / 16;
   dim3 grid((ntiles + WV - 1) / WV, 1), block(WV * SK * WAVE32);
   const size_t smem = (size_t)WV * SK * 256 * sizeof(float);
@@ -315,6 +316,7 @@ extern "C" int r4d_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, i
   auto Cp = (float*)c;
   hipStream_t st = (hipStream_t)stream;
   switch (MT) {
+  case 1: hipLaunchKernelGGL(r4d_logits_wmma_kernel<1>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK); break;
   case 2: hipLaunchKernelGGL(r4d_logits_wmma_kernel<2>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK); break;
   case 3: hipLaunchKernelGGL(r4d_logits_wmma_kernel<3>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK); break;
   default: hipLaunchKernelGGL(r4d_logits_wmma_kernel<4>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK); break;
@@ -376,7 +378,7 @@ extern "C" int r4d_rad_logits_gemm_wmma(const RadArgs* a, RadStream s) {
     const long long x_ld = r4d_rows_pitch(x, n_embd, &M);
     const long long y_ld = r4d_rows_pitch(y, n_vocab, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M < 17 || M > 64 || My < M) return R4D_NO(RAD_E_SHAPE);
+    if (M < 9 || M > 64 || My < M) return R4D_NO(RAD_E_SHAPE);
     if (x_ld != n_embd || y_ld != n_vocab) return R4D_NO(RAD_E_STRIDE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 16)) return R4D_NO(RAD_E_ALIGN);
     return r4d_logits_gemm_bf16_wmma(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd,

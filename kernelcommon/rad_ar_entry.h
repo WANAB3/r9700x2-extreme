@@ -731,13 +731,14 @@ struct CacheKey {
     long long numel;
     int       host;
     int       whole;
+    int       tag = 0;
     bool operator==(const CacheKey& o) const {
 #if RAD_AR_EXTENDED
         return group == o.group && rank == o.rank && world == o.world && dtype == o.dtype &&
-               numel == o.numel && host == o.host && whole == o.whole;
+               numel == o.numel && host == o.host && whole == o.whole && tag == o.tag;
 #else
         return rank == o.rank && world == o.world && dtype == o.dtype && numel == o.numel &&
-               host == o.host && whole == o.whole;
+               host == o.host && whole == o.whole && tag == o.tag;
 #endif
     }
 };
@@ -916,18 +917,21 @@ extern "C" int RAD_AR_FN(rad_ar_win_host_init)(const RadParam* p, int n_p, int r
  * M * n, over the same world and buffers. */
 static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int host, int row_window,
                          void** out) {
-    const long long M = pgeti_hi(p, n_p, "M", 0);
-    const long long K = pgeti_hi(p, n_p, "n", 0);
+    const long long M_raw = pgeti_hi(p, n_p, "M", 0);
+    const bool is_df2 = (M_raw <= 0 && pgeti_hi(p, n_p, "T", 0) > 0);
+    const long long M = is_df2 ? pgeti_hi(p, n_p, "T", 0) : M_raw;
+    const long long K = is_df2 ? pgeti_hi(p, n_p, "hidden_size", 0) : pgeti_hi(p, n_p, "n", 0);
     if (M <= 0 || K <= 0) return RAD_E_INVAL;
 
     ArInst* in = nullptr;
     const ArSlotGates g = ar_gates(p, n_p, row_window);
+    const int tag = is_df2 ? 1 : 0;
 #if RAD_AR_EXTENDED
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, g.whole }, &in,
+    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, g.whole, tag }, &in,
                      g.row_window, g.model_window);
 #else
-    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host, g.whole }, &in,
+    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host, g.whole, tag }, &in,
                      g.row_window, g.model_window);
 #endif
     if (rc != RAD_OK) return rc;
@@ -2209,6 +2213,26 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g)(const RadArgs* a, RadStre
  * `y` required; the exact wire only. The checks, the block count and the norm's width are
  * rad_ar_rmsnorm_quant's, for the same reasons. */
 enum { AN_X = 0, AN_RESID, AN_W, AN_Y };
+
+#if RAD_AR_EXTENDED
+extern "C" int r4d_ar_dflash_conv_add_rmsnorm_launch(
+    const RadArgs* a, RadStream stream, long peer_scratch, long my_scratch,
+    long peer_flags, long my_flags, long seq_ctrs, long slot_stride16,
+    long max_numel, int max_blocks, int drain, int acq);
+
+extern "C" int RAD_AR_FN(rad_ar_dflash_conv_add_rmsnorm)(const RadArgs* a, RadStream s) {
+    traffic_uncounted_rank();
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 2) return RAD_E_SHAPE;
+    if (RAD_AR_FN(geti_or)(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+    RAD_AR_CFG_T cfgv;
+    RAD_AR_FN(cfg_ar)(a, &cfgv);
+    return r4d_ar_dflash_conv_add_rmsnorm_launch(
+        a, s, in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
+        in->my_seq, in->slot16, in->max_numel, in->max_blocks, cfgv.drain, cfgv.acq);
+}
+#endif
 
 extern "C" int RAD_AR_FN(rad_ar_rmsnorm)(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);

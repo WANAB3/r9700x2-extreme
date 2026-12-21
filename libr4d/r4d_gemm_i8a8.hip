@@ -1487,7 +1487,7 @@ enum { QM_A = 0, QM_B = 6, QM_Y = 16, QM_NIN = 3 };
 extern "C" int64_t r4d_rad_gemm_i8a8_multi_scratch(const RadArgs* a) {
     static const char* const kN[kI8MultiMax] = { "N0", "N1", "N2", "N3", "N4" };
     const long long M = r4d_geti_or(a, "M", 0);
-    if (M < 1 || M > 64) return 0;
+    if (M < 1) return 0;
     long long tot_n = 0;
     for (uint32_t i = 0; i < kI8MultiMax; ++i) {
         const long long Ni = r4d_geti_or(a, kN[i], 0);

@@ -889,7 +889,7 @@ static int g_qsa_select_form = 0;
  * splitting it would need a global prefix (two more kernels and dispatch gaps) for ~4% of the cost.
  *
  * Above kParM query rows the grid is wide enough and the single-workgroup kernel runs. */
-constexpr int kParM    = 64;      /* query rows the split path serves (includes PR=64 windows) */
+constexpr int kParM    = 128;     /* query rows the split path serves (includes PR=64..128 windows) */
 constexpr int kParWMax = 16;      /* chunks a query, and what the scratch is sized for */
 constexpr int kParCap  = 9216;    /* keys a chunk may stage: 36 KiB, covers 1M half-range (8193) */
 /* Set in a chunk's count when the chunk had more than topk live keys: the merge then knows the
@@ -1485,7 +1485,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
 }
 
 /* ---- TP=2 half-range local top-k & global merge kernels (0-ULP bit-exact) ---- */
-template <bool Signed, int LT, class CH>
+template <bool Signed, int LT, class CH, int kCap = kParCap>
 __global__ __launch_bounds__(LT) void qsa_local_off_kernel(
     const float* __restrict__ score, const int32_t* __restrict__ bt,
     const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,
@@ -1532,7 +1532,7 @@ __global__ __launch_bounds__(LT) void qsa_local_off_kernel(
         const float*   sc  = score + (size_t)m * s_ld;
         const int32_t* tb0 = bt    + (size_t)seq * t_ld;
         {
-            constexpr int kPre = kParCap / LT;
+            constexpr int kPre = (kCap + LT - 1) / LT;
             float   sv[kPre];
             int32_t pv[kPre];
 #pragma unroll
@@ -1587,14 +1587,12 @@ __global__ __launch_bounds__(LT) void qsa_local_off_kernel(
 /* Merge this rank's nchunk local top-k lists into one packed row [ck[topk], ci[topk], cc, pad3]
  * IN STRICTLY ASCENDING BLOCK ORDER (via r.take / r.slot_take) so the inter-rank merge preserves
  * 0-ULP tie-breaking and table order. */
-template <class CH>
-__global__ __launch_bounds__(kMergeThreads) void qsa_rank_pack_kernel(
+template <class CH, int NT = kMergeThreads, int kMaxTot = kLdsCap>
+__global__ __launch_bounds__(NT) void qsa_rank_pack_kernel(
     const uint32_t* __restrict__ ck, const int32_t* __restrict__ ci,
     const int32_t* __restrict__ cc, uint32_t* __restrict__ loc_out,
     int topk, int loc_ld, int nchunk) {
     if (CH::on) gen_chain_wait();
-
-    constexpr int NT = kMergeThreads;
     __shared__ uint32_t hist[kBins], suf[kBins], wsum[NT / kWave];
     __shared__ uint32_t sh_T, sh_need, sh_tot, sh_over;
     __shared__ int      sh_off[kParWMax + 1];
@@ -1616,7 +1614,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_rank_pack_kernel(
     const int tot = (int)sh_tot;
 
     {
-        constexpr int kPre = kLdsCap / NT;
+        constexpr int kPre = (kMaxTot + NT - 1) / NT;
         uint32_t kv[kPre];
 #pragma unroll
         for (int u = 0; u < kPre; ++u) {
@@ -1668,8 +1666,8 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_rank_pack_kernel(
 }
 
 /* Merge world_size row-interleaved TP records [M, world_size, 2*topk+4] into sel, nsel, seqused. */
-template <class CH>
-__global__ __launch_bounds__(kMergeThreads) void qsa_tp_merge_kernel(
+template <class CH, int NT = kMergeThreads, int kMaxTot = kLdsCap>
+__global__ __launch_bounds__(NT) void qsa_tp_merge_kernel(
     const uint32_t* __restrict__ gath, const int32_t* __restrict__ bt,
     const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ cu,
@@ -1677,8 +1675,6 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_tp_merge_kernel(
     int nb_cap, int topk, int ratio, int nseq, int g_ld, int row_w, int t_ld, int o_ld,
     int nchunk, int tree_vpg) {
     if (CH::on) gen_chain_wait();
-
-    constexpr int NT = kMergeThreads;
     __shared__ uint32_t hist[kBins], suf[kBins], wsum[NT / kWave];
     __shared__ uint32_t sh_T, sh_need, sh_tot, sh_over;
     __shared__ int      sh_seq, sh_off[kParWMax + 1];
@@ -1712,7 +1708,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_tp_merge_kernel(
     const int tot = (int)sh_tot;
 
     {
-        constexpr int kPre = kLdsCap / NT;
+        constexpr int kPre = (kMaxTot + NT - 1) / NT;
         uint32_t kv[kPre];
 #pragma unroll
         for (int u = 0; u < kPre; ++u) {
@@ -1937,26 +1933,40 @@ static int gen_qsa_select_local_emit(long score, long bt, long nc, long pos, lon
                                      int tree_vpg, void* scratch, long long scratch_bytes,
                                      RadStream stream, bool chain) {
     const int lds = lds_cap_of();
-    const int nchunk = par_chunks(sc_w);
-    const int chunk  = (int)((sc_w + nchunk - 1) / nchunk);
+    const int cap1 = kParCap < lds ? kParCap : lds;
+    int nchunk = par_chunks(sc_w);
+    if (M >= 64 && cap1 > 0) {
+        int wc = (sc_w + cap1 - 1) / cap1;
+        if (wc < 1) wc = 1;
+        if (wc > kParWMax) wc = kParWMax;
+        nchunk = wc;
+    }
+    const int chunk = (int)((sc_w + nchunk - 1) / nchunk);
     if (M < 1 || M > kParM || chunk > kParCap || chunk > lds || nchunk * topk > lds)
         return GEN_NO(RAD_E_SHAPE);
     if (!s_ld) s_ld = sc_w;
     if (!t_ld) t_ld = bt_w;
     if (!loc_ld) loc_ld = 2 * topk + 4;
+    const bool small_chunk = (chunk <= 2048);
     if (nchunk == 1) {
         const bool wide = (long)M <= kLocalWideGrid;
-#define GEN_QLOC1(LT_, CH_)                                                                     \
-        GEN_EMIT(stream, (qsa_local_off_kernel<Signed, LT_, CH_>),                              \
+#define GEN_QLOC1(LT_, CH_, CAP_)                                                               \
+        GEN_EMIT(stream, (qsa_local_off_kernel<Signed, LT_, CH_, CAP_>),                        \
                  dim3((unsigned)M), dim3(LT_), (size_t)chunk * sizeof(uint32_t),                \
                  (const float*)score, (const int32_t*)bt, (const int32_t*)nc,                   \
                  (const int32_t*)pos, (const int32_t*)cu, nullptr, nullptr, nullptr,            \
                  (uint32_t*)loc, loc_ld, sc_w, bt_w, nb_cap, b_off, topk, ratio, nseq,          \
                  s_ld, t_ld, chunk, 1, tree_vpg)
-        return wide ? (chain ? GEN_QLOC1(kLocalWideThreads, r4dchain)
-                             : GEN_QLOC1(kLocalWideThreads, GenUnchained))
-                    : (chain ? GEN_QLOC1(kLocalThreads, r4dchain)
-                             : GEN_QLOC1(kLocalThreads, GenUnchained));
+        if (small_chunk) {
+            return wide ? (chain ? GEN_QLOC1(kLocalWideThreads, r4dchain, 2048)
+                                 : GEN_QLOC1(kLocalWideThreads, GenUnchained, 2048))
+                        : (chain ? GEN_QLOC1(kLocalThreads, r4dchain, 2048)
+                                 : GEN_QLOC1(kLocalThreads, GenUnchained, 2048));
+        }
+        return wide ? (chain ? GEN_QLOC1(kLocalWideThreads, r4dchain, kParCap)
+                             : GEN_QLOC1(kLocalWideThreads, GenUnchained, kParCap))
+                    : (chain ? GEN_QLOC1(kLocalThreads, r4dchain, kParCap)
+                             : GEN_QLOC1(kLocalThreads, GenUnchained, kParCap));
 #undef GEN_QLOC1
     }
     if (!scratch || scratch_bytes < par_scratch_bytes(topk)) return GEN_NO(RAD_E_SCRATCH);
@@ -1964,18 +1974,33 @@ static int gen_qsa_select_local_emit(long score, long bt, long nc, long pos, lon
     int32_t*  ci = (int32_t*)(ck + (size_t)kParM * kParWMax * topk);
     int32_t*  cc = ci + (size_t)kParM * kParWMax * topk;
     const bool wide = (long)M * nchunk <= kLocalWideGrid;
-#define GEN_QLOCN(LT_, CH_)                                                                     \
-    GEN_EMIT(stream, (qsa_local_off_kernel<Signed, LT_, CH_>),                                  \
+#define GEN_QLOCN(LT_, CH_, CAP_)                                                               \
+    GEN_EMIT(stream, (qsa_local_off_kernel<Signed, LT_, CH_, CAP_>),                            \
              dim3((unsigned)(M * nchunk)), dim3(LT_), (size_t)chunk * sizeof(uint32_t),         \
              (const float*)score, (const int32_t*)bt, (const int32_t*)nc,                       \
              (const int32_t*)pos, (const int32_t*)cu, ck, ci, cc, nullptr, 0,                   \
              sc_w, bt_w, nb_cap, b_off, topk, ratio, nseq, s_ld, t_ld, chunk, nchunk, tree_vpg)
-    const int rc = wide ? (chain ? GEN_QLOCN(kLocalWideThreads, r4dchain)
-                                 : GEN_QLOCN(kLocalWideThreads, GenUnchained))
-                        : (chain ? GEN_QLOCN(kLocalThreads, r4dchain)
-                                 : GEN_QLOCN(kLocalThreads, GenUnchained));
+    const int rc = small_chunk
+        ? (wide ? (chain ? GEN_QLOCN(kLocalWideThreads, r4dchain, 2048)
+                         : GEN_QLOCN(kLocalWideThreads, GenUnchained, 2048))
+                : (chain ? GEN_QLOCN(kLocalThreads, r4dchain, 2048)
+                         : GEN_QLOCN(kLocalThreads, GenUnchained, 2048)))
+        : (wide ? (chain ? GEN_QLOCN(kLocalWideThreads, r4dchain, kParCap)
+                         : GEN_QLOCN(kLocalWideThreads, GenUnchained, kParCap))
+                : (chain ? GEN_QLOCN(kLocalThreads, r4dchain, kParCap)
+                         : GEN_QLOCN(kLocalThreads, GenUnchained, kParCap)));
 #undef GEN_QLOCN
     if (rc != RAD_OK) return rc;
+    if (M >= 64 && nchunk * topk <= 4096) {
+        return chain ? GEN_EMIT(stream, (qsa_rank_pack_kernel<r4dchain, 256, 4096>), dim3((unsigned)M),
+                                dim3(256), (size_t)nchunk * topk * sizeof(uint32_t),
+                                (const uint32_t*)ck, (const int32_t*)ci, (const int32_t*)cc,
+                                (uint32_t*)loc, topk, loc_ld, nchunk)
+                     : GEN_EMIT(stream, (qsa_rank_pack_kernel<GenUnchained, 256, 4096>), dim3((unsigned)M),
+                                dim3(256), (size_t)nchunk * topk * sizeof(uint32_t),
+                                (const uint32_t*)ck, (const int32_t*)ci, (const int32_t*)cc,
+                                (uint32_t*)loc, topk, loc_ld, nchunk);
+    }
     return chain ? GEN_EMIT(stream, (qsa_rank_pack_kernel<r4dchain>), dim3((unsigned)M),
                             dim3(kMergeThreads), (size_t)nchunk * topk * sizeof(uint32_t),
                             (const uint32_t*)ck, (const int32_t*)ci, (const int32_t*)cc,
@@ -2060,24 +2085,26 @@ extern "C" int gen_rad_qsa_select_merge(const RadArgs* a, RadStream stream) {
     if (gp < 0 || tp < 0 || op < 0) return GEN_NO(RAD_E_STRIDE);
     const long long nb_cap = bt_w < blocks_p ? bt_w : blocks_p;
     const bool chain = gen_geti_or(a, "chain", 0) != 0;
-    return chain
-        ? GEN_EMIT(stream, (qsa_tp_merge_kernel<r4dchain>), dim3((unsigned)M),
-                   dim3(kMergeThreads), (size_t)(ws * topk * sizeof(uint32_t)),
-                   (const uint32_t*)gen_addr(ga), (const int32_t*)gen_addr(bt),
-                   (const int32_t*)gen_addr(nc), (const int32_t*)gen_addr(po),
-                   (const int32_t*)gen_addr(cu), (int32_t*)gen_addr(se),
-                   (int32_t*)gen_addr(ns), (int32_t*)gen_addr(su),
-                   (int)nb_cap, (int)topk, (int)ratio, (int)nseq,
-                   (int)(gp ? gp : ws * row_w), (int)row_w, (int)(tp ? tp : bt_w),
-                   (int)(op ? op : topk + 1), (int)ws, (int)tree_vpg)
-        : GEN_EMIT(stream, (qsa_tp_merge_kernel<GenUnchained>), dim3((unsigned)M),
-                   dim3(kMergeThreads), (size_t)(ws * topk * sizeof(uint32_t)),
-                   (const uint32_t*)gen_addr(ga), (const int32_t*)gen_addr(bt),
-                   (const int32_t*)gen_addr(nc), (const int32_t*)gen_addr(po),
-                   (const int32_t*)gen_addr(cu), (int32_t*)gen_addr(se),
-                   (int32_t*)gen_addr(ns), (int32_t*)gen_addr(su),
-                   (int)nb_cap, (int)topk, (int)ratio, (int)nseq,
-                   (int)(gp ? gp : ws * row_w), (int)row_w, (int)(tp ? tp : bt_w),
-                   (int)(op ? op : topk + 1), (int)ws, (int)tree_vpg);
+#define GEN_TP_MRG(CH_, NT_, MAXT_)                                                             \
+    GEN_EMIT(stream, (qsa_tp_merge_kernel<CH_, NT_, MAXT_>), dim3((unsigned)M),                 \
+             dim3(NT_), (size_t)(ws * topk * sizeof(uint32_t)),                                 \
+             (const uint32_t*)gen_addr(ga), (const int32_t*)gen_addr(bt),                       \
+             (const int32_t*)gen_addr(nc), (const int32_t*)gen_addr(po),                        \
+             (const int32_t*)gen_addr(cu), (int32_t*)gen_addr(se),                              \
+             (int32_t*)gen_addr(ns), (int32_t*)gen_addr(su),                                    \
+             (int)nb_cap, (int)topk, (int)ratio, (int)nseq,                                     \
+             (int)(gp ? gp : ws * row_w), (int)row_w, (int)(tp ? tp : bt_w),                    \
+             (int)(op ? op : topk + 1), (int)ws, (int)tree_vpg)
+    if (ws * topk <= 512) {
+        if (M >= 64) return chain ? GEN_TP_MRG(r4dchain, 256, 512) : GEN_TP_MRG(GenUnchained, 256, 512);
+        return chain ? GEN_TP_MRG(r4dchain, 512, 512) : GEN_TP_MRG(GenUnchained, 512, 512);
+    }
+    if (ws * topk <= 1024) {
+        if (M >= 64) return chain ? GEN_TP_MRG(r4dchain, 256, 1024) : GEN_TP_MRG(GenUnchained, 256, 1024);
+        return chain ? GEN_TP_MRG(r4dchain, 1024, 1024) : GEN_TP_MRG(GenUnchained, 1024, 1024);
+    }
+    return chain ? GEN_TP_MRG(r4dchain, kMergeThreads, kLdsCap)
+                 : GEN_TP_MRG(GenUnchained, kMergeThreads, kLdsCap);
+#undef GEN_TP_MRG
 }
 

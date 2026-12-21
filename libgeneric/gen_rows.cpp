@@ -79,7 +79,7 @@ static const RadConstraint cQsaSelect[] = {
     C_GE("blocks", 1), C_GE("topk", 1), C_GE("ratio", 1),
 };
 static const RadConstraint cQsaSelectLocal[] = {
-    C_GE("M", 1), C_LE("M", 64), C_GE("blocks", 1), C_GE("topk", 1), C_LE("topk", 512), C_GE("ratio", 1),
+    C_GE("M", 1), C_LE("M", 128), C_GE("blocks", 1), C_GE("topk", 1), C_LE("topk", 512), C_GE("ratio", 1),
 };
 static const RadConstraint cQsaSelectMerge[] = {
     C_GE("M", 1), C_GE("blocks", 1), C_GE("topk", 1), C_LE("topk", 512), C_GE("ratio", 1),
@@ -1532,7 +1532,7 @@ ROW_DEV_NOTUNE("qsa_select_i32", "qsa_select", "attn",
 
 ROW_DEV_NOTUNE("qsa_select_local_i32", "qsa_select_local", "attn",
     "TP-sharded QSA local top-k selection in ascending block order",
-    "M <= 64, topk <= 512, up to 131K half-range blocks",
+    "M <= 128, topk <= 512, up to 131K half-range blocks",
     "f32 half-range scores in, packed f32/u32 [M, 2*topk+4] records out",
     GEN_PRIO_ONLY, cQsaSelectLocal, gen_rad_qsa_select_local, gen_rad_qsa_select_scratch, nullptr, nullptr, gen_shape_qsa_select_local),
 

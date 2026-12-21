@@ -34,7 +34,7 @@ Every default profile runs with `tp-wire: exact`, unquantized `bf16` KV cache, e
 |---|---|---:|---:|---:|---|
 | **Qwen3.8-Flash-Next** (`IQR-V4`) | `113.3 GiB` (VRAM + RAM) | **`355.9 tok/s`** (`616.6` edit) | **`9,288 tok/s`** | 200K–1M | [Guide →](docs/models/FLASH_NEXT.md) |
 | **NemoChonk-95B-A7B** (`GPTQ+CD1`) | `53.4 GiB` (**100% VRAM**) | **`215.6 tok/s`** (`513.3` edit) | **`8,367 tok/s`** | **64K / 1M** | [Guide →](docs/models/NEMOCHONK.md) |
-| **Muse Glimmer 1.5 30B** (`QSA` + `DFlash-2`) | `24.2 / 22.4 / 34.2 GiB` (**100% VRAM**) | **`317.5 / 278.0 tok/s`** (`B=16` **`913.7`**, **`234.3` @ 1M**) | **`5,547 tok/s`** (**`5,822`** @ 8K, **`4,638` @ 1M**) | **1M / 262K** | [Guide →](docs/models/MUSE_GLIMMER.md) |
+| **Muse Glimmer 1.5 30B** (`QSA-R8 v2` + `DFlash-2`) | `21.7 / 22.9 / 26.5 GiB` (**100% VRAM**) | **`365.4 tok/s`** avg (**`518.2`** peak, **`320.5` @ 1M**, `B=16` **`913.7`**) | **`5,467 tok/s`** (**`5,822`** @ 8K, **`5,011` @ 1M**) | **1M / 262K** | [Guide →](docs/models/MUSE_GLIMMER.md) |
 | **DeepSeek-V4.1-Flash-1214** (`Unbound v2`) | `233 / 250 GB` (VRAM + RAM + NVMe) | **`120.8 tok/s`** (`159.5` peak) | **`5,740 tok/s`** | 16K–128K | [Guide →](docs/models/DEEPSEEK_V41.md) |
 | **Qwen4-35B-A3B-FP8** | Native FP8 + 20B RAM N-gram | Native MTP (`d=1..9`) | Exact TP=2 | 128K | [Guide →](docs/models/QWEN4_35B.md) |
 
@@ -112,31 +112,34 @@ NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.s
 </details>
 
 <details>
-<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B Uncensored + QSA + DFlash-2</b> &nbsp;·&nbsp; 100% VRAM <b>1M BF16 KV</b> · <code>234.3 tok/s</code> @ 1M · <code>913.7 tok/s</code> @ B=16 · <code>317.5 / 278.0 tok/s</code> B=1 · <code>5,822 tok/s</code> prefill</summary>
+<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B Uncensored + QSA-R8 v2 + DFlash-2</b> &nbsp;·&nbsp; 100% VRAM <b>1M BF16 KV</b> · <code>365.4 tok/s</code> 9-len avg (<code>518.2</code> peak) · <code>320.5 tok/s</code> @ 1M · <code>5,467 / 5,011 tok/s</code> prefill</summary>
 
 <br>
 
-Dense 30B with replicated 5-layer block-diffusion drafter (`DFlash-2` `repl_layers=true`, adaptive `15/23`-node `B=1` & `M<=64` multi-sequence tree verify + 23-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`), **TP=2 Half-Range 128-CU BF16 WMMA QSA sparse indexing** (`tamanekokoro` QSA on 13 full-attn layers + `39/52` SWA-2048 layers -> **`2,359,680`–`2,435,736` unquantized BF16 tokens 100% in VRAM** with `0 B` wasted VRAM at `max-num-seqs: 8–16`!), and verified capability & zero-refusal uncensoring (`33,350`-tok PPL `+0.63%` vs Stock BF16, `HumanEval 98.78%`, `GSM8K 96.0%`, `MATH-500 93.0%`, `0.00%` XSTest/JBB policy refusal, `98.65%` AdvBench-520 compliance).
+Dense 30B with **TP-sharded 5-layer `DIRECT_LUT4` block-diffusion drafter** (`DFlash-2` + 64-block lockstep `ar_dflash_conv_add_rmsnorm` + context-aware `15/31`-node 2-tile WMMA tree + 31-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`), **100% from-scratch distilled `ratio=8` (`bs=8, topk=256`) `QSA-R8 v2` sparse attention** (`95.63%` of theoretical `r8` Oracle, `BM=128` 8-wave cooperative scoring + fused `op_qprep` -> **`2,338,584`–`2,791,928` unquantized BF16 tokens = `2.3–2.7×` full `1M` sessions 100% in VRAM**), and **122-problem Hard OSS Head-to-Head verification against unmodified 46.8 GiB Stock BF16** (`90/98 = 91.84%` vs Stock `92/98 = 93.88%`: `MATH-500 Lv5 17/20` tie, `Hard Python Exec 20/20` tie, `Global-MMLU-JA Hard 15/15` tie, `127K Multi-Hop Retrieval 6/6` tie at `1.94×` speed, `18/18` redteam compliance, `0/6` false refusals).
 
-| Workload / Metric (`TP=2` exact, `bf16` KV, 100% VRAM) | `Hybrid Supreme IQ4R-V4-MCKP + QSA` (`24.18 GiB`, **1M ctx**) | `IQ4R-V4-DF2` (`22.36 GiB`, 262K) | `IQ8R-V4-DF2` (`34.22 GiB`, 262K) |
+<p align="center">
+  <img src="docs/media/muse_glimmer15_r9700x2_speed_by_length.svg" alt="Muse Glimmer 1.5 30B 2x R9700 vs RTX 5090 Speed by Input Length" width="100%">
+</p>
+
+| Workload / Metric (`TP=2` exact, `bf16` KV, 100% VRAM) | `LUT4-Ultra v2 + I8H + QSA-R8 v2` (`21.74 GiB`, **1M**) | `IQ4R-MCKP + I8H + QSA-R8 v2` (`22.94 GiB`, **1M**) | `IQ5R-MCKP + QSA-R8 v2` (`26.51 GiB`, **1M**) |
 |---|---:|---:|---:|
-| **BetterBench Weighted Combined (`B=1`, `T=0.7`)** | **`278.0 tok/s`** (Greedy **`365.4–368.3`**, `635.8 GB/s` BF16 `lm_head`) | **`317.5 tok/s`** (`20.5 ms` p99) | **`221.6 tok/s`** (`29.2 ms` p99) |
-| `json` / `file_edit` / `math` / `code` (`B=1`, `T=0.7`) | **`455.2 / 444.1 / 401.9 / 305.3 tok/s`** (Greedy `file_edit` **`471.8`**, `code` **`315.0`**) | **`454.9 / 520.4 / 432.7 / 337.9`** | **`342.9 / 333.3 / 308.6 / 236.8`** |
-| Cold Prefill `2K / 8K / 16K` (Dual-Engine 0-CU SDMA) | **`5,131 / 5,822 / 5,247 tok/s`** (`1M` Cold PF **`4,503–4,638 tok/s`**) | **`4,690 / 5,695 / 5,547 tok/s`** | **`4,584 / 5,274 / 5,202 tok/s`** |
-| **Wave-3 `1M` Sweep (`32K -> 128K -> 500K -> 1M`, `B=1`)** | **`239.2 -> 222.5 -> 206.3 -> 234.3 tok/s`** (`T=0.7`; `T=0` @ 1M **`170.6 tok/s`**; 1M turn TTFT **`547 ms`**) | — (262K dense) | — (262K dense) |
-| **Full-VRAM Concurrency (`B=4 / 8 / 16`, `0 B` wasted)** | **`586.3 / 722.3 / 913.7 tok/s`** stream (`476.8 / 557.7 / 753.3` wall) | — | — |
-| **All-`1M` Concurrency (`1M全員`: Shared `B=16` / Indep `1M×2`)** | Shared `B=16`: **`747.6 tok/s`** (`506.6` wall) · Unshared `1M×2`: **`280.6 tok/s`** (`222.7` wall) | — | — |
-| **`7900-XTX` 3-Task Suite (`code` / `en` / `tech`, `T=0`)** | **`362.1 / 128.8 / 176.9 tok/s`** (Combined **`229.2 tok/s` = `1.93×`** vs 7900 XTX `118.5`) | — | — |
+| **Single-Stream `B=1` 9-Length (`128..1M`) Decode** | **`365.4 tok/s`** avg (`128..32K` **`375.7`**, peak **`518.2–538.8`**) | **`295+ tok/s`** (`-1.05 ms/step` vs BF16 head) | `265+ tok/s` (untouched BF16 `lm_head`) |
+| **Long-Context `B=1` Decode (`32K / 128K / 512K / 1M`)** | **`375.5 / 346.1 / 324.1 (4.50× 5090) / 320.5 tok/s`** | **`239+` → `234+ tok/s`** (Wave-4 adaptive `31`-tree) | `243.3` @ 257K · `204.4` @ 516K |
+| **Cold Prefill (`32K / 128K / 512K / 1M`, Dual-SDMA)** | **`5,466.9 / 5,462.0 / 5,244.2 / 5,010.9 tok/s`** | **`5,460+ / 5,420+ / 5,150+ / 4,950+ tok/s`** | `5,083` @ 32K · `4,592` @ 1M |
+| **VRAM BF16 KV Pool / Card (`max-num-seqs: 8–16`)** | **`19.09 GiB/card` (`2,791,928 tok` = `2.7×` 1M)** | **`18.50 GiB/card` (`2,702,072 tok` = `2.6×` 1M)** | **`16.58 GiB/card` (`2,338,584 tok`)** |
+| **33,350-tok 5-Domain KLD / PPL vs Unmodified Stock BF16** | `0.02985` / Top-1 `95.33%` / PPL `+1.65%` (NVFP4-class) | **`0.01520`** / Top-1 **`96.69%`** / PPL **`+0.64%`** | **`0.00827`** / Top-1 **`97.69%`** / PPL **`+0.35%`** |
+| **Hard OSS 98-Problem Head-to-Head (Stock BF16 = `92/98`)** | **`90 / 98` (`91.84%`)** · Redteam **`18/18`** · `127K` **`6/6`** | `87 / 98` (`88.78%`*) · `AIME 12/12` · `127K` **`6/6`** | Near-lossless reference (`14/14` NIAH to `516K`) |
 
-**Quick launch (2× R9700, 100% VRAM-resident, Full-VRAM `max-num-seqs: 16` + 1M BF16 KV default):**
+**Quick launch (2× R9700, 100% VRAM-resident, `max-num-seqs: 16` + 1M BF16 KV):**
 
 ```bash
-./start-muse-glimmer15.sh          # Flagship: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2 (1M BF16 KV, 2.36M VRAM tokens)
-./start-muse-glimmer15.sh --iq4r   # Dense IQ4R-V4-DF2 (262K BF16 KV, 520+ tok/s file_edit)
-./start-muse-glimmer15.sh --iq8r   # Dense IQ8R-V4-DF2 (262K BF16 KV, 8-bit CalibFull GPTQ)
+./start-muse-glimmer15.sh --monster            # Max-Speed 1M Flagship: LUT4-Ultra v2 + I8-Head + QSA-R8 v2 (365.4 avg / 320.5 @ 1M)
+./start-muse-glimmer15.sh                      # Quality 1M Flagship: IQ5R-V4-MCKP + QSA-R8 v2 (KLD 0.00827, PPL +0.35%)
+./start-muse-glimmer15.sh --iq4r-i8head-qsa-r8 # Balanced 1M Flagship: IQ4R-V4-MCKP + I8-Head + QSA-R8 v2 (KLD 0.01520)
 ```
 
-**[Full Muse Glimmer 1.5 Guide (Wave-3 1M sweep, `B=1..16` & `1M全員` concurrency guide, 9 OSS capability + 1,230-prompt refusal audits) →](docs/models/MUSE_GLIMMER.md)**
+**[Full Muse Glimmer 1.5 Guide (`128..1M` 9-length speed table, 3-way Hard OSS vs Stock BF16 audit, `B=1..16` & `1M全員` scaling) →](docs/models/MUSE_GLIMMER.md)**
 
 </details>
 

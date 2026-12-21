@@ -162,6 +162,43 @@ __device__ __forceinline__ float rb_ratio(const Ctx& c, uint32_t r, uint32_t kb)
     }
 }
 
+__device__ __forceinline__ uint32_t lut4_low(uint32_t d, uint32_t t0, uint32_t t1,
+                                             uint32_t t2, uint32_t t3) {
+    const uint32_t idx7 = d & 0x07070707u;
+    const uint32_t lo4  = __builtin_amdgcn_perm(t1, t0, idx7);
+    const uint32_t hi4  = __builtin_amdgcn_perm(t3, t2, idx7);
+    const uint32_t mask = ((d >> 3) & 0x01010101u) * 0xFFu;
+    return (lo4 & ~mask) | (hi4 & mask);
+}
+__device__ __forceinline__ uint32_t lut4_high(uint32_t d, uint32_t t0, uint32_t t1,
+                                              uint32_t t2, uint32_t t3) {
+    const uint32_t idx7 = (d >> 4) & 0x07070707u;
+    const uint32_t lo4  = __builtin_amdgcn_perm(t1, t0, idx7);
+    const uint32_t hi4  = __builtin_amdgcn_perm(t3, t2, idx7);
+    const uint32_t mask = ((d >> 7) & 0x01010101u) * 0xFFu;
+    return (lo4 & ~mask) | (hi4 & mask);
+}
+__device__ __forceinline__ Stage8 lut4_stage8(uint4 u, uint32_t t0, uint32_t t1,
+                                              uint32_t t2, uint32_t t3) {
+    Stage8 s;
+    s.v = make_uint4(lut4_low(u.x, t0, t1, t2, t3), lut4_high(u.x, t0, t1, t2, t3),
+                     lut4_low(u.y, t0, t1, t2, t3), lut4_high(u.y, t0, t1, t2, t3));
+    s.w = make_uint4(lut4_low(u.z, t0, t1, t2, t3), lut4_high(u.z, t0, t1, t2, t3),
+                     lut4_low(u.w, t0, t1, t2, t3), lut4_high(u.w, t0, t1, t2, t3));
+    return s;
+}
+struct Lut4Tab { uint32_t t0, t1, t2, t3; };
+__device__ __forceinline__ Lut4Tab lut4_load_tab(const uint8_t* W, uint32_t N, uint32_t nkb) {
+    constexpr Form f{ kTable, 4, 0, 0, 0, kBf16, 0 };
+    const uint32_t* tb4 = (const uint32_t*)(W + aux_off(f, N, (int64_t)nkb * 128));
+    return {
+        (uint32_t)__builtin_amdgcn_readfirstlane(tb4[0]),
+        (uint32_t)__builtin_amdgcn_readfirstlane(tb4[1]),
+        (uint32_t)__builtin_amdgcn_readfirstlane(tb4[2]),
+        (uint32_t)__builtin_amdgcn_readfirstlane(tb4[3]),
+    };
+}
+
 /* H16: a tcq_rb trellis's state values staged as f16 (exact for int8), so a value's product with
  * its ratio is one mixed-precision fma instead of a conversion and a multiply; twice the LDS, which
  * the GEMV has to spare and the tiles do not. */
@@ -170,6 +207,7 @@ struct Dec {
     static constexpr uint32_t B = F::B;
     static constexpr bool TR = is_trellis(F::KIND), GRID = F::KIND == kGrid;
     static constexpr bool MAD = F::KIND == kTrellisMad;   /* values computed, no table */
+    static constexpr bool DIRECT_LUT4 = (F::KIND == kTable && B == 4u && F::LV == 0u && F::L == 0u && F::LRB == 0u && F::SC == kBf16);
     static constexpr uint32_t LANE_BITS = GRID ? (64u >> F::LV) * B : 64u * B;
     /* A grid lane segment may start mid-dword: read the dword-aligned window covering it. */
     static constexpr bool ALIGNED = LANE_BITS % 32u == 0u;
@@ -278,6 +316,21 @@ struct Dec {
         Raw r;
         constexpr size_t ub = 4u * LANE_BITS;
         const uint8_t* unit = c.W + ((size_t)rt * c.nkb + kb) * ub;
+        if constexpr (DIRECT_LUT4) {
+            (void)rp;
+            const uint8_t* su = unit + (size_t)lane * 16u;
+            if (live) {
+                const uint4 u0 = *(const uint4*)su;
+                const uint4 u1 = *(const uint4*)(su + 512u);
+                r.d[0] = u0.x; r.d[1] = u0.y; r.d[2] = u0.z; r.d[3] = u0.w;
+                r.d[4] = u1.x; r.d[5] = u1.y; r.d[6] = u1.z; r.d[7] = u1.w;
+            } else {
+                #pragma unroll
+                for (uint32_t i = 0; i < 8; ++i) r.d[i] = 0u;
+            }
+            r.p[0] = 0u;
+            return r;
+        }
         if constexpr (ALIGNED) {
             load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
         } else {
@@ -521,6 +574,11 @@ struct Dec {
                                                       uint8_t* tr, uint32_t lane, uint32_t rt,
                                                       uint32_t kb) {
         rows_to_tr<UNS>(r, c, mad_const(c), ratio, tr, lane, rt, kb);
+    }
+
+    __device__ __forceinline__ static void frag_direct(const Raw& r, const Lut4Tab& lt, Stage8 (&s)[2]) {
+        s[0] = lut4_stage8(make_uint4(r.d[0], r.d[1], r.d[2], r.d[3]), lt.t0, lt.t1, lt.t2, lt.t3);
+        s[1] = lut4_stage8(make_uint4(r.d[4], r.d[5], r.d[6], r.d[7]), lt.t0, lt.t1, lt.t2, lt.t3);
     }
 };
 

@@ -484,6 +484,131 @@ void qsa_score_mx_bm64_kernel(QSA_SCORE_MX_PARAMS) {
                                   bk_ld, bt_ld, out_ld, vec);
     if (CH::on) r4d_chain_done();
 }
+
+constexpr int kBm128Waves = 8;
+
+/* 8-wave cooperative BM=128 matrix form for single-sequence prefill windows (M >= 96):
+ * all 8 waves (256 threads = 128 query rows per workgroup) share one 16x128 BF16 bkey tile in
+ * 4.25 KiB LDS, loaded via a single 16-byte uint4 coalesced burst per thread (16 consecutive
+ * lanes per 256-byte page row, cutting bkey GDDR6 reads in half vs BM=64 while using 4 fewer
+ * prefetch VGPRs per thread). 0-ULP bit-identical to qsa_score_mx_body. */
+template <int HEADS>
+__device__ __forceinline__ void qsa_score_mx_bm128_body(QSA_SCORE_MX_PARAMS) {
+    __shared__ __align__(16) unsigned short s_bk[16][136];
+    __shared__ unsigned s_absent;
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1), wave = tid >> 5;
+    const int half = lane >> 4, col = lane & 15;
+    const int m_wg = (int)blockIdx.y * (kBm128Waves * kMxQ);
+    const int m0   = m_wg + wave * kMxQ;
+    const int wb0  = (int)blockIdx.x * tpw * 16;
+    if (nseq <= 0) return;
+    const int c0 = cu[0], c1 = cu[1];
+    const int n_phys = nc[0] < bt_w ? nc[0] : bt_w;
+    int nbs = n_phys - b_off;
+    if (nbs < 0) nbs = 0;
+    if (nbs > nb) nbs = nb;
+    if (m_wg >= M || m_wg >= c1 || m_wg + kBm128Waves * kMxQ <= c0 || wb0 >= nbs) return;
+
+    const float inv = rsqrtf((float)(kMxKS * 16));
+    const int bend  = wb0 + tpw * 16 < nbs ? wb0 + tpw * 16 : nbs;
+    const int row   = m0 + col;
+    const bool live = row >= c0 && row < c1 && row < M;
+
+    v8bf qf[HEADS][kMxKS];
+    {
+        int qr = row < M ? row : (M - 1);
+        if (qr < 0) qr = 0;
+        const unsigned short* qp = q + (size_t)qr * q_ld + 4 * half;
+#pragma unroll
+        for (int h = 0; h < HEADS; ++h)
+#pragma unroll
+            for (int ks = 0; ks < kMxKS; ++ks) qf[h][ks] = fragP(qp + h * kMxKS * 16 + ks * 16);
+    }
+
+    const int32_t* tab = bt + b_off;
+    const int ld_r = tid >> 4;          /* 0..15: block in tile */
+    const int ld_c = (tid & 15) << 3;   /* 0, 8, .., 120: 8 bf16 (16 B = 1 uint4) per lane */
+
+    {
+        const int pg0 = (wb0 + ld_r < bend) ? tab[wb0 + ld_r] : -1;
+        const uint4 u0 = *(const uint4*)(bk + (size_t)(pg0 >= 0 ? pg0 : 0) * bk_ld + ld_c);
+        *(uint4*)(&s_bk[ld_r][ld_c]) = u0;
+        if (wave == 0) {
+            const int pgw = (wb0 + col < bend) ? tab[wb0 + col] : -1;
+            const unsigned ab = (unsigned)__ballot(pgw < 0) & 0xFFFFu;
+            if (lane == 0) s_absent = ab;
+        }
+    }
+    lds_barrier();
+
+    for (int b0 = wb0; b0 < bend; b0 += 16) {
+        const unsigned absent = s_absent;
+        const int bn = b0 + 16;
+        uint4 n0 = make_uint4(0, 0, 0, 0);
+        unsigned ab_next = 0u;
+        if (bn < bend) {
+            const int pgn = (bn + ld_r < bend) ? tab[bn + ld_r] : -1;
+            n0 = *(const uint4*)(bk + (size_t)(pgn >= 0 ? pgn : 0) * bk_ld + ld_c);
+            if (wave == 0) {
+                const int pgw = (bn + col < bend) ? tab[bn + col] : -1;
+                ab_next = (unsigned)__ballot(pgw < 0) & 0xFFFFu;
+            }
+        }
+
+        const unsigned short* kp = &s_bk[col][4 * half];
+        v8bf kf[kMxKS];
+#pragma unroll
+        for (int ks = 0; ks < kMxKS; ++ks) kf[ks] = fragP(kp + ks * 16);
+
+        v8f acc[HEADS];
+#pragma unroll
+        for (int h = 0; h < HEADS; ++h)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[h][e] = 0.0f;
+#pragma unroll
+        for (int ks = 0; ks < kMxKS; ++ks)
+#pragma unroll
+            for (int h = 0; h < HEADS; ++h) acc[h] = mma(kf[ks], qf[h][ks], acc[h]);
+
+        if (live) {
+            float v[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                float s = 0.0f;
+#pragma unroll
+                for (int h = 0; h < HEADS; ++h) s += fmaxf(acc[h][e], 0.0f);
+                v[e] = ((absent >> (8 * half + e)) & 1u) ? -INFINITY : s * inv;
+            }
+            float* op = out + (size_t)row * out_ld + b0 + 8 * half;
+            if (vec && b0 + 16 <= bend) {
+                *(float4*)op       = make_float4(v[0], v[1], v[2], v[3]);
+                *(float4*)(op + 4) = make_float4(v[4], v[5], v[6], v[7]);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    if (b0 + 8 * half + e < bend) op[e] = v[e];
+            }
+        }
+
+        if (bn < bend) {
+            lds_barrier();
+            *(uint4*)(&s_bk[ld_r][ld_c]) = n0;
+            if (tid == 0) s_absent = ab_next;
+            lds_barrier();
+        }
+    }
+}
+
+template <int HEADS, class CH>
+__global__ __launch_bounds__(kBm128Waves * kWave)
+void qsa_score_mx_bm128_kernel(QSA_SCORE_MX_PARAMS) {
+    if (CH::on) r4d_chain_wait();
+    qsa_score_mx_bm128_body<HEADS>(q, bk, bt, cu, nc, out, M, nb, bt_w, b_off, nseq, tpw, q_ld,
+                                   bk_ld, bt_ld, out_ld, vec);
+    if (CH::on) r4d_chain_done();
+}
 #undef QSA_SCORE_MX_PARAMS
 
 /* 4-wave cooperative BM=64 matrix form for multi-sequence (nseq >= 2, M > 16) shared-prefix 1M:
@@ -754,6 +879,32 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
             const unsigned gx = (unsigned)((tiles + tpb - 1) / tpb);
             static const bool bm64m_on = !std::getenv("RADIANCE_NO_BM64M");
         if (use_bm64 && (nseq == 1 || bm64m_on)) {
+            static const bool bm128_on = !std::getenv("RADIANCE_NO_BM128");
+            if (nseq == 1 && bm128_on && M >= 96) {
+                const long long qt128 = (M + 127) / 128;
+                long long tpb128 = (tiles * qt128 + 255) / 256;
+                if (tpb128 < kMxMinTiles) tpb128 = kMxMinTiles;
+                const unsigned gx128 = (unsigned)((tiles + tpb128 - 1) / tpb128);
+#define RAD_QSA_BM128_E(H, CH_)                                                                   \
+                emit_rc = R4D_EMIT(stream, (qsa_score_mx_bm128_kernel<H, CH_>),                   \
+                                   dim3(gx128, (unsigned)qt128), dim3(kBm128Waves * kWave), 0,    \
+                                   (const unsigned short*)q, (const unsigned short*)bk,           \
+                                   (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,    \
+                                   (float*)out, M, nb, bt_w, b_off, nseq, (int)tpb128, q_ld,      \
+                                   bk_ld, bt_ld, out_ld, vec)
+#define RAD_QSA_BM128(H)                                                                          \
+                do { if (chain) RAD_QSA_BM128_E(H, r4dchain); else RAD_QSA_BM128_E(H, R4dUnchained); } while (0)
+                switch (heads) {
+                    case 1: RAD_QSA_BM128(1); break;
+                    case 2: RAD_QSA_BM128(2); break;
+                    case 3: RAD_QSA_BM128(3); break;
+                    case 4: RAD_QSA_BM128(4); break;
+                    default: return R4D_NO(RAD_E_SHAPE);
+                }
+#undef RAD_QSA_BM128
+#undef RAD_QSA_BM128_E
+                return emit_rc;
+            }
             if (nseq == 1) {
 #define RAD_QSA_BM64_E(H, CH_)                                                                    \
                 emit_rc = R4D_EMIT(stream, (qsa_score_mx_bm64_kernel<H, CH_>),                    \

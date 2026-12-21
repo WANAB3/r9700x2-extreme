@@ -2413,6 +2413,26 @@ int Engine::step_loop() {
             }
         }
 
+        if (tree_ && !so.accepted.empty()) {
+            if (tree_acc_ema_.size() < (size_t)cfg_.max_seqs) {
+                tree_acc_ema_.resize((size_t)cfg_.max_seqs, 5.8f);
+                tree_acc_seq_.resize((size_t)cfg_.max_seqs, 0);
+                tree_narrow_.resize((size_t)cfg_.max_seqs, 1);
+            }
+            for (size_t j = 0; j < plan.e.size() && j < so.accepted.size(); ++j) {
+                const StepEntry& pe = plan.e[j];
+                if (pe.n_spec > 0 && j < so.first_row.size() && so.first_row[j] >= 0 &&
+                    pe.card >= 0 && (size_t)pe.card < tree_acc_ema_.size()) {
+                    if (tree_acc_seq_[(size_t)pe.card] != pe.seq) {
+                        tree_acc_seq_[(size_t)pe.card] = pe.seq;
+                        tree_acc_ema_[(size_t)pe.card] = (float)so.accepted[j];
+                    } else {
+                        tree_acc_ema_[(size_t)pe.card] =
+                            0.55f * tree_acc_ema_[(size_t)pe.card] + 0.45f * (float)so.accepted[j];
+                    }
+                }
+            }
+        }
         Scheduler::StepResult res{};
         res.n_seq      = (int)plan.e.size();
         res.n_accepted = so.accepted.data();
