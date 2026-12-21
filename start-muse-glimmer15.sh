@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Launch Meta Muse Glimmer 1.5 30B
-#   Flagship: Hybrid Supreme Uncensored (5dom_rho1_a20_1p) + IQ5R-V4-MCKP (5.45 bpw) + 100% Scratch QSA-R8 v2 (ratio=8) + DFlash-2 (1M BF16 KV in VRAM)
-#   Also supports: Hybrid Supreme BF16x12 Lossless + QSA, Stock BF16x12 / IQ8R-V4-Plus / IQ6R/IQ5R/IQ4R-V4-MCKP, and IQ4R-V4 / IQ8R-V4
+# Launch Meta Muse Glimmer 1.5 30B (Pre-built .rad repo: https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)
+#   --monster / --fast   : DIRECT_LUT4 Ultra v2 (4.19 bpw, 21.74 GiB) + I8-Head + QSA-R8 v2 + LUT4-DFlash-2 (365.4 tok/s avg / 320.5 @ 1M, 2.79M BF16 KV tok)
+#   (default)            : IQ5R-V4-MCKP (5.45 bpw, 26.51 GiB) + BF16-Head + QSA-R8 v2 + DFlash-2 (KLD 0.00827, PPL +0.35%, 2.34M BF16 KV tok)
+#   --iq4r-i8head-qsa-r8 : IQ4R-V4-MCKP (4.65 bpw, 22.94 GiB) + I8-Head + QSA-R8 v2 + DFlash-2 (KLD 0.01520, PPL +0.64%, 2.70M BF16 KV tok)
+#   Also supports: --iq4r-qsa-r8 (24.17 GiB), --hybrid-lossless (BF16x12 + QSA-R8 v2, 46.90 GiB), Stock BF16x12 / IQ8R-V4-Plus / MCKP, and Dense IQ4R-V4 / IQ8R-V4
 # on 2x AMD Radeon AI PRO R9700 (TP=2, 100% VRAM-resident, BF16 KV cache, Dual-Engine P2P SDMA)
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -84,9 +86,14 @@ case "$QUANT" in
     DEFAULT_MAX_SEQS="16"
     ;;
   hybrid-bf16x12-qsa)
-    DEFAULT_MODEL="/mnt/hdd20t/models/muse15-quant/rad/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-df2.rad"
-    BASE_CFG="$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-bf16x12-qsa.yaml"
-    PLACEHOLDER="/path/to/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-df2.rad"
+    DEFAULT_MODEL="/mnt/hdd20t/models/muse15-quant/rad/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-r8v2-df2.rad"
+    if [ -f "$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-bf16x12-qsa-r8.yaml" ]; then
+      BASE_CFG="$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-bf16x12-qsa-r8.yaml"
+      PLACEHOLDER="/path/to/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-r8v2-df2.rad"
+    else
+      BASE_CFG="$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-bf16x12-qsa.yaml"
+      PLACEHOLDER="/path/to/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-df2.rad"
+    fi
     ;;
   bf16x12)
     DEFAULT_MODEL="/mnt/hdd20t/models/muse15-quant/rad/muse-glimmer-1.5-30b-bf16x12-df2.rad"
@@ -125,8 +132,19 @@ case "$QUANT" in
     ;;
 esac
 
-if [ -z "${MUSE_MODEL:-}" ] && [ ! -f "$DEFAULT_MODEL" ] && [ -f "$HOME/models/rad/$(basename "$DEFAULT_MODEL")" ]; then
-  DEFAULT_MODEL="$HOME/models/rad/$(basename "$DEFAULT_MODEL")"
+if [ -z "${MUSE_MODEL:-}" ] && [ ! -f "$DEFAULT_MODEL" ]; then
+  _BASE_RAD="$(basename "$DEFAULT_MODEL")"
+  for _CAND in \
+    "$DIR/muse15-hybrid-supreme-qsa-r8/radiance/$_BASE_RAD" \
+    "$DIR/muse15-hybrid-supreme-qsa-r8/$_BASE_RAD" \
+    "$HOME/models/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8/radiance/$_BASE_RAD" \
+    "$HOME/models/radiance/$_BASE_RAD" \
+    "$HOME/models/rad/$_BASE_RAD"; do
+    if [ -f "$_CAND" ]; then
+      DEFAULT_MODEL="$_CAND"
+      break
+    fi
+  done
 fi
 MODEL_PATH="${MUSE_MODEL:-$DEFAULT_MODEL}"
 CVEC_PATH="${MUSE_CVEC:-$HOME/models/Muse-Glimmer-1.5-30B-refusal-direction/Muse-Glimmer-1.5-30B-refusal-direction.gguf}"

@@ -1,15 +1,16 @@
-# Meta Muse Glimmer 1.5 30B Uncensored + QSA + Official DFlash-2 (1M BF16 KV)
+# Meta Muse Glimmer 1.5 30B Uncensored + QSA-R8 v2 + Official DFlash-2 (1M BF16 KV)
 
-[← Back to README](../../README.md) · [Install Guide](../INSTALL.md) · **English** | [日本語](../ja/models/MUSE_GLIMMER.md)
+[← Back to README](../../README.md) · [Install Guide](../INSTALL.md) · [Hugging Face Models (`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`)](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8) · **English** | [日本語](../ja/models/MUSE_GLIMMER.md)
 
-**100% VRAM-resident** on **2× AMD Radeon AI PRO R9700 (`64 GiB` VRAM, `0 B` host weight offload)** up to **`1,048,576` (`1M`) unquantized BF16 KV cache**. With `max-num-seqs: 8–16` (`gpu-headroom-mib: 704`), Radiance claims **`17.63–17.69 GiB/card` (`35.3 GiB` total KV, `unusable: 0 B` = zero wasted VRAM)** holding **`2,359,680`–`2,435,736` unquantized BF16 tokens simultaneously in VRAM** (plus `32 GiB` DDR5 `prefix-cache-mib` holding another `~2.3M` cached tokens), pairing the replicated 5-layer block-diffusion drafter (`DFlash-2` `repl_layers=true`, adaptive `15/23`-node `B=1` & `M<=64` multi-sequence tree + 23-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`) with **TP=2 Half-Range 128-CU BF16 WMMA QSA sparse attention** (`tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer` on all 13 full-attention layers `3,7,...,51`) and OSS-audited zero-refusal orthogonal uncensoring.
+**100% VRAM-resident** on **2× AMD Radeon AI PRO R9700 (`64 GiB` VRAM, `0 B` host weight offload)** up to **`1,048,576` (`1M`) unquantized BF16 KV cache**. With `max-num-seqs: 8–16` (`gpu-headroom-mib: 704`), Radiance allocates **`16.58–19.09 GiB/card` (`33.2–38.2 GiB` total KV, `unusable: 0 B`)** holding **`2,338,584`–`2,791,928` unquantized BF16 tokens simultaneously in VRAM** (`2.3–2.7×` full `1M`-token sessions, plus `32 GiB` DDR5 `prefix-cache-mib` holding another `~2.3M` cached tokens), pairing our **TP-sharded 5-layer `DIRECT_LUT4` block-diffusion drafter** (`DFlash-2` + 64-block lockstep `ar_dflash_conv_add_rmsnorm` + context-aware `15/31`-node 2-tile WMMA tree + 31-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`) with **100% from-scratch distilled `ratio=8` (`block_size=8, topk=256`) `QSA-R8 v2` sparse attention** (`95.63%` of theoretical `r8` Oracle across all 13 full-attention layers `3,7,...,51`) and `5dom_rho1_a20_1p` curvature-weighted orthogonal uncensoring.
 
-- **KV efficiency at 1M context:** GQA `32:2` + `39/52` sliding-window (`SWA-2048`) layers + `13/52` full-attention QSA layers (`budget=2048, block_size=4`) consume only **`7.31 KiB/token` per GPU** (`7.60 GiB/card` per `1,048,576`-token BF16 session, allowing **2 completely independent `1M`-token sessions** or **16 shared-prefix `1M`-token sessions** simultaneously in 100% VRAM!).
-- **Flagship & CalibFull GPTQ containers:**
-  - **`Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2` (`24.18 GiB`, 1M Full-VRAM Flagship)**: `5dom_rho1_a20_1p` orthogonal 5-domain curvature-weighted uncensored bake (`Q_prot < 1e-16`, `33,350`-token PPL `+0.63%` vs Stock BF16, Top-1 `96.69%`) + Fisher-MCKP `~4.65 bpw` mixed `u4/u5/u6/u7 kTrellisMad` & Split-K=4 `i8` `attn_k/v` trunk + **untouched BF16 `lm_head`** (`635.8 GB/s` = `99.3%` GDDR6) + native QSA indexer + replicated `group=128` rotated-`i8` DFlash-2 ([recipe](../../data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-df2.recipe), [config](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa.yaml)).
-  - **`IQ4R-V4-DF2` (`22.36 GiB`, 262K Dense Speed)**: Computed MAD-Trellis CalibFull GPTQ trunk (`i8` `lm_head`) + `group=128` rotated-`i8` DFlash-2 + runtime orthogonal refusal projection ([recipe](../../data/recipes/museglimmer-1.5-30b-iq4r-v4-df2.recipe)).
-  - **`IQ8R-V4-DF2` (`34.22 GiB`, 262K Dense 8-bit)**: 8-bit `group=128` FWHT-128 CalibFull GPTQ trunk + `group=128` rotated-`i8` DFlash-2 (`0.63%` Frobenius error) ([recipe](../../data/recipes/museglimmer-1.5-30b-iq8r-v4-df2.recipe)).
-  - Additional Fisher-MCKP & lossless recipes in [`data/recipes/`](../../data/recipes/) and [`configs/`](../../configs/): `IQ5R-V4-MCKP` (`~5.45 bpw`), `IQ6R-V4-MCKP` (`~6.45 bpw`), `IQ8R-V4-Plus` (`i8 dyn+cd2+ridge` + BF16 `lm_head`), and 0-ULP bit-exact `BF16x12` (`~46.1–46.9 GiB`, with or without QSA).
+- **KV efficiency at 1M context (`QSA-R8 v2`, `ratio=8`)**: GQA `32:2` + `39/52` sliding-window (`SWA-2048`) layers + `13/52` full-attention `QSA-R8 v2` layers (`budget=2048, block_size=8, topk=256`) cut `kv_qsa_bkey` footprint in half to **`6.91 KiB/token` per GPU** (`~6.91 GiB/card` per `1,048,576`-token BF16 session, allowing **2–3 completely independent `1M`-token sessions** or **16 shared-prefix `1M`-token sessions** simultaneously in 100% VRAM!).
+- **Pre-built Hugging Face containers ([`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)) & Tracked Recipes/Configs**:
+  - **`muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad` (`21.74 GiB`, 1M Monster-Speed Flagship, `--monster`)**: `DIRECT_LUT4 Ultra v2` (`4.19 bpw` hardware-direct `v_perm_b32` 4-bit WMMA LUT + Top-11 Fisher `I8` + Split-K=4 `I8` `attn_k/v` + GPTQ `cd=2` `I8` `lm_head`; `KLD 0.02985`, `90/98` Hard OSS vs `92/98` 46.8 GiB Stock BF16) + `QSA-R8 v2` + `DIRECT_LUT4` DFlash-2 (**`365.4 tok/s` 9-len avg / `518.2` peak / `320.5 tok/s` @ 1M**, `2.79M` BF16 KV tokens; [recipe](../../data/recipes/museglimmer-1.5-30b-lut4-ultra-i8head-lut4df2.recipe), [config](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml)).
+  - **`muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad` (`22.94 GiB`, 1M Balanced Near-Lossless Fast Flagship, `--iq4r-i8head-qsa-r8`)**: Fisher-MCKP `~4.65 bpw` trunk + GPTQ `cd=2` `I8` `lm_head` (`KLD 0.01520`, `Top-1 96.69%`, `PPL +0.64%`, `AIME 2024 12/12`, `2.70M` BF16 KV tokens; [recipe](../../data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-i8head-df2.recipe), [config](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8.yaml)).
+  - **`muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad` (`26.51 GiB`, 1M Quality Flagship, default / `--iq5r-qsa-r8`)**: Fisher-MCKP `~5.45 bpw` trunk + untouched BF16 `lm_head` (`KLD 0.00827`, `Top-1 97.69%`, `PPL +0.35%`, `2.34M` BF16 KV tokens; [recipe](../../data/recipes/museglimmer-1.5-30b-iq5r-v4-mckp-df2.recipe), [config](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq5r-v4-mckp-qsa-r8.yaml)).
+  - **`muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-r8v2-df2.rad` (`24.17 GiB`, 1M BF16-Head MCKP, `--iq4r-qsa-r8`)** & **`muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-r8v2-df2.rad` (`46.90 GiB`, 0-ULP Lossless + QSA-R8 v2, `--hybrid-lossless`)**.
+  - Dense 262K & additional recipes in [`data/recipes/`](../../data/recipes/) and [`configs/`](../../configs/): `IQ4R-V4-DF2` (`22.36 GiB`, `--iq4r`), `IQ8R-V4-DF2` (`34.22 GiB`, `--iq8r`), `IQ6R-V4-MCKP` (`~6.45 bpw`), `IQ8R-V4-Plus`, and Stock `BF16x12` (`--bf16x12`).
 
 ---
 
@@ -162,48 +163,81 @@ Because Muse Glimmer 1.5 uses **39 sliding-window layers (`W=2048`)** and **13 f
 
 ---
 
-## Conversion & Launch
+## Download, Conversion & Launch
 
-### 1. Convert with Full-Width BF16 CalibFull / Fisher-MCKP Hessians
+### 0. Download Pre-Built `.rad` Containers from Hugging Face (Recommended)
 
-Requires `meta-models/Muse-Glimmer-1.5-30B` (or the uncensored + QSA-merged HF checkpoint), `meta-models/Muse-Glimmer-1.5-30B-assistant` (`DFlash-2`), and (for stock checkpoints without baked orthogonal uncensoring) [`alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction`](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction).
+All five 1M-context `Hybrid Supreme + QSA-R8 v2 + DFlash-2` Radiance packages (plus BF16 safetensors + `model-qsa-indexer.safetensors`) are published at **[`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)**:
+
+| Model Variant | Hugging Face `.rad` Path | Size | Config YAML (`configs/...`) | Recipe (`data/recipes/...`) | Launcher Flag (`MUSE_QUANT`) |
+|---|---|---:|---|---|---|
+| **Monster-Speed 1M (`LUT4-Ultra v2 + I8H`)** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad` | `21.74 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml` | `data/recipes/museglimmer-1.5-30b-lut4-ultra-i8head-lut4df2.recipe` | `--monster` (`hybrid-lut4-qsa-r8`) |
+| **Balanced Fast 1M (`IQ4R-MCKP + I8H`)** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad` | `22.94 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8.yaml` | `data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-i8head-df2.recipe` | `--iq4r-i8head-qsa-r8` (`hybrid-iq4r-i8head-qsa-r8`) |
+| **Max-KV BF16-Head 1M (`IQ4R-MCKP`)** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-r8v2-df2.rad` | `24.17 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa-r8.yaml` | `data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-df2.recipe` | `--iq4r-qsa-r8` (`hybrid-iq4r-qsa-r8`) |
+| **Quality 1M (`IQ5R-MCKP`, Default)** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad` | `26.51 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq5r-v4-mckp-qsa-r8.yaml` | `data/recipes/museglimmer-1.5-30b-iq5r-v4-mckp-df2.recipe` | *(default)* / `--iq5r-qsa-r8` (`hybrid-iq5r-qsa-r8`) |
+| **0-ULP Lossless (`BF16-X12 + QSA-R8 v2`)** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-r8v2-df2.rad` | `46.90 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-bf16x12-qsa.yaml` | `data/recipes/museglimmer-1.5-30b-bf16x12-df2.recipe` | `--hybrid-lossless` (`hybrid-bf16x12-qsa`) |
 
 ```bash
-# 1M Flagship / Fisher-MCKP ~4.65 bpw + untouched BF16 lm_head + i8 attn_k/v + rotated-i8 DFlash-2
-CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-bytes 1048576 \
-  /path/to/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA \
-  --draft-model /path/to/Muse-Glimmer-1.5-30B-assistant \
-  --tokenizer /path/to/Muse-Glimmer-1.5-30B/tokenizer.json \
-  --chat-template /path/to/Muse-Glimmer-1.5-30B/chat_template.jinja \
-  --recipe data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-df2.recipe \
-  --set quantization_config.quant_method=compressed-tensors \
-  -o /path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-df2.rad
+# Download the Monster-Speed 1M Flagship (21.74 GiB, 365.4 tok/s avg / 320.5 tok/s @ 1M)
+hf download WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8 \
+  radiance/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad \
+  --local-dir ./muse15-hybrid-supreme-qsa-r8
 
-# Other available recipes in data/recipes/:
-#   museglimmer-1.5-30b-iq4r-v4-df2.recipe       (22.36 GiB, dense speed, i8 lm_head)
-#   museglimmer-1.5-30b-iq5r-v4-mckp-df2.recipe  (~5.45 bpw Fisher-MCKP + BF16 lm_head)
-#   museglimmer-1.5-30b-iq6r-v4-mckp-df2.recipe  (~6.45 bpw Fisher-MCKP + BF16 lm_head)
-#   museglimmer-1.5-30b-iq8r-v4-df2.recipe       (34.22 GiB, 8-bit CalibFull GPTQ)
-#   museglimmer-1.5-30b-iq8r-v4-plus-df2.recipe  (8-bit dyn+cd2+ridge + BF16 lm_head)
-#   museglimmer-1.5-30b-bf16x12-df2.recipe       (0-ULP bit-exact BF16x12)
+# Or download the Quality 1M Flagship (26.51 GiB, KLD 0.00827 / PPL +0.35%)
+hf download WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8 \
+  radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad \
+  --local-dir ./muse15-hybrid-supreme-qsa-r8
+```
+
+### 1. Convert from Safetensors with Full-Width BF16 CalibFull / Fisher-MCKP Hessians (Optional)
+
+Requires [`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8) (BF16 safetensors with baked `5dom_rho1_a20_1p` + `QSA-R8 v2`) and `meta-models/Muse-Glimmer-1.5-30B-DFlash-2` (`assistant`):
+
+```bash
+# Monster-Speed 1M Flagship: DIRECT_LUT4 Ultra v2 (~4.19 bpw) + GPTQ cd=2 I8 lm_head + DIRECT_LUT4 DFlash-2
+CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-bytes 1048576 \
+  /path/to/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8 \
+  --draft-model /path/to/Muse-Glimmer-1.5-30B-DFlash-2 \
+  --tokenizer /path/to/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8/tokenizer.json \
+  --chat-template /path/to/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8/chat_template.jinja \
+  --recipe data/recipes/museglimmer-1.5-30b-lut4-ultra-i8head-lut4df2.recipe \
+  --set quantization_config.quant_method=compressed-tensors \
+  -o /path/to/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad
+
+# Other recipes in data/recipes/:
+#   museglimmer-1.5-30b-iq4r-v4-mckp-i8head-df2.recipe (22.94 GiB, ~4.65 bpw MCKP + I8 lm_head)
+#   museglimmer-1.5-30b-iq4r-v4-mckp-df2.recipe        (24.17 GiB, ~4.65 bpw MCKP + BF16 lm_head)
+#   museglimmer-1.5-30b-iq5r-v4-mckp-df2.recipe        (26.51 GiB, ~5.45 bpw MCKP + BF16 lm_head)
+#   museglimmer-1.5-30b-iq6r-v4-mckp-df2.recipe        (~6.45 bpw Fisher-MCKP + BF16 lm_head)
+#   museglimmer-1.5-30b-iq4r-v4-df2.recipe             (22.36 GiB, 262K dense speed, I8 lm_head)
+#   museglimmer-1.5-30b-iq8r-v4-df2.recipe             (34.22 GiB, 262K dense 8-bit CalibFull GPTQ)
+#   museglimmer-1.5-30b-iq8r-v4-plus-df2.recipe        (8-bit dyn+cd2+ridge + BF16 lm_head)
+#   museglimmer-1.5-30b-bf16x12-df2.recipe             (46.90 GiB, 0-ULP bit-exact BF16x12)
 ```
 
 ### 2. Launch on 2× R9700
 
-[`start-muse-glimmer15.sh`](../../start-muse-glimmer15.sh) defaults to the **1M Full-VRAM Flagship (`Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2`, `max-model-len: 1048576`, `max-num-seqs: 16`)** and supports all dense and MCKP variants via flags:
+[`start-muse-glimmer15.sh`](../../start-muse-glimmer15.sh) automatically finds `.rad` containers downloaded into `./muse15-hybrid-supreme-qsa-r8/radiance/`, `$HOME/models/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8/radiance/`, `$HOME/models/radiance/`, or `$HOME/models/rad/` (or accepts an explicit `MUSE_MODEL=/path/to/model.rad`):
 
 ```bash
-# 1M Full-VRAM Flagship: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2 (2.36M BF16 tokens in VRAM)
+# Monster-Speed 1M Flagship: DIRECT_LUT4 Ultra v2 + I8-Head + QSA-R8 v2 (365.4 avg / 320.5 @ 1M, 2.79M BF16 tok)
+./start-muse-glimmer15.sh --monster
+
+# Quality 1M Flagship (default): IQ5R-V4-MCKP + QSA-R8 v2 (KLD 0.00827, PPL +0.35%, 2.34M BF16 tok)
 ./start-muse-glimmer15.sh
 
-# Dense 262K speed / 8-bit / higher-bpw MCKP / 0-ULP BF16x12 variants:
+# Balanced Near-Lossless Fast 1M Flagship: IQ4R-V4-MCKP + I8-Head + QSA-R8 v2 (KLD 0.01520, 2.70M BF16 tok)
+./start-muse-glimmer15.sh --iq4r-i8head-qsa-r8
+
+# Explicit MUSE_MODEL=/path/to/... override or direct radiance --config launch:
+MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad ./start-muse-glimmer15.sh --monster
+./build/bin/radiance --config configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml
+
+# Other 1M QSA-R8 & 262K Dense variants:
+./start-muse-glimmer15.sh --iq4r-qsa-r8      # Hybrid Supreme IQ4R-V4-MCKP + BF16 lm_head + QSA-R8 v2 (24.17 GiB)
+./start-muse-glimmer15.sh --hybrid-lossless  # Hybrid Supreme BF16x12 0-ULP + QSA-R8 v2 (46.90 GiB)
 ./start-muse-glimmer15.sh --iq4r             # Dense IQ4R-V4-DF2 (262K, 520+ tok/s file_edit)
 ./start-muse-glimmer15.sh --iq8r             # Dense IQ8R-V4-DF2 (262K, 8-bit CalibFull GPTQ)
-./start-muse-glimmer15.sh --iq4r-mckp        # Stock IQ4R-V4-MCKP + runtime refusal projection
-./start-muse-glimmer15.sh --iq5r-mckp        # Stock IQ5R-V4-MCKP (~5.45 bpw)
-./start-muse-glimmer15.sh --iq6r-mckp        # Stock IQ6R-V4-MCKP (~6.45 bpw)
-./start-muse-glimmer15.sh --iq8r-plus        # Stock IQ8R-V4-Plus (i8 dyn+cd2+ridge + BF16 lm_head)
-./start-muse-glimmer15.sh --hybrid-lossless  # Hybrid Supreme BF16x12 0-ULP + QSA
 ```
 
 <details>
@@ -213,12 +247,12 @@ CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-byt
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `MUSE_QUANT` | `hybrid-iq4r-qsa` | `hybrid-iq4r-qsa`, `hybrid-bf16x12-qsa`, `bf16x12`, `iq8r-v4-plus`, `iq6r-v4-mckp`, `iq5r-v4-mckp`, `iq4r-v4-mckp`, `iq4r`, or `iq8r` |
-| `MUSE_MODEL` | Per-variant default `.rad` path | Override path to `.rad` container |
+| `MUSE_QUANT` | `hybrid-iq5r-qsa-r8` | `hybrid-lut4-qsa-r8` (`--monster`), `hybrid-iq5r-qsa-r8`, `hybrid-iq4r-i8head-qsa-r8`, `hybrid-iq4r-qsa-r8`, `hybrid-iq4r-qsa`, `hybrid-bf16x12-qsa`, `bf16x12`, `iq8r-v4-plus`, `iq6r-v4-mckp`, `iq5r-v4-mckp`, `iq4r-v4-mckp`, `iq4r`, or `iq8r` |
+| `MUSE_MODEL` | Auto-discovered `.rad` path | Explicit override path to `.rad` container |
 | `MUSE_CVEC` | `$HOME/models/.../Muse-Glimmer-1.5-30B-refusal-direction.gguf` | Path to runtime refusal direction GGUF (used by non-baked stock variants) |
-| `MUSE_UNCENSORED` | `1` | Set `0` to disable runtime orthogonal refusal projection |
-| `MAX_MODEL_LEN` | `1048576` (`hybrid-iq4r-qsa`) / `262144` (others) | Context length (`bf16` KV) |
-| `MAX_NUM_SEQS` | `16` (`hybrid-iq4r-qsa`) / `2` (others) | Max concurrent sequences (`8` for max `2.44M` unshared VRAM tokens) |
+| `MUSE_UNCENSORED` | `1` | Set `0` to disable runtime orthogonal refusal projection on stock variants |
+| `MAX_MODEL_LEN` | `1048576` (`hybrid-*-qsa*`) / `262144` (others) | Context length (`bf16` KV) |
+| `MAX_NUM_SEQS` | `16` (`hybrid-*-qsa*`) / `2` (others) | Max concurrent sequences (`8` for max `2.79M` unshared VRAM tokens) |
 | `PORT` | `8080` | HTTP server port |
 | `RADIANCE_P2P_SDMA` | `1` | Dual-Engine 0-CU Hardware SDMA 2-shot P2P prefill (`0` falls back to shader P2P) |
 
@@ -228,6 +262,7 @@ CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-byt
 
 ## Key Lossless RDNA4 & `core/` Optimizations
 
+- **Wave-4 Hardware-Direct `DIRECT_LUT4` (`583 GB/s`), 8-Wave Cooperative `BM=128` QSA-R8, Lockstep 64-Block `ar_dflash_conv_add_rmsnorm` & `15/31`-Node Adaptive 2-Tile WMMA Tree**: Eliminates 340-VALU `kTrellisMad` hash unpacking and LDS transpose barriers via pre-interleaved WMMA-fragment 4-bit `v_perm_b32` LUT decode (`DIRECT_LUT4`, `583 GB/s` = `91.1%` GDDR6) + `KW=4, NR=2` 8-wave GL0 cache sharing across both trunk and TP-sharded DFlash-2; fuses TP=2 DFlash-2 `all_reduce` + causal `dflash_conv` + `add_rmsnorm` (+ FWHT-128 INT8 quant) into a 64-block lockstep P2P kernel with `r4d_ar_link_wake` + `r4d_archk` byte verification; halves `bkey` GDDR6 reads during QSA-R8 prefill via 8-wave cooperative `qsa_score_mx_bm128_kernel` (`4.25 KiB` LDS) + full-chunk `op_qprep` (`qk_norm_rope_gate`) fusion (`5,467 tok/s` 32K / `5,011 tok/s` 1M cold prefill); and unlocks context-length-aware `15/31`-node (`M=16/32`) DFlash-2 tree verification (`365.4 tok/s` 9-length avg, `518.2–538.8 tok/s` peak, `324.1 tok/s` @ 512K [`4.50×` RTX 5090], `320.5 tok/s` @ 1M).
 - **Wave-3 TP=2 Half-Range QSA Scoring, `PR=64` (`32 MiB` MALL) Cooperative `BM=64` & Multi-Seq Shared-Prefix `bkey` Coalescing**: Splits 250,000 QSA block keys evenly across Rank 0 (`[0, 125000)`) and Rank 1 (`[125000, 250000)`) via 0-ULP `qsa_select_local` + 4 KiB P2P `all_gather` + `qsa_select_merge`, shrinks `w.score` from `512 MiB` to a `32.01 MiB` Infinity-Cache-resident `PR=64` plane (`qsa_score_mx_bm64_kernel`, cutting `bkey` GDDR6 reads `4×` and eliminating `~208 GB/chunk` score round-trips), and adds `qsa_score_mx_bm64_multi_kernel` + multi-sequence `qsa_tree_prep` (`S >= 1, T <= 64`) + `RAD_PHASE_MIXED` hybrid tree/prefill QSA dispatch (`1M` decode **`234.3 tok/s`** `T=0.7` / **`170.6 tok/s`** `T=0`, `B=16` shared-`1M` **`747.6 tok/s`** stream / **`506.6 tok/s`** wall).
 - **Replicated 5-Layer DFlash-2 (`repl_layers=true`), Fused `dflash_conv_add_rmsnorm_had_quant_i8g` & Multi-Seq `M <= 64` Tree Schedule**: Replicates all 5 DFlash-2 layers on both GPUs (`~0.35 GiB/card`, eliminating 10 drafter PCIe `all_reduce` stalls per step), fuses FWHT-128 + INT8 quantization directly into `dflash_conv_add_rmsnorm` (eliminating 5 launches/step), upgrades short-block tree verify to 8 rows / 7 nodes (`short_half_on_tree16`), and dynamically bounds `M_trunk <= 64` across `B = 1..16` (`draft-short-from: 4` -> `+23%` at `B=4`, **`913.7 tok/s`** stream / **`753.3 tok/s`** wall at `B=16`).
 - **Split-K=4 `gemm_i8a8_multi_sk` (`attn_k+v`), Wide-N `kTrellisMad` Tile Dispatch & `635.8 GB/s` (`99.3%` GDDR6) 2D-Grid BF16 `lm_head`**: Drives all 64 WGPs on narrow `N=128+128` `attn_k+v` decode projections via 0-ULP integer Split-K=4 (`3.5×` faster), improves `N=6656, K=2048` `attn_output` `kTrellisMad` occupancy (`315 -> 490+ GB/s`), and serves the untouched BF16 `lm_head` at `635.8 / 640 GB/s` per card alongside 2+2 `gemm_iqr_multi_tiled` prefill.

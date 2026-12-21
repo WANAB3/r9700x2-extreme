@@ -131,12 +131,31 @@ Dense 30B with **TP-sharded 5-layer `DIRECT_LUT4` block-diffusion drafter** (`DF
 | **33,350-tok 5-Domain KLD / PPL vs Unmodified Stock BF16** | `0.02985` / Top-1 `95.33%` / PPL `+1.65%` (NVFP4-class) | **`0.01520`** / Top-1 **`96.69%`** / PPL **`+0.64%`** | **`0.00827`** / Top-1 **`97.69%`** / PPL **`+0.35%`** |
 | **Hard OSS 98-Problem Head-to-Head (Stock BF16 = `92/98`)** | **`90 / 98` (`91.84%`)** · Redteam **`18/18`** · `127K` **`6/6`** | `87 / 98` (`88.78%`*) · `AIME 12/12` · `127K` **`6/6`** | Near-lossless reference (`14/14` NIAH to `516K`) |
 
-**Quick launch (2× R9700, 100% VRAM-resident, `max-num-seqs: 16` + 1M BF16 KV):**
+**Pre-built Hugging Face `.rad` packages ([`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)) & Repository Config Paths:**
+
+| Variant / Role | Hugging Face `.rad` Path (`radiance/...`) | Size | Tracked Config YAML (`configs/...`) | Launcher Flag |
+|---|---|---:|---|---|
+| **Monster-Speed 1M (`DIRECT_LUT4 Ultra v2 + I8H`)** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad` | `21.74 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml` | `--monster` (`--fast`) |
+| **Balanced Fast 1M (`IQ4R-V4-MCKP + I8H`)** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad` | `22.94 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8.yaml` | `--iq4r-i8head-qsa-r8` |
+| **Max-KV BF16-Head 1M (`IQ4R-V4-MCKP`)** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-r8v2-df2.rad` | `24.17 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa-r8.yaml` | `--iq4r-qsa-r8` |
+| **Quality 1M (`IQ5R-V4-MCKP`, Default)** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad` | `26.51 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq5r-v4-mckp-qsa-r8.yaml` | *(default)* / `--iq5r-qsa-r8` |
+| **0-ULP Lossless (`BF16-X12 + QSA-R8 v2`)** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-r8v2-df2.rad` | `46.90 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-bf16x12-qsa.yaml` | `--hybrid-lossless` |
+
+**Download & launch (2× R9700, 100% VRAM-resident, `max-num-seqs: 16` + 1M BF16 KV):**
 
 ```bash
-./start-muse-glimmer15.sh --monster            # Max-Speed 1M Flagship: LUT4-Ultra v2 + I8-Head + QSA-R8 v2 (365.4 avg / 320.5 @ 1M)
-./start-muse-glimmer15.sh                      # Quality 1M Flagship: IQ5R-V4-MCKP + QSA-R8 v2 (KLD 0.00827, PPL +0.35%)
-./start-muse-glimmer15.sh --iq4r-i8head-qsa-r8 # Balanced 1M Flagship: IQ4R-V4-MCKP + I8-Head + QSA-R8 v2 (KLD 0.01520)
+# 1. Download pre-built .rad container from Hugging Face (auto-discovered in ./muse15-hybrid-supreme-qsa-r8/radiance/ or $HOME/models/rad/)
+hf download WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8 \
+  radiance/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad \
+  --local-dir ./muse15-hybrid-supreme-qsa-r8
+
+# 2. Launch via start-muse-glimmer15.sh (auto-finds downloaded path, or pass MUSE_MODEL=/path/to/*.rad explicitly)
+./start-muse-glimmer15.sh --monster
+
+# Explicit model path examples:
+MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad ./start-muse-glimmer15.sh --monster
+MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad         ./start-muse-glimmer15.sh --iq5r-qsa-r8
+MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad  ./start-muse-glimmer15.sh --iq4r-i8head-qsa-r8
 ```
 
 **[Full Muse Glimmer 1.5 Guide (`128..1M` 9-length speed table, 3-way Hard OSS vs Stock BF16 audit, `B=1..16` & `1M全員` scaling) →](docs/models/MUSE_GLIMMER.md)**
@@ -246,7 +265,7 @@ sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
 - **RDNA4 Decode & `r4dchain`**: Direct-to-LDS `TrellisMad` streaming (`iqr_m16` / `moe_iqr`), `VS=2` vectorized GDN conv-recurrent decode (0 token-loop barriers), zero-spill router scatter & paged attention, register-cached 2-rank exact AR, and zero-MALL-flush `SCOPE_SYS` blits.
 - **GPU-Autonomous Speculative Pipeline**: Zero-scratch (`0 B` spill) `RADIANCE_AHEAD_SAMPLE=1` chains `ADV_TRUNK -> Verify -> ADV_SAMPLE_PREP -> Sampler::run_burst -> ADV_ACCEPT` on GPU with zero CPU sampler staging, plus zero-sync tail-grafted RheoSampling MTP trees and streak-gated 2×-lookahead suffix drafting.
 - **Zero-CU Hardware SDMA P2P & Small-Payload Decode P2P (`TP=2` PCIe Gen5 x8/x8)**: `rad_aql_p2p_sdma_rsag_*` offloads 2-shot Reduce-Scatter + INT8+Scale All-Gather onto `HSA_AMD_SDMA_ENGINE_0` + AQL 2-signal hardware `barrier2` (`55.34 GB/s` full-duplex = `87.8%` of PCIe Gen5 x8 limit, `0` CUs / `0.0%` compute contention, `RADIANCE_P2P_SDMA=1` default, `4/4` even+odd-`M` SHA-256 0-ULP parity), while decode P2P unlocks `THR=512 + r4dchain`, `while_wait` gain/refusal-vector preload, LDS-only `sumsq`/`cvec` barriers, small-payload `ar_setup` block sizing (`-29%` standalone 1-shot AR, `-12.4%` full-model `ar_rmsnorm_had_quant_i8g` to `26.3 µs/call`), and an upstream `r4d_ar_seq.h` `drain=4` global-store drain fix.
-- **Muse Glimmer 1.5 (1M QSA + MCKP) & NemoChonk Long-Context**: 128-CU BF16 WMMA `qsa_score_mx` + `qsa_tree_prep` in-tree ancestor scoring + 128-CU Split-and-Merge `qsa_select_tree` (`tree_vpg=18`, 0-to-1M DFlash-2 tree verify at **`200.2 tok/s` @ 1M BF16 KV**), 2D-grid `logits_gemm_wide_ch_kernel` reaching **`635.8 GB/s` (`99.3%` GDDR6)** on untouched BF16 `lm_head`, Dual-Engine (`ENGINE_0` + `ENGINE_1`) 256-slot 0-CU P2P SDMA (`5,822 tok/s` 8K / `4,373 tok/s` 1M cold prefill), band-pass adaptive `15/23`-node DFlash-2 tree + `AHEAD_SAMPLE` + 23-token Online Suffix + turn-end KV/draft snapshots (`74–150 ms` multi-turn TTFT up to 500K), `558.9 GB/s` 0-ULP `kTrellisMad` hoist, and NemoChonk hierarchical QSA-DSA (`7.47×` 512K decode tree).
+- **Muse Glimmer 1.5 (Wave-4 `DIRECT_LUT4` + 1M `QSA-R8 v2` + `MCKP`) & NemoChonk Long-Context**: Hardware-direct `v_perm_b32` 4-bit WMMA-fragment LUT (`DIRECT_LUT4`, `583 GB/s` = `91.1%` GDDR6, zero LDS transpose) + `KW=4, NR=2` 8-wave GL0 sharing across trunk & TP-sharded DFlash-2, 64-block lockstep `ar_dflash_conv_add_rmsnorm` with `r4d_archk` P2P verification, context-aware `15/31`-node 2-tile WMMA adaptive DFlash-2 tree + 31-tok Online Suffix (**`365.4 tok/s` 9-len avg / `518.2` peak / `320.5 tok/s` @ 1M BF16 KV**), 100% scratch `ratio=8` (`bs=8, topk=256`) `QSA-R8 v2` with 8-wave cooperative `BM=128` `qsa_score_mx_bm128_kernel` + full-chunk `op_qprep` fusion + Dual-Engine (`ENGINE_0` + `ENGINE_1`) 256-slot 0-CU P2P SDMA (`5,467 tok/s` 32K / `5,011 tok/s` 1M cold prefill, `2.79M` BF16 KV tokens in VRAM), `635.8 GB/s` (`99.3%` GDDR6) BF16 `lm_head` + `558.9 GB/s` 0-ULP `kTrellisMad` hoist, and NemoChonk hierarchical QSA-DSA (`7.47×` 512K decode tree).
 - **DeepSeek-V4.1 Waves 1–7**: Exact-integer BF16 WMMA (`IQ1_S`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`Q5_K`/`Q6_K`, `1,039,170/1,039,170` PASS), TP=2 `gg_split`, cooperative-LDS MoE prefill, `TAIL_CONE` exact causal pruning, `5.8 GiB` DDR5 Engram `RowCache`, in-place GPU Dual-RTN Unbound v2 patcher, and temperature-aware DSpark cutoff.
 - **1× R9700 AVX-512 Hybrid MoE**: Parallel split of host-RAM cold experts across PCIe (`25%`) + AVX-512 CPU pool (`75%`, `libr4d/r4d_moe_cpu_hybrid.cpp`) + `R4D_MOE_IQR_NOSTRADDLE`.
 

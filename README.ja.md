@@ -131,12 +131,31 @@ NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.s
 | **無改造 Stock BF16 対比 5 分野 KLD / PPL（`33,350` tok）** | `0.02985` / Top-1 `95.33%` / PPL `+1.65%`（NVFP4 級） | **`0.01520`** / Top-1 **`96.69%`** / PPL **`+0.64%`** | **`0.00827`** / Top-1 **`97.69%`** / PPL **`+0.35%`** |
 | **難問 OSS 98 問直接対決（無改造 Stock BF16 = `92/98`）** | **`90 / 98`（`91.84%`）**・無検閲 **`18/18`**・`127K` **`6/6`** | `87 / 98`（`88.78%`*）・`AIME 12/12`・`127K` **`6/6`** | 準無劣化基準（`516K` まで NIAH `14/14`） |
 
-**最短起動（2× R9700・100% VRAM 常駐・既定 `max-num-seqs: 16` ＋ 1M BF16 KV）：**
+**ビルド済み `.rad` モデル一覧（Hugging Face: [`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)）＆ 設定ファイルパス：**
+
+| モデル名 / 用途 | Hugging Face `.rad` パス（`radiance/...`） | 容量 | 対応設定 YAML パス（`configs/...`） | 起動フラグ |
+|---|---|---:|---|---|
+| **最高速 1M（`DIRECT_LUT4 Ultra v2 + I8H`）** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad` | `21.74 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml` | `--monster`（`--fast`） |
+| **高精度高速 1M（`IQ4R-V4-MCKP + I8H`）** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad` | `22.94 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8.yaml` | `--iq4r-i8head-qsa-r8` |
+| **大 KV BF16-Head 1M（`IQ4R-V4-MCKP`）** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-r8v2-df2.rad` | `24.17 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa-r8.yaml` | `--iq4r-qsa-r8` |
+| **最高品質 1M（`IQ5R-V4-MCKP`・既定）** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad` | `26.51 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq5r-v4-mckp-qsa-r8.yaml` | *（引数なし既定）* / `--iq5r-qsa-r8` |
+| **0-ULP 完全無劣化（`BF16-X12 + QSA-R8 v2`）** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-r8v2-df2.rad` | `46.90 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-bf16x12-qsa.yaml` | `--hybrid-lossless` |
+
+**ダウンロード ＆ 最短起動（2× R9700・100% VRAM 常駐・既定 `max-num-seqs: 16` ＋ 1M BF16 KV）：**
 
 ```bash
-./start-muse-glimmer15.sh --monster            # 最高速 1M フラッグシップ: LUT4-Ultra v2 + I8-Head + QSA-R8 v2（平均 365.4 / 1M 320.5 tok/s）
-./start-muse-glimmer15.sh                      # 最高品質 1M フラッグシップ: IQ5R-V4-MCKP + QSA-R8 v2（KLD 0.00827, PPL +0.35%）
-./start-muse-glimmer15.sh --iq4r-i8head-qsa-r8 # 高精度高速 1M フラッグシップ: IQ4R-V4-MCKP + I8-Head + QSA-R8 v2（KLD 0.01520）
+# 1. Hugging Face からビルド済み .rad をダウンロード（./muse15-hybrid-supreme-qsa-r8/radiance/ や $HOME/models/rad/ を自動検出）
+hf download WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8 \
+  radiance/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad \
+  --local-dir ./muse15-hybrid-supreme-qsa-r8
+
+# 2. 起動スクリプトで起動（ダウンロード先を自動検出、または MUSE_MODEL=/path/to/*.rad で明示指定可能）
+./start-muse-glimmer15.sh --monster
+
+# モデルパスを明示指定して起動する例：
+MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad ./start-muse-glimmer15.sh --monster
+MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad         ./start-muse-glimmer15.sh --iq5r-qsa-r8
+MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad  ./start-muse-glimmer15.sh --iq4r-i8head-qsa-r8
 ```
 
 **[Muse Glimmer 1.5 詳細ガイド（`128..1M` 9 入力長ベンチ・無改造 Stock BF16 との難問 OSS 122 問直接対決・`B=1..16` & `1M全員` 最適並列数） →](docs/ja/models/MUSE_GLIMMER.md)**
@@ -246,7 +265,7 @@ sudo ./scripts/tune-os-r9700.sh --gpu-mode compute
 - **RDNA4 Decode & `r4dchain`**: `TrellisMad` の直接 LDS ストリーミング（`iqr_m16` / `moe_iqr`）、`VS=2` ベクトル化 GDN 畳み込み再帰（トークンループ内バリア 0 回）、ゼロスピル Router scatter ＆ Paged Attention、レジスタキャッシュ付き 2-rank exact AR、MALL フラッシュを起こさない `SCOPE_SYS` 転送。
 - **GPU 自律投機パイプライン**: スクラッチ `0 B` の `RADIANCE_AHEAD_SAMPLE=1` により `ADV_TRUNK -> Verify -> ADV_SAMPLE_PREP -> Sampler::run_burst -> ADV_ACCEPT` を CPU サンプラ介入ゼロで GPU 実行。ゼロ同期・末尾接ぎ木 RheoSampling MTP ツリーおよび連続一致ゲート付き 2 倍先読みサフィックスドラフトを統合。
 - **ゼロ CU ハードウェア SDMA P2P ＆ 小ペイロード Decode P2P（`TP=2` PCIe Gen5 x8/x8）**: `rad_aql_p2p_sdma_rsag_*` により 2-shot Reduce-Scatter + INT8+Scale All-Gather の PCIe 転送と GPU 間同期を `HSA_AMD_SDMA_ENGINE_0` ＋ AQL 2 シグナル `barrier2` へ完全オフロード（双方向実測 **`55.34 GB/s`** ＝ PCIe Gen5 x8 理論限界の `87.8%`、使用 CU `0`・演算競合 `0.0%`、`RADIANCE_P2P_SDMA=1` 既定、偶奇 `M` 含む `4/4` SHA-256 0-ULP 完全一致）。Decode 側は `THR=512 + r4dchain` 解禁・PCIe 待機中の gain/拒否ベクトル事前ロード・LDS 専用 `sumsq`/`cvec` バリア・小ペイロード `ar_setup` ブロック数最適化（単体 1-shot AR `-29%`、実モデル `ar_rmsnorm_had_quant_i8g` `-12.4%` → `26.3 µs/call`）に加え、上流 `r4d_ar_seq.h` `drain=4` のグローバルストア未完了バグを修正。
-- **Muse Glimmer 1.5（1M QSA + MCKP）& NemoChonk 長文脈**: 128-CU BF16 WMMA `qsa_score_mx` ＋ 木内祖先ブロック直接採点 `qsa_tree_prep` ＋ 128-CU Split-and-Merge `qsa_select_tree`（`tree_vpg=18`、0〜1M 全域 DFlash-2 木検証により **1M BF16 KV で `200.2 tok/s`**）、非量子化 BF16 `lm_head` で **`635.8 GB/s`（GDDR6 物理帯域 `99.3%`）** を引き出す 2D グリッド `logits_gemm_wide_ch_kernel`、デュアルエンジン（`ENGINE_0` + `ENGINE_1`）256 スロット 0-CU P2P SDMA（8K `5,822 tok/s` / 1M `4,373 tok/s` Cold Prefill）、バンドパス適応 `15/23` ノード DFlash-2 Tree ＋ `AHEAD_SAMPLE` ＋ 23 トークン Online Suffix ＋ 末尾 KV/ドラフト窓スナップショット（500K までマルチターン再開 TTFT `74–150 ms`）、`558.9 GB/s` 0-ULP `kTrellisMad` ホイスト、および NemoChonk 階層型 QSA-DSA（512K Decode Tree **`7.47 倍`**）。
+- **Muse Glimmer 1.5（Wave-4 `DIRECT_LUT4` + 1M `QSA-R8 v2` + `MCKP`）& NemoChonk 長文脈**: LDS 転置ゼロのハードウェア直接 `v_perm_b32` 4-bit WMMA フラグメント LUT（`DIRECT_LUT4`、実測 `583 GB/s` ＝ GDDR6 `91.1%`）＋ `KW=4, NR=2` 8-wave GL0 共有（Trunk ＆ TP 分割 DFlash-2）、`r4d_archk` 着弾検証付き 64-block ロックステップ `ar_dflash_conv_add_rmsnorm`、文脈長適応 `15/31` ノード 2 タイル WMMA DFlash-2 木 ＋ 31 トークン Online Suffix（**単一 9 長平均 `365.4 tok/s` / ピーク `518.2` / 1M BF16 KV `320.5 tok/s`**）、100% フルスクラッチ `ratio=8`（`bs=8, topk=256`）`QSA-R8 v2` ＋ 8-wave 協調 `BM=128` `qsa_score_mx_bm128_kernel` ＋ フルチャンク `op_qprep` 融合 ＋ デュアルエンジン（`ENGINE_0` + `ENGINE_1`）256 スロット 0-CU P2P SDMA（32K `5,467 tok/s` / 1M `5,011 tok/s` Cold Prefill、VRAM `279 万` BF16 tok 常駐）、`635.8 GB/s`（GDDR6 `99.3%`）BF16 `lm_head` ＋ `558.9 GB/s` 0-ULP `kTrellisMad` ホイスト、および NemoChonk 階層型 QSA-DSA（512K Decode Tree **`7.47 倍`**）。
 - **DeepSeek-V4.1 Waves 1–7**: 厳密整数 BF16 WMMA（`IQ1_S`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`Q5_K`/`Q6_K`, `1,039,170/1,039,170 PASS`）、TP=2 `gg_split`、協調 LDS MoE Prefill、`TAIL_CONE` 厳密因果枝刈り、`5.8 GiB` DDR5 Engram `RowCache`、インプレース GPU Dual-RTN Unbound v2 パッチャー、温度別 DSpark 動的打ち切り。
 - **1× R9700 AVX-512 ハイブリッド MoE**: ホスト RAM 上のコールドエキスパートを PCIe（`25%`）と AVX-512 CPU プール（`75%`, `libr4d/r4d_moe_cpu_hybrid.cpp`）に並列分割＋`R4D_MOE_IQR_NOSTRADDLE`。
 

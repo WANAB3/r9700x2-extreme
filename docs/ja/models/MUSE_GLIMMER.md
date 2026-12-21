@@ -1,15 +1,16 @@
-# Meta Muse Glimmer 1.5 30B Uncensored + QSA + 公式 DFlash-2（1M BF16 KV）
+# Meta Muse Glimmer 1.5 30B Uncensored + QSA-R8 v2 + 公式 DFlash-2（1M BF16 KV）
 
-[← README に戻る](../../../README.ja.md) · [インストールガイド](../INSTALL.md) · [English](../../models/MUSE_GLIMMER.md) | **日本語**
+[← README に戻る](../../README.ja.md) · [インストールガイド](../ja/INSTALL.md) · [Hugging Face モデル配布先（`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`）](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8) · [English](../../models/MUSE_GLIMMER.md) | **日本語**
 
-**2× AMD Radeon AI PRO R9700（計 `64 GiB` VRAM、重みホストオフロード `0 B`）** 上で、最大 **`1,048,576`（1M）トークンの非量子化 BF16 KV キャッシュ**のまま **100% VRAM 常駐**する構成です。`max-num-seqs: 8〜16`（`gpu-headroom-mib: 704`）では **`vram_kv = 17.63〜17.69 GiB/枚`（計 `35.3 GiB`、`unusable = 0 B` ＝ 無駄な未割り当て VRAM ゼロ）** を確保し、**`2,359,680`〜`2,435,736` トークンの非量子化 BF16 KV を 100% VRAM に同時保持**（さらに `prefix-cache-mib: 32768` により DDR5 RAM 側にも追加 `約 230 万` トークンをキャッシュ）します。両カード複製 5 層ブロック拡散ドラフター（`DFlash-2` `repl_layers=true`・`B=1` 適応 `15/23` ノード ＆ マルチシーケンス `M<=64` ツリー検証 ＋ 23 トークン Online Suffix ＋ GPU 自律 `AHEAD_SAMPLE`）、**TP=2 Half-Range 128-CU BF16 WMMA QSA スパース Attention**（Full Attention 全 13 層 `3,7,...,51`）、および OSS ベンチマーク徹底検証済みの直交無検閲化を統合しています。
+**2× AMD Radeon AI PRO R9700（`64 GiB` VRAM、ホスト重みオフロード `0 B`）** 上で、最大 **`1,048,576`（`1M`）トークンの非量子化 BF16 KV キャッシュまで 100% VRAM 常駐**で動作します。`max-num-seqs: 8〜16`（`gpu-headroom-mib: 704`）設定時に **`16.58〜19.09 GiB/枚`（2 枚合計 `33.2〜38.2 GiB`、`unusable: 0 B`）** を KV プールとして確保し、**`2,338,584`〜`2,791,928` トークン（フル `1M` セッション `2.3〜2.7 本`分）の非量子化 BF16 KV を同時 VRAM 常駐**（＋ DDR5 `prefix-cache-mib: 32768` にさらに約 `230 万` トークン保持）。**TP 分割 5 層 `DIRECT_LUT4` ブロック拡散ドラフター**（`DFlash-2` ＋ 64-block ロックステップ `ar_dflash_conv_add_rmsnorm` ＋ 文脈長適応 `15/31` ノード 2 タイル WMMA ツリー ＋ 31 トークン Online Suffix ＋ GPU 自律 `AHEAD_SAMPLE`）と、**100% フルスクラッチ蒸留 `ratio=8`（`block_size=8, topk=256`）`QSA-R8 v2` スパース Attention**（全 13 Full-Attention 層 `3,7,...,51` で理論 `r8` Oracle の `95.63%` 再現）、および `5dom_rho1_a20_1p` 直交無検閲化を統合しています。
 
-- **1M コンテキスト時の KV 効率：** GQA `32:2` ＋ `39/52` スライディングウィンドウ（`SWA-2048`）層 ＋ `13/52` Full Attention QSA 層（`budget=2048, block_size=4`）により、1 GPU あたりわずか **`7.31 KiB/token`**（1M セッション 1 本あたり `7.60 GiB/枚`）に収まるため、**完全非共有の独立 `1M` セッション 2 本同時** または **共有 Prefix `1M` セッション 16 本同時** を退避ゼロで 100% VRAM 実行できます。
-- **フラッグシップ ＆ CalibFull GPTQ コンテナ一覧：**
-  - **`Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2`（`24.18 GiB`、1M フル VRAM フラッグシップ）**: 5 ドメイン曲率重み付き直交無検閲ベイク `5dom_rho1_a20_1p`（`Q_prot < 1e-16`、`33,350` tok Stock BF16 比 PPL `+0.63%`・Top-1 一致 `96.69%`）＋ Fisher-MCKP `~4.65 bpw` 混合 `u4/u5/u6/u7 kTrellisMad` ＆ Split-K=4 `i8` `attn_k/v` Trunk ＋ **非量子化 BF16 `lm_head`**（`635.8 GB/s` = GDDR6 `99.3%`）＋ ネイティブ QSA インデクサ ＋ 両カード複製 `group=128` 回転 `i8` DFlash-2（[レシピ](../../../data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-df2.recipe)、[設定](../../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa.yaml)）。
-  - **`IQ4R-V4-DF2`（`22.36 GiB`、262K 密 Attention 高速版）**: Computed MAD-Trellis CalibFull GPTQ Trunk（`i8` `lm_head`）＋ `group=128` 回転 `i8` DFlash-2 ＋ 実行時直交拒否方向射影（[レシピ](../../../data/recipes/museglimmer-1.5-30b-iq4r-v4-df2.recipe)）。
-  - **`IQ8R-V4-DF2`（`34.22 GiB`、262K 密 Attention 8-bit 版）**: 8-bit `group=128` FWHT-128 CalibFull GPTQ Trunk ＋ `group=128` 回転 `i8` DFlash-2（フロベニウス誤差 `0.63%`、[レシピ](../../../data/recipes/museglimmer-1.5-30b-iq8r-v4-df2.recipe)）。
-  - その他 [`data/recipes/`](../../../data/recipes/)・[`configs/`](../../../configs/) 同梱バリアント：`IQ5R-V4-MCKP`（`~5.45 bpw`）、`IQ6R-V4-MCKP`（`~6.45 bpw`）、`IQ8R-V4-Plus`（`i8 dyn+cd2+ridge` + BF16 `lm_head`）、および 0-ULP 完全一致 `BF16x12`（`~46.1–46.9 GiB`、QSA 有無両対応）。
+- **1M コンテキスト時の KV 効率（`QSA-R8 v2`, `ratio=8`）**: GQA `32:2` ＋ `39/52` スライディングウィンドウ（`SWA-2048`）層 ＋ `13/52` Full-Attention `QSA-R8 v2` 層（`budget=2048, block_size=8, topk=256`）により、`kv_qsa_bkey` 容量を半減し 1 GPU あたりわずか **`6.91 KiB/token`**（`1M` セッション 1 本あたり約 `6.91 GiB/枚`＝**完全非共有の独立 `1M` セッション `2〜3 本`同時** または **共有 Prefix `1M` セッション `16 本`同時** 100% VRAM 実行が可能！）。
+- **ビルド済み Hugging Face 配布コンテナ（[`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)）＆ 同梱レシピ／設定ファイル**：
+  - **`muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad`（`21.74 GiB`・1M 最高速フラッグシップ、`--monster`）**: `DIRECT_LUT4 Ultra v2`（`4.19 bpw` ハードウェア直接 `v_perm_b32` 4-bit WMMA LUT ＋ Top-11 Fisher `I8` ＋ Split-K=4 `I8` `attn_k/v` ＋ GPTQ `cd=2` `I8` `lm_head`；`KLD 0.02985`、難問 OSS 98 問で `46.8 GiB` Stock BF16 `92/98` に対し `90/98`）＋ `QSA-R8 v2` ＋ `DIRECT_LUT4` DFlash-2（**9 長平均 `365.4 tok/s` / ピーク `518.2` / 1M `320.5 tok/s`**、VRAM `279 万` BF16 tok；[レシピ](../../data/recipes/museglimmer-1.5-30b-lut4-ultra-i8head-lut4df2.recipe)・[設定 YAML](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml)）。
+  - **`muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad`（`22.94 GiB`・1M 高精度高速フラッグシップ、`--iq4r-i8head-qsa-r8`）**: Fisher-MCKP `~4.65 bpw` Trunk ＋ GPTQ `cd=2` `I8` `lm_head`（`KLD 0.01520`、`Top-1 96.69%`、`PPL +0.64%`、`AIME 2024 12/12`、VRAM `270 万` BF16 tok；[レシピ](../../data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-i8head-df2.recipe)・[設定 YAML](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8.yaml)）。
+  - **`muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad`（`26.51 GiB`・1M 最高品質フラッグシップ、引数なし既定 / `--iq5r-qsa-r8`）**: Fisher-MCKP `~5.45 bpw` Trunk ＋ 非量子化 BF16 `lm_head`（`KLD 0.00827`、`Top-1 97.69%`、`PPL +0.35%`、VRAM `234 万` BF16 tok；[レシピ](../../data/recipes/museglimmer-1.5-30b-iq5r-v4-mckp-df2.recipe)・[設定 YAML](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq5r-v4-mckp-qsa-r8.yaml)）。
+  - **`muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-r8v2-df2.rad`（`24.17 GiB`・BF16-Head MCKP、`--iq4r-qsa-r8`）** ＆ **`muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-r8v2-df2.rad`（`46.90 GiB`・0-ULP 完全無劣化 + QSA-R8 v2、`--hybrid-lossless`）**。
+  - 262K 密 Attention 等その他のレシピ・設定：[`data/recipes/`](../../data/recipes/)・[`configs/`](../../configs/)（`IQ4R-V4-DF2` `22.36 GiB` `--iq4r`、`IQ8R-V4-DF2` `34.22 GiB` `--iq8r`、`IQ6R-V4-MCKP`、`IQ8R-V4-Plus`、Stock `BF16x12` `--bf16x12`）。
 
 ---
 
@@ -162,48 +163,81 @@ Muse Glimmer 1.5 は **39 層が SWA-2048・13 層のみ Full Attention QSA**（
 
 ---
 
-## 変換 ＆ 起動手順
+## ダウンロード・変換 ＆ 起動手順
 
-### 1. 全幅 BF16 CalibFull / Fisher-MCKP ヘシアンによる変換
+### 0. Hugging Face からビルド済み `.rad` モデルをダウンロード（推奨）
 
-`meta-models/Muse-Glimmer-1.5-30B`（または直交無検閲＋QSA 統合済み HF チェックポイント）、`meta-models/Muse-Glimmer-1.5-30B-assistant`（`DFlash-2`）、および（Stock 重みで実行時無検閲化を使う場合）[`alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction`](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction) を用意します。
+1M コンテキスト対応 `Hybrid Supreme + QSA-R8 v2 + DFlash-2` 全 5 種の `.rad` パッケージ（および BF16 safetensors + `model-qsa-indexer.safetensors`）を **[`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)** で公開しています：
+
+| モデル名 / 用途 | Hugging Face `.rad` パス | 容量 | 設定 YAML パス（`configs/...`） | レシピパス（`data/recipes/...`） | 起動フラグ（`MUSE_QUANT`） |
+|---|---|---:|---|---|---|
+| **最高速 1M（`LUT4-Ultra v2 + I8H`）** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad` | `21.74 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml` | `data/recipes/museglimmer-1.5-30b-lut4-ultra-i8head-lut4df2.recipe` | `--monster`（`hybrid-lut4-qsa-r8`） |
+| **高精度高速 1M（`IQ4R-MCKP + I8H`）** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad` | `22.94 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8.yaml` | `data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-i8head-df2.recipe` | `--iq4r-i8head-qsa-r8`（`hybrid-iq4r-i8head-qsa-r8`） |
+| **大 KV BF16-Head 1M（`IQ4R-MCKP`）** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-r8v2-df2.rad` | `24.17 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa-r8.yaml` | `data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-df2.recipe` | `--iq4r-qsa-r8`（`hybrid-iq4r-qsa-r8`） |
+| **最高品質 1M（`IQ5R-MCKP`・既定）** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad` | `26.51 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq5r-v4-mckp-qsa-r8.yaml` | `data/recipes/museglimmer-1.5-30b-iq5r-v4-mckp-df2.recipe` | *（既定）* / `--iq5r-qsa-r8`（`hybrid-iq5r-qsa-r8`） |
+| **0-ULP 完全無劣化（`BF16-X12 + QSA-R8 v2`）** | `radiance/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-r8v2-df2.rad` | `46.90 GiB` | `configs/r9700-x2-muse-glimmer15-hybrid-supreme-bf16x12-qsa.yaml` | `data/recipes/museglimmer-1.5-30b-bf16x12-df2.recipe` | `--hybrid-lossless`（`hybrid-bf16x12-qsa`） |
 
 ```bash
-# 1M フラッグシップ / Fisher-MCKP ~4.65 bpw + 非量子化 BF16 lm_head + i8 attn_k/v + 回転 i8 DFlash-2
+# 最高速 1M フラッグシップをダウンロード（21.74 GiB・9 長平均 365.4 tok/s / 1M 320.5 tok/s）
+hf download WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8 \
+  radiance/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad \
+  --local-dir ./muse15-hybrid-supreme-qsa-r8
+
+# または最高品質 1M フラッグシップをダウンロード（26.51 GiB・KLD 0.00827 / PPL +0.35%）
+hf download WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8 \
+  radiance/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad \
+  --local-dir ./muse15-hybrid-supreme-qsa-r8
+```
+
+### 1. Safetensors から全幅 BF16 CalibFull / Fisher-MCKP ヘシアンで自作変換する場合（任意）
+
+[`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)（`5dom_rho1_a20_1p` ＋ `QSA-R8 v2` 統合済み BF16 safetensors）および `meta-models/Muse-Glimmer-1.5-30B-DFlash-2` を使用します：
+
+```bash
+# 最高速 1M フラッグシップ: DIRECT_LUT4 Ultra v2 (~4.19 bpw) + GPTQ cd=2 I8 lm_head + DIRECT_LUT4 DFlash-2
 CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-bytes 1048576 \
-  /path/to/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA \
-  --draft-model /path/to/Muse-Glimmer-1.5-30B-assistant \
-  --tokenizer /path/to/Muse-Glimmer-1.5-30B/tokenizer.json \
-  --chat-template /path/to/Muse-Glimmer-1.5-30B/chat_template.jinja \
-  --recipe data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-df2.recipe \
+  /path/to/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8 \
+  --draft-model /path/to/Muse-Glimmer-1.5-30B-DFlash-2 \
+  --tokenizer /path/to/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8/tokenizer.json \
+  --chat-template /path/to/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8/chat_template.jinja \
+  --recipe data/recipes/museglimmer-1.5-30b-lut4-ultra-i8head-lut4df2.recipe \
   --set quantization_config.quant_method=compressed-tensors \
-  -o /path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-df2.rad
+  -o /path/to/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad
 
 # data/recipes/ 同梱の他レシピ：
-#   museglimmer-1.5-30b-iq4r-v4-df2.recipe       （22.36 GiB・密 Attention 最高速・i8 lm_head）
-#   museglimmer-1.5-30b-iq5r-v4-mckp-df2.recipe  （~5.45 bpw Fisher-MCKP + BF16 lm_head）
-#   museglimmer-1.5-30b-iq6r-v4-mckp-df2.recipe  （~6.45 bpw Fisher-MCKP + BF16 lm_head）
-#   museglimmer-1.5-30b-iq8r-v4-df2.recipe       （34.22 GiB・8-bit CalibFull GPTQ）
-#   museglimmer-1.5-30b-iq8r-v4-plus-df2.recipe  （8-bit dyn+cd2+ridge + BF16 lm_head）
-#   museglimmer-1.5-30b-bf16x12-df2.recipe       （0-ULP 完全無劣化 BF16x12）
+#   museglimmer-1.5-30b-iq4r-v4-mckp-i8head-df2.recipe （22.94 GiB・~4.65 bpw MCKP + I8 lm_head）
+#   museglimmer-1.5-30b-iq4r-v4-mckp-df2.recipe        （24.17 GiB・~4.65 bpw MCKP + BF16 lm_head）
+#   museglimmer-1.5-30b-iq5r-v4-mckp-df2.recipe        （26.51 GiB・~5.45 bpw MCKP + BF16 lm_head）
+#   museglimmer-1.5-30b-iq6r-v4-mckp-df2.recipe        （~6.45 bpw Fisher-MCKP + BF16 lm_head）
+#   museglimmer-1.5-30b-iq4r-v4-df2.recipe             （22.36 GiB・262K 密 Attention 高速版・I8 lm_head）
+#   museglimmer-1.5-30b-iq8r-v4-df2.recipe             （34.22 GiB・262K 密 Attention 8-bit CalibFull GPTQ）
+#   museglimmer-1.5-30b-iq8r-v4-plus-df2.recipe        （8-bit dyn+cd2+ridge + BF16 lm_head）
+#   museglimmer-1.5-30b-bf16x12-df2.recipe             （46.90 GiB・0-ULP 完全無劣化 BF16x12）
 ```
 
 ### 2. 2× R9700 で起動
 
-[`start-muse-glimmer15.sh`](../../../start-muse-glimmer15.sh) は既定で **1M フル VRAM フラッグシップ（`Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2`, `max-model-len: 1048576`, `max-num-seqs: 16`）** を起動し、引数で全バリアントを切り替えられます：
+[`start-muse-glimmer15.sh`](../../start-muse-glimmer15.sh) は `./muse15-hybrid-supreme-qsa-r8/radiance/`、`$HOME/models/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8/radiance/`、`$HOME/models/radiance/`、`$HOME/models/rad/` に置かれた `.rad` コンテナを自動検出します（`MUSE_MODEL=/path/to/model.rad` で任意のパスも明示指定可能）：
 
 ```bash
-# 1M フル VRAM フラッグシップ: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2（236万 BF16 トークン 100% VRAM）
+# 最高速 1M フラッグシップ: DIRECT_LUT4 Ultra v2 + I8-Head + QSA-R8 v2（平均 365.4 / 1M 320.5 tok/s、279万 BF16 tok）
+./start-muse-glimmer15.sh --monster
+
+# 最高品質 1M フラッグシップ（引数なし既定）: IQ5R-V4-MCKP + QSA-R8 v2（KLD 0.00827, PPL +0.35%, 234万 BF16 tok）
 ./start-muse-glimmer15.sh
 
-# 262K 密 Attention 高速版 / 8-bit / 高 bpw MCKP / 0-ULP BF16x12 各バリアント：
+# 高精度高速 1M フラッグシップ: IQ4R-V4-MCKP + I8-Head + QSA-R8 v2（KLD 0.01520, 270万 BF16 tok）
+./start-muse-glimmer15.sh --iq4r-i8head-qsa-r8
+
+# MUSE_MODEL でモデルパスを明示指定、または YAML を直接指定して起動：
+MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad ./start-muse-glimmer15.sh --monster
+./build/bin/radiance --config configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml
+
+# その他の 1M QSA-R8 ＆ 262K 密 Attention バリアント：
+./start-muse-glimmer15.sh --iq4r-qsa-r8      # Hybrid Supreme IQ4R-V4-MCKP + BF16 lm_head + QSA-R8 v2（24.17 GiB）
+./start-muse-glimmer15.sh --hybrid-lossless  # Hybrid Supreme BF16x12 0-ULP + QSA-R8 v2（46.90 GiB）
 ./start-muse-glimmer15.sh --iq4r             # 密モデル IQ4R-V4-DF2（262K・file_edit 520+ tok/s）
 ./start-muse-glimmer15.sh --iq8r             # 密モデル IQ8R-V4-DF2（262K・8-bit CalibFull GPTQ）
-./start-muse-glimmer15.sh --iq4r-mckp        # Stock IQ4R-V4-MCKP + 実行時拒否方向射影
-./start-muse-glimmer15.sh --iq5r-mckp        # Stock IQ5R-V4-MCKP（~5.45 bpw）
-./start-muse-glimmer15.sh --iq6r-mckp        # Stock IQ6R-V4-MCKP（~6.45 bpw）
-./start-muse-glimmer15.sh --iq8r-plus        # Stock IQ8R-V4-Plus（i8 dyn+cd2+ridge + BF16 lm_head）
-./start-muse-glimmer15.sh --hybrid-lossless  # Hybrid Supreme BF16x12 0-ULP + QSA
 ```
 
 <details>
@@ -213,12 +247,12 @@ CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-byt
 
 | 環境変数 | デフォルト | 用途 |
 |---|---|---|
-| `MUSE_QUANT` | `hybrid-iq4r-qsa` | `hybrid-iq4r-qsa`, `hybrid-bf16x12-qsa`, `bf16x12`, `iq8r-v4-plus`, `iq6r-v4-mckp`, `iq5r-v4-mckp`, `iq4r-v4-mckp`, `iq4r`, `iq8r` |
-| `MUSE_MODEL` | 各バリアントの既定 `.rad` パス | `.rad` コンテナのパスを上書き |
-| `MUSE_CVEC` | `$HOME/models/.../Muse-Glimmer-1.5-30B-refusal-direction.gguf` | 実行時拒否方向 GGUF のパス（Stock 系バリアントで使用） |
-| `MUSE_UNCENSORED` | `1` | `0` にすると実行時直交拒否方向射影を無効化 |
-| `MAX_MODEL_LEN` | `1048576`（`hybrid-iq4r-qsa`）/ `262144`（他） | コンテキスト長（`bf16` KV） |
-| `MAX_NUM_SEQS` | `16`（`hybrid-iq4r-qsa`）/ `2`（他） | 最大同時シーケンス数（非共有 VRAM トークン最大化時は `8`） |
+| `MUSE_QUANT` | `hybrid-iq5r-qsa-r8` | `hybrid-lut4-qsa-r8`（`--monster`）, `hybrid-iq5r-qsa-r8`, `hybrid-iq4r-i8head-qsa-r8`, `hybrid-iq4r-qsa-r8`, `hybrid-iq4r-qsa`, `hybrid-bf16x12-qsa`, `bf16x12`, `iq8r-v4-plus`, `iq6r-v4-mckp`, `iq5r-v4-mckp`, `iq4r-v4-mckp`, `iq4r`, `iq8r` |
+| `MUSE_MODEL` | 自動検出された `.rad` パス | `.rad` コンテナのパスを明示上書き |
+| `MUSE_CVEC` | `$HOME/models/.../Muse-Glimmer-1.5-30B-refusal-direction.gguf` | 実行時拒否方向 GGUF のパス（非ベイク Stock 系バリアントで使用） |
+| `MUSE_UNCENSORED` | `1` | `0` にすると Stock 系バリアントの実行時直交拒否方向射影を無効化 |
+| `MAX_MODEL_LEN` | `1048576`（`hybrid-*-qsa*`）/ `262144`（他） | コンテキスト長（`bf16` KV） |
+| `MAX_NUM_SEQS` | `16`（`hybrid-*-qsa*`）/ `2`（他） | 最大同時シーケンス数（非共有 VRAM トークン最大化時は `8`） |
 | `PORT` | `8080` | HTTP サーバーポート |
 | `RADIANCE_P2P_SDMA` | `1` | デュアルエンジン 0-CU ハードウェア SDMA 2-shot P2P Prefill（`0` でシェーダ P2P） |
 
@@ -228,6 +262,7 @@ CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-byt
 
 ## 主な無劣化 RDNA4 ＆ `core/` 最適化
 
+- **Wave-4 ハードウェア直接 `DIRECT_LUT4`（`583 GB/s`）・8-Wave 協調 `BM=128` QSA-R8・64-Block ロックステップ `ar_dflash_conv_add_rmsnorm` ＆ 文脈適応 `15/31` ノード 2 タイル WMMA 木**: 340 VALU 命令の `kTrellisMad` ハッシュ展開と LDS 転置バリアを撤廃する事前 WMMA フラグメント配置 4-bit `v_perm_b32` LUT 展開（`DIRECT_LUT4`、実測 `583 GB/s` ＝ GDDR6 `91.1%`）＋ `KW=4, NR=2` 8-wave GL0 キャッシュ共有を Trunk と TP 分割 DFlash-2 の双方へ導入。さらに TP=2 DFlash-2 の `all_reduce` ＋ 因果 `dflash_conv` ＋ `add_rmsnorm`（＋ FWHT-128 INT8 量子化）を `r4d_ar_link_wake` + `r4d_archk` 着弾検証付き 64-block ロックステップ P2P カーネルへ融合し、QSA-R8 Prefill では 8-wave 協調 `qsa_score_mx_bm128_kernel`（`4.25 KiB` LDS で `bkey` GDDR6 読出さらに半減）＋ フルチャンク `op_qprep`（`qk_norm_rope_gate`）融合で Cold Prefill 32K **`5,467 tok/s`**・1M **`5,011 tok/s`** を達成。文脈長認識型 `15/31` ノード（`M=16/32`）DFlash-2 木検証と合わせ、単一 9 長平均 **`365.4 tok/s`**・ピーク **`518.2–538.8 tok/s`**・512K **`324.1 tok/s`（RTX 5090 比 `4.50 倍`）**・1M **`320.5 tok/s`** に到達。
 - **Wave-3 TP=2 Half-Range QSA 採点・`PR=64`（`32 MiB` MALL 常駐）協調 `BM=64` ＆ マルチシーケンス共有 Prefix `bkey` LDS 統合**: 250,000 個の QSA ブロックキー採点を Rank 0（前半 `125,000`）と Rank 1（後半 `125,000`）に 0-ULP 完全一致のまま半分割（`qsa_select_local` + 4 KiB P2P `all_gather` + `qsa_select_merge`）し、中間スコア平面 `w.score` を `512 MiB` → `32.01 MiB`（`PR=64` Infinity Cache 常駐・`qsa_score_mx_bm64_kernel` による `bkey` GDDR6 読出 `1/4` 化 ＆ チャンクあたり `~208 GB` の VRAM 往復解消）へ圧縮。さらに共有 Prefix `1M全員` 向けに 4 wave で同一物理 KV ページを LDS 共有する `qsa_score_mx_bm64_multi_kernel`、マルチシーケンス `qsa_tree_prep`（`S >= 1, T <= 64`）、および `RAD_PHASE_MIXED` 混在 QSA 経路を実装（`1M` 単一 Decode **`234.3 tok/s`** `T=0.7` / **`170.6 tok/s`** `T=0`、`B=16` 共有 `1M全員` **`747.6 tok/s`** stream / **`506.6 tok/s`** wall）。
 - **両カード複製 5 層 DFlash-2（`repl_layers=true`）・`dflash_conv_add_rmsnorm_had_quant_i8g` 融合 ＆ マルチシーケンス `M <= 64` 動的木幅**: 余剰 VRAM（`~0.35 GiB/枚`）を用いて DFlash-2 全 5 層を両カードに複製して層間 PCIe `all_reduce` 10 回/step を完全消去し、`dflash_conv_add_rmsnorm` エピローグへ FWHT-128 + INT8 量子化を融合（5 launch/step 削減）。短縮ブロック木検証を 8 行 / 7 ノード（`short_half_on_tree16`）へ拡張し、`B = 1..16` 全域で `M_trunk <= 64` に収める動的木幅スケジュール（`draft-short-from: 4` で `B=4` **`+23%`**、`B=16` **`913.7 tok/s`** stream / **`753.3 tok/s`** wall）を導入。
 - **Split-K=4 `gemm_i8a8_multi_sk`（`attn_k+v`）・広幅 N `kTrellisMad` タイル最適化 ＆ `635.8 GB/s`（GDDR6 `99.3%`）2D グリッド BF16 `lm_head`**: 小行列 `N=128+128` の `attn_k+v` Decode 射影に 0-ULP 整数加算 Split-K=4 を導入して全 64 WGP を駆動（`3.5 倍`高速化）し、`N=6656, K=2048` `attn_output` の `kTrellisMad` 帯域効率を `315 -> 490+ GB/s` へ引き上げ、非量子化 BF16 `lm_head` の `635.8 / 640 GB/s` 駆動および混合精度 2+2 `gemm_iqr_multi_tiled` Prefill と統合。
