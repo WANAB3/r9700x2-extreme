@@ -617,6 +617,16 @@ static const RadConstraint cAttnDecodeH128Bf16[] = {
     C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+static const RadConstraint cAttnDecodeHqH128I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128),
+};
+static const RadConstraint cAttnDecodeHqH128Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128),
+};
 /* Gemma 4 dense sliding window: head_dim 256, 2 queries per kv head, windowed decode
  * (r4d_attn_paged_h256_gqa2.hip). `window` is a launch argument (1024 in the model, 0 = full
  * attention). q_len <= 32 is q_len*gqa <= 64 at gqa 2, and the bucket boundary to prefill. */
@@ -3329,6 +3339,18 @@ ROW_DEV("attn_decode_h128_gqa4_bf16kv", "attn_paged", "attn",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_bf16, r4d_rad_attn_decode_h128_scratch, nullptr, nullptr, r4d_shape_attn_paged),
 
+ROW_DEV("attn_decode_hq_h128_gqa4_i8", "attn_paged_had_quant", "attn",
+    "DFlash2 split-KV attention fused with width-128 Hadamard + int8 activation quantisation in the merge",
+    "head_dim 128, 4 queries per kv head, paged block 16, q_len <= 16, group 128",
+    "bf16 query, i8 kv cache, bf16 out + rotated int8 q8 + f32 q8_scale",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeHqH128I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_hq_h128_gqa4_i8, r4d_rad_attn_decode_h128_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_hq_h128_gqa4_bf16kv", "attn_paged_had_quant", "attn",
+    "DFlash2 split-KV attention fused with width-128 Hadamard + int8 activation quantisation in the merge",
+    "head_dim 128, 4 queries per kv head, paged block 16, q_len <= 16, group 128",
+    "bf16 query, bf16 kv cache, bf16 out + rotated int8 q8 + f32 q8_scale",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeHqH128Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_hq_h128_gqa4_bf16, r4d_rad_attn_decode_h128_scratch, nullptr, nullptr, r4d_shape_attn_paged_had_quant),
+
 ROW_DEV_NOTUNE("attn_prefill_h256_gqa2_i8", "attn_paged", "attn",
     D_18,
     "head_dim 256, 2 queries per kv head, paged block 16, varlen, window taken from the launch argument (0 = full attention)",
@@ -5027,10 +5049,10 @@ ROW_DEV_NOTUNE("gemm_i8a8_nt_m16", "gemm_nt_q", "gemm",
     R4D_PRIO_GEMM_I8_M16, cGemmNtI8A8M16, r4d_rad_gemm_i8a8_m16, r4d_rad_gemm_i8a8_m16_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
 
 ROW_DEV_NOTUNE("gemm_i8a8_multi_m16", "gemm_nt_q_multi", "gemm",
-    "up to five gemm_i8a8_nt_m16 K-parallel tiles in one launch, a block a 16-row tile of one slice's weight; each slice's output is that linear's K-parallel bytes",
+    "up to five gemm_i8a8_nt_m16 K-parallel tiles in one launch (with 4-way split-K for <=24 blocks), a block a 16-row tile of one slice's weight; each slice's output is that linear's K-parallel bytes",
     "M <= 64; K a multiple of 128; each N a multiple of 16; every y 16-byte aligned",
     "gemm_i8a8_nt_m16's: i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, bf16 C",
-    R4D_PRIO_ONLY, cGemmNtQMultiI8, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
+    R4D_PRIO_ONLY, cGemmNtQMultiI8, r4d_rad_gemm_i8a8_multi, r4d_rad_gemm_i8a8_multi_scratch, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
 
 ROW_DEV_NOTUNE("gemm_iq8r_multi_m64", "gemm_nt_q_multi", "gemm",
     "up to five gemm_iq8r_nt_m16 K-parallel tiles in one launch at IQ8R's 256-wide scale group",

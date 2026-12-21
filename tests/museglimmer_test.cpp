@@ -1878,9 +1878,11 @@ TEST(muse_dflash2_serves_a_rotated_iqr_drafter) {
     for (const auto& pass : v) CHECK(pass->step_fail.empty());
     CHECK_EQ(count_issued(issued_ops(b, *v[1]), "had_quant_act_i8g") +
              count_issued(issued_ops(b, *v[1]), "rmsnorm_had_quant_i8g"), 2);
+    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "attn_paged_had_quant"), 2);
     CHECK_EQ(count_issued(issued_ops(b, *v[2]), "had_quant_act_i8g") +
              count_issued(issued_ops(b, *v[2]), "rmsnorm_had_quant_i8g") +
-             count_issued(issued_ops(b, *v[2]), "dflash_conv_had_quant_i8g"), 6);
+             count_issued(issued_ops(b, *v[2]), "dflash_conv_had_quant_i8g") +
+             count_issued(issued_ops(b, *v[2]), "attn_paged_had_quant"), 6);
     CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gated_had_quant_i8g"), 0);
     CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q_multi"), 2);
     CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q"), 4);
@@ -2274,7 +2276,12 @@ TEST(museglimmer_qsa_declares_bs4_and_steps_dense_vs_sparse) {
             CHECK(m.layers[(size_t)(l - 1)].op_far_anorm_q8 != 0);
             CHECK(lay.op_attn_qsa_tghq != 0);
             CHECK(lay.qsa.op_tree_prep != 0);
-            CHECK(lay.qsa.op_select_tree != 0);
+            CHECK(lay.qsa.tp_split_on());
+            CHECK(lay.qsa.op_tp_local != 0);
+            CHECK(lay.qsa.op_tp_local_tree != 0);
+            CHECK(lay.qsa.op_tp_ag != 0);
+            CHECK(lay.qsa.op_tp_merge != 0);
+            CHECK(lay.qsa.op_tp_merge_tree != 0);
             CHECK(find_w(b, "blk." + std::to_string(l) + ".qsa_qk.weight") != nullptr);
             CHECK(find_w(b, "blk." + std::to_string(l) + ".qsa_q_norm.weight") != nullptr);
             CHECK(find_w(b, "blk." + std::to_string(l) + ".qsa_k_norm.weight") != nullptr);
@@ -2288,22 +2295,45 @@ TEST(museglimmer_qsa_declares_bs4_and_steps_dense_vs_sparse) {
     const auto iss = issued_ops(b, *vs[0]);
     CHECK_EQ(count_issued(iss, "qsa_score"), 0);
     CHECK_EQ(count_issued(iss, "qsa_select"), 0);
+    CHECK_EQ(count_issued(iss, "qsa_select_local"), 0);
+    CHECK_EQ(count_issued(iss, "qsa_select_merge"), 0);
 
-    /* 2) Above exactness bound (prefill 4 tok, ctx 32 > 19): runs qsa_score & qsa_select on both full layers! */
+    /* 2) Above exactness bound (prefill 4 tok, ctx 32 > 19): runs TP=2 half-range qsa_score + local + merge on both full layers! */
     auto pf_long = kit(b, {}, { 4 });
     pf_long->b.max_ctx_len = 32;
     auto vl = step_checked(b, pf_long.get(), 0, 2);
     const auto isl = issued_ops(b, *vl[0]);
     CHECK_EQ(count_issued(isl, "qsa_score"), 2);
-    CHECK_EQ(count_issued(isl, "qsa_select"), 2);
+    CHECK_EQ(count_issued(isl, "qsa_select_local"), 2);
+    CHECK_EQ(count_issued(isl, "qsa_select_merge"), 2);
 
-    /* 3) Above exactness bound decode (1 tok, ctx 32 > 19): runs qsa_score & qsa_select on both full layers! */
+    /* 2b) Multi-sequence S=2, T=80 (> PR=64) above exactness bound exercises qsa_win_cu + w.wcu reads cleanly! */
+    auto pf_multi = kit(b, {}, { 40, 40 });
+    pf_multi->b.max_ctx_len = 32;
+    auto vm = step_checked(b, pf_multi.get(), 0, 2);
+    const auto ism = issued_ops(b, *vm[0]);
+    CHECK_EQ(count_issued(ism, "qsa_win_cu"), 4);
+    CHECK_EQ(count_issued(ism, "qsa_score"), 4);
+    CHECK_EQ(count_issued(ism, "qsa_select_local"), 4);
+    CHECK_EQ(count_issued(ism, "qsa_select_merge"), 2);
+
+    /* 3) Above exactness bound decode (1 tok, ctx 32 > 19): runs TP=2 half-range qsa_score + local + merge on both full layers! */
     auto dec_long = kit(b, { 1 }, {});
     dec_long->b.max_ctx_len = 32;
     auto vd = step_checked(b, dec_long.get(), 0, 2);
     const auto isd = issued_ops(b, *vd[0]);
     CHECK_EQ(count_issued(isd, "qsa_score"), 2);
-    CHECK_EQ(count_issued(isd, "qsa_select"), 2);
+    CHECK_EQ(count_issued(isd, "qsa_select_local"), 2);
+    CHECK_EQ(count_issued(isd, "qsa_select_merge"), 2);
+
+    /* 3b) RADIANCE_QSA_TP_SPLIT=0 cleanly falls back to replicated qsa_select / op_select_tree. */
+    setenv("RADIANCE_QSA_TP_SPLIT", "0", 1);
+    RadBuilder b_rep;
+    b_rep.encs = b.encs;
+    REQUIRE_EQ(museglimmer_ct::declare(&b_rep, mk.meta(), &ctx), RAD_OK);
+    CHECK(!museglimmer_ct::g_model[rad_build_slot(&ctx)].layers[3].qsa.tp_split_on());
+    CHECK(museglimmer_ct::g_model[rad_build_slot(&ctx)].layers[3].qsa.op_select_tree != 0);
+    unsetenv("RADIANCE_QSA_TP_SPLIT");
 
     /* 4) RADIANCE_MUSE_QSA=0 disables QSA cleanly even when metadata is present. */
     setenv("RADIANCE_MUSE_QSA", "0", 1);

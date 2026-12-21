@@ -43,7 +43,7 @@ static_assert(kThreads == kBins, "the bin scan gives one bin to one thread");
  * cache is ~7% slower. The crossover is 96-128 workgroups on a 64-CU GPU, so the gate is M <= 64.
  * Decode M is n_seq and prefill M is the chunk size; mixed steps are wide and take the uncached
  * path. */
-constexpr int kLdsCap    = 8192;   /* keys, so 32 KiB of dynamic LDS */
+constexpr int kLdsCap    = 9216;   /* keys, so 36 KiB of dynamic LDS (divisible by 1024) */
 constexpr int kCacheMaxM = 64;     /* launch width above which the cache costs more than it saves */
 
 /* Cache size clamped to the device's per-workgroup LDS minus the static shared memory; deeper
@@ -889,9 +889,9 @@ static int g_qsa_select_form = 0;
  * splitting it would need a global prefix (two more kernels and dispatch gaps) for ~4% of the cost.
  *
  * Above kParM query rows the grid is wide enough and the single-workgroup kernel runs. */
-constexpr int kParM    = 32;      /* query rows the split path serves; a prefill chunk is wider */
+constexpr int kParM    = 64;      /* query rows the split path serves (includes PR=64 windows) */
 constexpr int kParWMax = 16;      /* chunks a query, and what the scratch is sized for */
-constexpr int kParCap  = 8192;    /* keys a chunk may stage: 32 KiB, the same budget as above */
+constexpr int kParCap  = 9216;    /* keys a chunk may stage: 36 KiB, covers 1M half-range (8193) */
 /* Set in a chunk's count when the chunk had more than topk live keys: the merge then knows the
  * whole list has more than topk, which the candidate count alone cannot tell at exactly topk. */
 constexpr int32_t kParOver = 1 << 30;
@@ -1483,6 +1483,294 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
     }
     if (CH::on) gen_chain_done();
 }
+
+/* ---- TP=2 half-range local top-k & global merge kernels (0-ULP bit-exact) ---- */
+template <bool Signed, int LT, class CH>
+__global__ __launch_bounds__(LT) void qsa_local_off_kernel(
+    const float* __restrict__ score, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu,
+    uint32_t* __restrict__ ck, int32_t* __restrict__ ci, int32_t* __restrict__ cc,
+    uint32_t* __restrict__ loc_out, int loc_ld,
+    int sc_w, int bt_w, int nb_cap, int b_off, int topk, int ratio, int nseq,
+    int s_ld, int t_ld, int chunk, int nchunk, int tree_vpg) {
+    if (CH::on) gen_chain_wait();
+
+    __shared__ uint32_t hist[kBins], suf[kBins], wsum[LT / kWave];
+    __shared__ uint32_t sh_T, sh_need;
+    __shared__ int      sh_seq;
+    GEN_DYN_LDS(uint32_t, sh_key);
+
+    const int bid = (int)blockIdx.x;
+    const int m = bid / nchunk, c = bid - m * nchunk;
+    const int t = (int)threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
+    const bool direct = (loc_out != nullptr && nchunk == 1);
+    uint32_t* row_out = direct ? (loc_out + (size_t)m * loc_ld) : nullptr;
+
+    if (t == 0) {
+        sh_seq = 0;
+        if (direct) ((int32_t*)row_out)[2 * topk] = 0;
+        else        cc[(size_t)m * kParWMax + c] = 0;
+    }
+    gen_lds_barrier();
+    for (int i = t; i < nseq; i += LT)
+        if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
+    gen_lds_barrier();
+    const int seq = sh_seq;
+    const int p   = pos ? pos[m] : 0;
+    const int own = (p + 1) / ratio;
+    const int b_base = nc[seq] < nb_cap ? nc[seq] : nb_cap;
+    const int n_glob = qsa_eff_n(b_base, own, nb_cap, tree_vpg);
+    int n_loc = n_glob - b_off;
+    if (n_loc < 0) n_loc = 0;
+    if (n_loc > sc_w) n_loc = sc_w;
+
+    const int lo = c * chunk;
+    if (lo < n_loc) {
+        const int hi = (lo + chunk) < n_loc ? (lo + chunk) : n_loc;
+        const int cn = hi - lo;
+        const float*   sc  = score + (size_t)m * s_ld;
+        const int32_t* tb0 = bt    + (size_t)seq * t_ld;
+        {
+            constexpr int kPre = kParCap / LT;
+            float   sv[kPre];
+            int32_t pv[kPre];
+#pragma unroll
+            for (int u = 0; u < kPre; ++u) {
+                const int i = t + u * LT;
+                sv[u] = 0.0f; pv[u] = -1;
+                if (i < cn) {
+                    sv[u] = sc[lo + i];
+                    pv[u] = qsa_page_of(tb0, b_off + lo + i, b_base, m, tree_vpg);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < kPre; ++u) {
+                const int i = t + u * LT;
+                if (i < cn) sh_key[i] = keyof_page<Signed>(sv[u], pv[u], tree_vpg);
+            }
+        }
+        gen_lds_barrier();
+
+        const bool all = cn <= topk;
+        uint32_t T = 0u, need = 0u;
+        if (!all) {
+            radix_thresh<LT>(sh_key, cn, (uint32_t)topk, true, hist, suf, wsum, &sh_T, &sh_need);
+            T = sh_T; need = sh_need;
+        }
+        const bool over = !all && T != 0u;
+
+        uint32_t* dk = direct ? row_out : (ck + (size_t)(m * kParWMax + c) * topk);
+        int32_t*  di = direct ? (int32_t*)(row_out + topk)
+                              : (ci + (size_t)(m * kParWMax + c) * topk);
+        const int run = (cn + LT - 1) / LT;
+        const RunTake r = run_take<LT>(sh_key, cn, run, T, need, all, wsum, lane, wave);
+        for (int j = 0; j < run; ++j) {
+            if (!((r.take >> j) & 1u)) continue;
+            const uint32_t slot = r.slot_take + (uint32_t)__builtin_popcount(r.take & ((1u << j) - 1u));
+            if (slot >= (uint32_t)topk) continue;
+            const int i = t * run + j;
+            dk[slot] = sh_key[i];
+            di[slot] = qsa_page_of(tb0, b_off + lo + i, b_base, m, tree_vpg);
+        }
+        if (t == 0) {
+            const int32_t packed_cc =
+                (int32_t)(r.n_take < (uint32_t)topk ? r.n_take : (uint32_t)topk) |
+                (over ? kParOver : 0);
+            if (direct) ((int32_t*)row_out)[2 * topk] = packed_cc;
+            else        cc[(size_t)m * kParWMax + c] = packed_cc;
+        }
+    }
+    if (CH::on) gen_chain_done();
+}
+
+/* Merge this rank's nchunk local top-k lists into one packed row [ck[topk], ci[topk], cc, pad3]
+ * IN STRICTLY ASCENDING BLOCK ORDER (via r.take / r.slot_take) so the inter-rank merge preserves
+ * 0-ULP tie-breaking and table order. */
+template <class CH>
+__global__ __launch_bounds__(kMergeThreads) void qsa_rank_pack_kernel(
+    const uint32_t* __restrict__ ck, const int32_t* __restrict__ ci,
+    const int32_t* __restrict__ cc, uint32_t* __restrict__ loc_out,
+    int topk, int loc_ld, int nchunk) {
+    if (CH::on) gen_chain_wait();
+
+    constexpr int NT = kMergeThreads;
+    __shared__ uint32_t hist[kBins], suf[kBins], wsum[NT / kWave];
+    __shared__ uint32_t sh_T, sh_need, sh_tot, sh_over;
+    __shared__ int      sh_off[kParWMax + 1];
+    GEN_DYN_LDS(uint32_t, sh_key);
+
+    const int m = (int)blockIdx.x;
+    const int t = (int)threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
+
+    {
+        const int32_t  v   = t < nchunk ? cc[(size_t)m * kParWMax + t] : 0;
+        const uint32_t cnt = (uint32_t)(v & ~kParOver);
+        const uint32_t inc = gen_wave_prefix_u32(cnt, lane);
+        const uint32_t ov  = subwarp_ballot32(t < nchunk && (v & kParOver) != 0);
+        if (t < nchunk) sh_off[t] = (int)(inc - cnt);
+        if (t == nchunk - 1) { sh_off[nchunk] = (int)inc; sh_tot = inc; }
+        if (t == 0) sh_over = ov != 0u ? 1u : 0u;
+    }
+    gen_lds_barrier();
+    const int tot = (int)sh_tot;
+
+    {
+        constexpr int kPre = kLdsCap / NT;
+        uint32_t kv[kPre];
+#pragma unroll
+        for (int u = 0; u < kPre; ++u) {
+            const int i = t + u * NT;
+            kv[u] = 0u;
+            if (i < tot) {
+                int c = nchunk - 1;
+                while (c > 0 && sh_off[c] > i) --c;
+                kv[u] = ck[(size_t)(m * kParWMax + c) * topk + (i - sh_off[c])];
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < kPre; ++u) {
+            const int i = t + u * NT;
+            if (i < tot) sh_key[i] = kv[u];
+        }
+    }
+    gen_lds_barrier();
+
+    const bool all = !sh_over && tot <= topk;
+    uint32_t T = 0u, need = 0u;
+    if (!all) {
+        radix_thresh<NT>(sh_key, tot, (uint32_t)topk, true, hist, suf, wsum, &sh_T, &sh_need);
+        T = sh_T; need = sh_need;
+    }
+    const bool over = sh_over != 0u || (!all && T != 0u);
+
+    uint32_t* row_out = loc_out + (size_t)m * loc_ld;
+    uint32_t* dk = row_out;
+    int32_t*  di = (int32_t*)(row_out + topk);
+    const int run = tot > 0 ? (tot + NT - 1) / NT : 0;
+    const RunTake r = run_take<NT>(sh_key, tot, run, T, need, all, wsum, lane, wave);
+    for (int j = 0; j < run; ++j) {
+        if (!((r.take >> j) & 1u)) continue;
+        const uint32_t slot = r.slot_take + (uint32_t)__builtin_popcount(r.take & ((1u << j) - 1u));
+        if (slot >= (uint32_t)topk) continue;
+        const int i = t * run + j;
+        int c = nchunk - 1;
+        while (c > 0 && sh_off[c] > i) --c;
+        dk[slot] = sh_key[i];
+        di[slot] = ci[(size_t)(m * kParWMax + c) * topk + (i - sh_off[c])];
+    }
+    if (t == 0) {
+        ((int32_t*)row_out)[2 * topk] =
+            (int32_t)(r.n_take < (uint32_t)topk ? r.n_take : (uint32_t)topk) |
+            (over ? kParOver : 0);
+    }
+    if (CH::on) gen_chain_done();
+}
+
+/* Merge world_size row-interleaved TP records [M, world_size, 2*topk+4] into sel, nsel, seqused. */
+template <class CH>
+__global__ __launch_bounds__(kMergeThreads) void qsa_tp_merge_kernel(
+    const uint32_t* __restrict__ gath, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu,
+    int32_t* __restrict__ sel, int32_t* __restrict__ nsel, int32_t* __restrict__ seqused,
+    int nb_cap, int topk, int ratio, int nseq, int g_ld, int row_w, int t_ld, int o_ld,
+    int nchunk, int tree_vpg) {
+    if (CH::on) gen_chain_wait();
+
+    constexpr int NT = kMergeThreads;
+    __shared__ uint32_t hist[kBins], suf[kBins], wsum[NT / kWave];
+    __shared__ uint32_t sh_T, sh_need, sh_tot, sh_over;
+    __shared__ int      sh_seq, sh_off[kParWMax + 1];
+    GEN_DYN_LDS(uint32_t, sh_key);
+
+    const int m = (int)blockIdx.x;
+    const int t = (int)threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
+
+    if (t == 0) sh_seq = 0;
+    gen_lds_barrier();
+    for (int i = t; i < nseq; i += NT)
+        if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
+    gen_lds_barrier();
+    const int seq = sh_seq;
+    const int p   = pos ? pos[m] : 0;
+    const int own = (p + 1) / ratio;
+    const int b_base = nc[seq] < nb_cap ? nc[seq] : nb_cap;
+    const int n = qsa_eff_n(b_base, own, nb_cap, tree_vpg);
+    const uint32_t* g_row = gath + (size_t)m * g_ld;
+
+    {
+        const int32_t  v   = t < nchunk ? ((const int32_t*)(g_row + (size_t)t * row_w))[2 * topk] : 0;
+        const uint32_t cnt = (uint32_t)(v & ~kParOver);
+        const uint32_t inc = gen_wave_prefix_u32(cnt, lane);
+        const uint32_t ov  = subwarp_ballot32(t < nchunk && (v & kParOver) != 0);
+        if (t < nchunk) sh_off[t] = (int)(inc - cnt);
+        if (t == nchunk - 1) { sh_off[nchunk] = (int)inc; sh_tot = inc; }
+        if (t == 0) sh_over = ov != 0u ? 1u : 0u;
+    }
+    gen_lds_barrier();
+    const int tot = (int)sh_tot;
+
+    {
+        constexpr int kPre = kLdsCap / NT;
+        uint32_t kv[kPre];
+#pragma unroll
+        for (int u = 0; u < kPre; ++u) {
+            const int i = t + u * NT;
+            kv[u] = 0u;
+            if (i < tot) {
+                int c = nchunk - 1;
+                while (c > 0 && sh_off[c] > i) --c;
+                kv[u] = (g_row + (size_t)c * row_w)[i - sh_off[c]];
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < kPre; ++u) {
+            const int i = t + u * NT;
+            if (i < tot) sh_key[i] = kv[u];
+        }
+    }
+    gen_lds_barrier();
+
+    const bool all = n <= topk || (!sh_over && tot <= topk);
+    uint32_t T = 0u, need = 0u;
+    if (!all) {
+        radix_thresh<NT>(sh_key, tot, (uint32_t)topk, false, hist, suf, wsum, &sh_T, &sh_need);
+        T = sh_T; need = sh_need;
+    }
+
+    const int32_t* tb = bt  + (size_t)seq * t_ld;
+    int32_t*       ou = sel + (size_t)m * o_ld;
+    const int run = tot > 0 ? (tot + NT - 1) / NT : 0;
+    const RunTake r = run_take<NT>(sh_key, tot, run, T, need, all, wsum, lane, wave);
+    for (int j = 0; j < run; ++j) {
+        if (!((r.take >> j) & 1u)) continue;
+        const int i = t * run + j;
+        int c = nchunk - 1;
+        while (c > 0 && sh_off[c] > i) --c;
+        const int32_t page = ((const int32_t*)(g_row + (size_t)c * row_w + topk))[i - sh_off[c]];
+        const uint32_t below = (1u << j) - 1u;
+        if ((r.hi >> j) & 1u) {
+            const uint32_t slot = r.slot_hi + (uint32_t)__builtin_popcount(r.hi & below);
+            if (slot < (uint32_t)topk) ou[slot] = page;
+        } else {
+            ou[(uint32_t)topk - need + r.rank_eq + (uint32_t)__builtin_popcount(r.eq & below)] = page;
+        }
+    }
+    const uint32_t n_hi = r.n_hi;
+
+    if (t == 0) {
+        uint32_t out = all ? n_hi : (uint32_t)topk;
+        const int32_t part = qsa_part_page(tb, n, own, b_base, nb_cap, m, p, ratio, tree_vpg);
+        if (part >= 0 || (tree_vpg > 0 && part <= -2)) ou[out++] = part;
+        for (uint32_t i = out; i < (uint32_t)(topk + 1); ++i) ou[i] = -1;
+        nsel[m] = (int32_t)out;
+        const int32_t su = (int32_t)((out == 0) ? 0
+                                   : (out - 1) * (uint32_t)ratio + (uint32_t)(p % ratio) + 1u);
+        seqused[m] = su;
+    }
+    if (CH::on) gen_chain_done();
+}
 }  // namespace
 
 /* Split-path scratch, sized from topk alone so declare (parameters only) and issue agree: two
@@ -1640,5 +1928,156 @@ extern "C" int gen_rad_qsa_select(const RadArgs* a, RadStream stream) {
                 (int)M, (int)nb, (int)topk, (int)ratio, (int)nseq,
                 (int)sp, (int)tp, (int)op, (int)tree_vpg, a->scratch, a->scratch_bytes,
                 stream, gen_geti_or(a, "chain", 0) != 0);
+}
+
+template <bool Signed>
+static int gen_qsa_select_local_emit(long score, long bt, long nc, long pos, long cu, long loc,
+                                     int M, int sc_w, int bt_w, int nb_cap, int b_off,
+                                     int topk, int ratio, int nseq, int s_ld, int t_ld, int loc_ld,
+                                     int tree_vpg, void* scratch, long long scratch_bytes,
+                                     RadStream stream, bool chain) {
+    const int lds = lds_cap_of();
+    const int nchunk = par_chunks(sc_w);
+    const int chunk  = (int)((sc_w + nchunk - 1) / nchunk);
+    if (M < 1 || M > kParM || chunk > kParCap || chunk > lds || nchunk * topk > lds)
+        return GEN_NO(RAD_E_SHAPE);
+    if (!s_ld) s_ld = sc_w;
+    if (!t_ld) t_ld = bt_w;
+    if (!loc_ld) loc_ld = 2 * topk + 4;
+    if (nchunk == 1) {
+        const bool wide = (long)M <= kLocalWideGrid;
+#define GEN_QLOC1(LT_, CH_)                                                                     \
+        GEN_EMIT(stream, (qsa_local_off_kernel<Signed, LT_, CH_>),                              \
+                 dim3((unsigned)M), dim3(LT_), (size_t)chunk * sizeof(uint32_t),                \
+                 (const float*)score, (const int32_t*)bt, (const int32_t*)nc,                   \
+                 (const int32_t*)pos, (const int32_t*)cu, nullptr, nullptr, nullptr,            \
+                 (uint32_t*)loc, loc_ld, sc_w, bt_w, nb_cap, b_off, topk, ratio, nseq,          \
+                 s_ld, t_ld, chunk, 1, tree_vpg)
+        return wide ? (chain ? GEN_QLOC1(kLocalWideThreads, r4dchain)
+                             : GEN_QLOC1(kLocalWideThreads, GenUnchained))
+                    : (chain ? GEN_QLOC1(kLocalThreads, r4dchain)
+                             : GEN_QLOC1(kLocalThreads, GenUnchained));
+#undef GEN_QLOC1
+    }
+    if (!scratch || scratch_bytes < par_scratch_bytes(topk)) return GEN_NO(RAD_E_SCRATCH);
+    uint32_t* ck = (uint32_t*)scratch;
+    int32_t*  ci = (int32_t*)(ck + (size_t)kParM * kParWMax * topk);
+    int32_t*  cc = ci + (size_t)kParM * kParWMax * topk;
+    const bool wide = (long)M * nchunk <= kLocalWideGrid;
+#define GEN_QLOCN(LT_, CH_)                                                                     \
+    GEN_EMIT(stream, (qsa_local_off_kernel<Signed, LT_, CH_>),                                  \
+             dim3((unsigned)(M * nchunk)), dim3(LT_), (size_t)chunk * sizeof(uint32_t),         \
+             (const float*)score, (const int32_t*)bt, (const int32_t*)nc,                       \
+             (const int32_t*)pos, (const int32_t*)cu, ck, ci, cc, nullptr, 0,                   \
+             sc_w, bt_w, nb_cap, b_off, topk, ratio, nseq, s_ld, t_ld, chunk, nchunk, tree_vpg)
+    const int rc = wide ? (chain ? GEN_QLOCN(kLocalWideThreads, r4dchain)
+                                 : GEN_QLOCN(kLocalWideThreads, GenUnchained))
+                        : (chain ? GEN_QLOCN(kLocalThreads, r4dchain)
+                                 : GEN_QLOCN(kLocalThreads, GenUnchained));
+#undef GEN_QLOCN
+    if (rc != RAD_OK) return rc;
+    return chain ? GEN_EMIT(stream, (qsa_rank_pack_kernel<r4dchain>), dim3((unsigned)M),
+                            dim3(kMergeThreads), (size_t)nchunk * topk * sizeof(uint32_t),
+                            (const uint32_t*)ck, (const int32_t*)ci, (const int32_t*)cc,
+                            (uint32_t*)loc, topk, loc_ld, nchunk)
+                 : GEN_EMIT(stream, (qsa_rank_pack_kernel<GenUnchained>), dim3((unsigned)M),
+                            dim3(kMergeThreads), (size_t)nchunk * topk * sizeof(uint32_t),
+                            (const uint32_t*)ck, (const int32_t*)ci, (const int32_t*)cc,
+                            (uint32_t*)loc, topk, loc_ld, nchunk);
+}
+
+extern "C" int gen_rad_qsa_select_local(const RadArgs* a, RadStream stream) {
+    const RadTensor* sc  = gen_opt(a, 0);
+    const RadTensor* bt  = gen_opt(a, 1);
+    const RadTensor* nc  = gen_opt(a, 2);
+    const RadTensor* po  = gen_opt(a, 3);
+    const RadTensor* cu  = gen_opt(a, 4);
+    const RadTensor* loc = gen_opt(a, 5);
+    if (!sc || !bt || !nc || !po || !cu || !loc) return GEN_NO(RAD_E_INVAL);
+    if (sc->rank != 2 || bt->rank != 2 || loc->rank != 2) return GEN_NO(RAD_E_SHAPE);
+    const long long topk     = gen_geti_or(a, "topk", 0);
+    const long long ratio    = gen_geti_or(a, "ratio", 0);
+    const long long blocks_p = gen_geti_or(a, "blocks", 0);
+    const long long sgn      = gen_geti_or(a, "signed", 0);
+    const long long tree_vpg = gen_geti_or(a, "tree_vpg", 0);
+    const long long tp_world = gen_geti_or(a, "tp_world", 1);
+    const long long tp_rank  = gen_geti_or(a, "tp_rank", 0);
+    if (topk <= 0 || ratio <= 0 || blocks_p <= 0 || tree_vpg < 0) return GEN_NO(RAD_E_INVAL);
+    if ((sgn != 0 && sgn != 1) || (tp_world != 1 && tp_world != 2) || tp_rank < 0 || tp_rank >= tp_world)
+        return GEN_NO(RAD_E_INVAL);
+    const long long M    = sc->shape[0];
+    const long long sc_w = sc->shape[1];
+    const long long bt_w = bt->shape[1];
+    const long long row_w = 2 * topk + 4;
+    if (M < 1 || sc_w < 1 || bt_w < 1) return GEN_NO(RAD_E_SHAPE);
+    if (cu->rank != 1 || cu->shape[0] < 2) return GEN_NO(RAD_E_SHAPE);
+    const long long nseq = cu->shape[0] - 1;
+    if (bt->shape[0] < nseq || gen_numel(nc) < nseq || gen_numel(po) < M) return GEN_NO(RAD_E_SHAPE);
+    if (loc->shape[0] != M || loc->shape[1] != row_w) return GEN_NO(RAD_E_SHAPE);
+    const long long sp = gen_row_pitch(sc), tp = gen_row_pitch(bt), lp = gen_row_pitch(loc);
+    if (sp < 0 || tp < 0 || lp < 0) return GEN_NO(RAD_E_STRIDE);
+    const long long nb_cap = bt_w < blocks_p ? bt_w : blocks_p;
+    const long long b_off  = (tp_world == 2 && tp_rank == 1) ? sc_w : 0;
+    auto* const emit = sgn ? gen_qsa_select_local_emit<true> : gen_qsa_select_local_emit<false>;
+    return emit(gen_addr(sc), gen_addr(bt), gen_addr(nc), gen_addr(po), gen_addr(cu), gen_addr(loc),
+                (int)M, (int)sc_w, (int)bt_w, (int)nb_cap, (int)b_off, (int)topk, (int)ratio,
+                (int)nseq, (int)sp, (int)tp, (int)lp, (int)tree_vpg, a->scratch, a->scratch_bytes,
+                stream, gen_geti_or(a, "chain", 0) != 0);
+}
+
+extern "C" int gen_rad_qsa_select_merge(const RadArgs* a, RadStream stream) {
+    const RadTensor* ga = gen_opt(a, 0);
+    const RadTensor* bt = gen_opt(a, 1);
+    const RadTensor* nc = gen_opt(a, 2);
+    const RadTensor* po = gen_opt(a, 3);
+    const RadTensor* cu = gen_opt(a, 4);
+    const RadTensor* se = gen_opt(a, 5);
+    const RadTensor* ns = gen_opt(a, 6);
+    const RadTensor* su = gen_opt(a, 7);
+    if (!ga || !bt || !nc || !po || !cu || !se || !ns || !su) return GEN_NO(RAD_E_INVAL);
+    if (ga->rank != 2 || bt->rank != 2 || se->rank != 2) return GEN_NO(RAD_E_SHAPE);
+    const long long topk     = gen_geti_or(a, "topk", 0);
+    const long long ratio    = gen_geti_or(a, "ratio", 0);
+    const long long blocks_p = gen_geti_or(a, "blocks", 0);
+    const long long ws       = gen_geti_or(a, "world_size", 0);
+    const long long sgn      = gen_geti_or(a, "signed", 0);
+    const long long tree_vpg = gen_geti_or(a, "tree_vpg", 0);
+    if (topk <= 0 || ratio <= 0 || blocks_p <= 0 || ws <= 0 || ws > kParWMax || tree_vpg < 0)
+        return GEN_NO(RAD_E_INVAL);
+    if (sgn != 0 && sgn != 1) return GEN_NO(RAD_E_INVAL);
+    const int lds = lds_cap_of();
+    if (ws * topk > lds) return GEN_NO(RAD_E_SHAPE);
+    const long long M     = ga->shape[0];
+    const long long bt_w  = bt->shape[1];
+    const long long row_w = 2 * topk + 4;
+    if (M < 1 || bt_w < 1 || ga->shape[1] != ws * row_w) return GEN_NO(RAD_E_SHAPE);
+    if (cu->rank != 1 || cu->shape[0] < 2) return GEN_NO(RAD_E_SHAPE);
+    const long long nseq = cu->shape[0] - 1;
+    if (bt->shape[0] < nseq || gen_numel(nc) < nseq) return GEN_NO(RAD_E_SHAPE);
+    if (se->shape[0] != M || se->shape[1] != topk + 1) return GEN_NO(RAD_E_SHAPE);
+    if (gen_numel(ns) < M || gen_numel(po) < M || gen_numel(su) < M) return GEN_NO(RAD_E_SHAPE);
+    const long long gp = gen_row_pitch(ga), tp = gen_row_pitch(bt), op = gen_row_pitch(se);
+    if (gp < 0 || tp < 0 || op < 0) return GEN_NO(RAD_E_STRIDE);
+    const long long nb_cap = bt_w < blocks_p ? bt_w : blocks_p;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0;
+    return chain
+        ? GEN_EMIT(stream, (qsa_tp_merge_kernel<r4dchain>), dim3((unsigned)M),
+                   dim3(kMergeThreads), (size_t)(ws * topk * sizeof(uint32_t)),
+                   (const uint32_t*)gen_addr(ga), (const int32_t*)gen_addr(bt),
+                   (const int32_t*)gen_addr(nc), (const int32_t*)gen_addr(po),
+                   (const int32_t*)gen_addr(cu), (int32_t*)gen_addr(se),
+                   (int32_t*)gen_addr(ns), (int32_t*)gen_addr(su),
+                   (int)nb_cap, (int)topk, (int)ratio, (int)nseq,
+                   (int)(gp ? gp : ws * row_w), (int)row_w, (int)(tp ? tp : bt_w),
+                   (int)(op ? op : topk + 1), (int)ws, (int)tree_vpg)
+        : GEN_EMIT(stream, (qsa_tp_merge_kernel<GenUnchained>), dim3((unsigned)M),
+                   dim3(kMergeThreads), (size_t)(ws * topk * sizeof(uint32_t)),
+                   (const uint32_t*)gen_addr(ga), (const int32_t*)gen_addr(bt),
+                   (const int32_t*)gen_addr(nc), (const int32_t*)gen_addr(po),
+                   (const int32_t*)gen_addr(cu), (int32_t*)gen_addr(se),
+                   (int32_t*)gen_addr(ns), (int32_t*)gen_addr(su),
+                   (int)nb_cap, (int)topk, (int)ratio, (int)nseq,
+                   (int)(gp ? gp : ws * row_w), (int)row_w, (int)(tp ? tp : bt_w),
+                   (int)(op ? op : topk + 1), (int)ws, (int)tree_vpg);
 }
 

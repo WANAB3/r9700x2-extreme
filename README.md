@@ -34,7 +34,7 @@ Every default profile runs with `tp-wire: exact`, unquantized `bf16` KV cache, e
 |---|---|---:|---:|---:|---|
 | **Qwen3.8-Flash-Next** (`IQR-V4`) | `113.3 GiB` (VRAM + RAM) | **`355.9 tok/s`** (`616.6` edit) | **`9,288 tok/s`** | 200K–1M | [Guide →](docs/models/FLASH_NEXT.md) |
 | **NemoChonk-95B-A7B** (`GPTQ+CD1`) | `53.4 GiB` (**100% VRAM**) | **`215.6 tok/s`** (`513.3` edit) | **`8,367 tok/s`** | **64K / 1M** | [Guide →](docs/models/NEMOCHONK.md) |
-| **Muse Glimmer 1.5 30B** (`QSA` + `DFlash-2`) | `24.2 / 22.4 / 34.2 GiB` (**100% VRAM**) | **`317.5 / 274.9 tok/s`** (`520.4` edit, **`200.2` @ 1M**) | **`5,547 tok/s`** (**`5,822`** @ 8K) | **1M / 262K** | [Guide →](docs/models/MUSE_GLIMMER.md) |
+| **Muse Glimmer 1.5 30B** (`QSA` + `DFlash-2`) | `24.2 / 22.4 / 34.2 GiB` (**100% VRAM**) | **`317.5 / 278.0 tok/s`** (`B=16` **`913.7`**, **`234.3` @ 1M**) | **`5,547 tok/s`** (**`5,822`** @ 8K, **`4,638` @ 1M**) | **1M / 262K** | [Guide →](docs/models/MUSE_GLIMMER.md) |
 | **DeepSeek-V4.1-Flash-1214** (`Unbound v2`) | `233 / 250 GB` (VRAM + RAM + NVMe) | **`120.8 tok/s`** (`159.5` peak) | **`5,740 tok/s`** | 16K–128K | [Guide →](docs/models/DEEPSEEK_V41.md) |
 | **Qwen4-35B-A3B-FP8** | Native FP8 + 20B RAM N-gram | Native MTP (`d=1..9`) | Exact TP=2 | 128K | [Guide →](docs/models/QWEN4_35B.md) |
 
@@ -112,30 +112,31 @@ NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.s
 </details>
 
 <details>
-<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B Uncensored + QSA + DFlash-2</b> &nbsp;·&nbsp; 100% VRAM <b>1M BF16 KV</b> · <code>200.2 tok/s</code> @ 1M · <code>317.5 / 274.9 tok/s</code> BetterBench · <code>5,822 tok/s</code> prefill</summary>
+<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B Uncensored + QSA + DFlash-2</b> &nbsp;·&nbsp; 100% VRAM <b>1M BF16 KV</b> · <code>234.3 tok/s</code> @ 1M · <code>913.7 tok/s</code> @ B=16 · <code>317.5 / 278.0 tok/s</code> B=1 · <code>5,822 tok/s</code> prefill</summary>
 
 <br>
 
-Dense 30B with official 5-layer block-diffusion drafter (`DFlash-2` adaptive `15/23`-node tree verify + 23-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`), **128-CU BF16 WMMA QSA sparse indexing** (`tamanekokoro` QSA on 13 full-attn layers + `39/52` SWA-2048 layers -> **`1,048,576` (`1M`) unquantized BF16 KV 100% in VRAM** at `7.60 GiB/card` with `10.69 GiB/card` still free!), and orthogonal refusal removal (`0/44` refusal, PPL `+0.02%` vs Stock).
+Dense 30B with replicated 5-layer block-diffusion drafter (`DFlash-2` `repl_layers=true`, adaptive `15/23`-node `B=1` & `M<=64` multi-sequence tree verify + 23-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`), **TP=2 Half-Range 128-CU BF16 WMMA QSA sparse indexing** (`tamanekokoro` QSA on 13 full-attn layers + `39/52` SWA-2048 layers -> **`2,359,680`–`2,435,736` unquantized BF16 tokens 100% in VRAM** with `0 B` wasted VRAM at `max-num-seqs: 8–16`!), and verified capability & zero-refusal uncensoring (`33,350`-tok PPL `+0.63%` vs Stock BF16, `HumanEval 98.78%`, `GSM8K 96.0%`, `MATH-500 93.0%`, `0.00%` XSTest/JBB policy refusal, `98.65%` AdvBench-520 compliance).
 
-| Workload / Metric (`B=1` single-stream, `TP=2` exact, `bf16` KV) | `Hybrid Supreme IQ4R-V4-MCKP + QSA` (`24.18 GiB`, **1M ctx**) | `IQ4R-V4-DF2` (`22.36 GiB`, 262K) | `IQ8R-V4-DF2` (`34.22 GiB`, 262K) |
+| Workload / Metric (`TP=2` exact, `bf16` KV, 100% VRAM) | `Hybrid Supreme IQ4R-V4-MCKP + QSA` (`24.18 GiB`, **1M ctx**) | `IQ4R-V4-DF2` (`22.36 GiB`, 262K) | `IQ8R-V4-DF2` (`34.22 GiB`, 262K) |
 |---|---:|---:|---:|
-| **BetterBench Weighted Combined (`T=0.7`)** | **`274.9 tok/s`** (Greedy **`368.3`**, `635.8 GB/s` BF16 `lm_head`) | **`317.5 tok/s`** (`20.5 ms` p99) | **`221.6 tok/s`** (`29.2 ms` p99) |
-| `file_edit` / `math` / `json` | **`444.1 / 401.9 / 390.7 tok/s`** (Greedy **`471.8 / 451.5`**) | **`520.4 / 432.7 / 454.9 tok/s`** | **`333.3 / 308.6 / 342.9 tok/s`** |
-| `summarization` / `code` / `reasoning` / `prose` | **`419.8 / 286.0 / 198.6 / 128.0 tok/s`** (Greedy code **`301.3`**) | **`359.1 / 337.9 / 182.3 / 190.6`** | **`249.5 / 236.8 / 133.5 / 139.3`** |
-| Cold Prefill `2K / 8K / 16K` (Dual-Engine 0-CU SDMA) | **`5,131 / 5,822 / 5,247 tok/s`** (`5,837` p99 @ 8K) | **`4,690 / 5,695 / 5,547 tok/s`** | **`4,584 / 5,274 / 5,202 tok/s`** |
-| **1M Context Sweep (`32K -> 128K -> 500K -> 1M` BF16 KV)** | **`228.2 -> 220.0 -> 167.7 -> 200.2 tok/s`** (`T=0.7`; Cold PF `5,464 -> 4,373`; 500K turn TTFT **`150 ms`**) | — (262K dense) | — (262K dense) |
-| **`7900-XTX` 3-Task Suite (`code` / `en` / `tech`, `T=0`)** | **`358.9 / 127.7 / 174.7 tok/s`** (Combined **`227.2 tok/s` = `1.92×`** vs 7900 XTX `118.5`; 8K PF **`6.25×`**) | — | — |
+| **BetterBench Weighted Combined (`B=1`, `T=0.7`)** | **`278.0 tok/s`** (Greedy **`365.4–368.3`**, `635.8 GB/s` BF16 `lm_head`) | **`317.5 tok/s`** (`20.5 ms` p99) | **`221.6 tok/s`** (`29.2 ms` p99) |
+| `json` / `file_edit` / `math` / `code` (`B=1`, `T=0.7`) | **`455.2 / 444.1 / 401.9 / 305.3 tok/s`** (Greedy `file_edit` **`471.8`**, `code` **`315.0`**) | **`454.9 / 520.4 / 432.7 / 337.9`** | **`342.9 / 333.3 / 308.6 / 236.8`** |
+| Cold Prefill `2K / 8K / 16K` (Dual-Engine 0-CU SDMA) | **`5,131 / 5,822 / 5,247 tok/s`** (`1M` Cold PF **`4,503–4,638 tok/s`**) | **`4,690 / 5,695 / 5,547 tok/s`** | **`4,584 / 5,274 / 5,202 tok/s`** |
+| **Wave-3 `1M` Sweep (`32K -> 128K -> 500K -> 1M`, `B=1`)** | **`239.2 -> 222.5 -> 206.3 -> 234.3 tok/s`** (`T=0.7`; `T=0` @ 1M **`170.6 tok/s`**; 1M turn TTFT **`547 ms`**) | — (262K dense) | — (262K dense) |
+| **Full-VRAM Concurrency (`B=4 / 8 / 16`, `0 B` wasted)** | **`586.3 / 722.3 / 913.7 tok/s`** stream (`476.8 / 557.7 / 753.3` wall) | — | — |
+| **All-`1M` Concurrency (`1M全員`: Shared `B=16` / Indep `1M×2`)** | Shared `B=16`: **`747.6 tok/s`** (`506.6` wall) · Unshared `1M×2`: **`280.6 tok/s`** (`222.7` wall) | — | — |
+| **`7900-XTX` 3-Task Suite (`code` / `en` / `tech`, `T=0`)** | **`362.1 / 128.8 / 176.9 tok/s`** (Combined **`229.2 tok/s` = `1.93×`** vs 7900 XTX `118.5`) | — | — |
 
-**Quick launch (2× R9700, 100% VRAM-resident, 1M BF16 KV default):**
+**Quick launch (2× R9700, 100% VRAM-resident, Full-VRAM `max-num-seqs: 16` + 1M BF16 KV default):**
 
 ```bash
-./start-muse-glimmer15.sh          # Flagship: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2 (1M BF16 KV)
+./start-muse-glimmer15.sh          # Flagship: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2 (1M BF16 KV, 2.36M VRAM tokens)
 ./start-muse-glimmer15.sh --iq4r   # Dense IQ4R-V4-DF2 (262K BF16 KV, 520+ tok/s file_edit)
 ./start-muse-glimmer15.sh --iq8r   # Dense IQ8R-V4-DF2 (262K BF16 KV, 8-bit CalibFull GPTQ)
 ```
 
-**[Full Muse Glimmer 1.5 Guide (1M depth sweep, 7900-XTX comparison, 128-CU WMMA QSA & Dual-Engine SDMA kernels) →](docs/models/MUSE_GLIMMER.md)**
+**[Full Muse Glimmer 1.5 Guide (Wave-3 1M sweep, `B=1..16` & `1M全員` concurrency guide, 9 OSS capability + 1,230-prompt refusal audits) →](docs/models/MUSE_GLIMMER.md)**
 
 </details>
 

@@ -127,6 +127,8 @@ int     r4d_rad_attn_prefill_h256_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_h256_bf16 (const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_h128_bf16 (const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_h128_i8   (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_hq_h128_gqa4_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_hq_h128_gqa4_i8  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_i8_scratch(const RadArgs*);
 int64_t r4d_rad_attn_decode_h256_scratch(const RadArgs*);
 /* The prefill rows' KV-split partials (r4d_attn_paged_h256_gqa6.hip, prefill_scratch), by cache
@@ -722,6 +724,7 @@ int r4d_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs*);
 int r4d_rad_gemm_i8a8_gated(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_multi(const RadArgs*, RadStream);
+int64_t r4d_rad_gemm_i8a8_multi_scratch(const RadArgs*);
 int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
@@ -1077,6 +1080,7 @@ int r4d_shape_qsa_score          (const RadParam*, int, int operand, RadOpdDesc*
 int r4d_shape_qsa_work_bkey_tail (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_qsa_tree_prep      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_attn_qsa_tree_gate_quant(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_attn_paged_had_quant(const RadParam*, int, int operand, RadOpdDesc*);
 
 int r4d_shape_loop_ctl         (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_loop_ctl_blend   (const RadParam*, int, int operand, RadOpdDesc*);

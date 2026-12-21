@@ -924,14 +924,22 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
         } else {
             constexpr int LPG = kGqGroup / DPL;        // lanes a scale group
             static_assert(DPL == 8 || DPL == 4, "a lane's columns are one or two dwords of codes");
-            const uint16_t* gp = gq.g + (size_t)job * gq.g_ld + lane * DPL;
             union { uint4 u4; uint2 u2; uint16_t w[DPL]; } gi, o_;
-            if (DPL == 8) gi.u4 = *(const uint4*)gp; else gi.u2 = *(const uint2*)gp;
             float v[DPL];
-            #pragma unroll
-            for (int j = 0; j < DPL; ++j) {
-                o_.w[j] = r4d_gq_gate(gi.w[j], ob[j]);
-                v[j] = bf16_to_f32(o_.w[j]);
+            if (gq.g) {
+                const uint16_t* gp = gq.g + (size_t)job * gq.g_ld + lane * DPL;
+                if (DPL == 8) gi.u4 = *(const uint4*)gp; else gi.u2 = *(const uint2*)gp;
+                #pragma unroll
+                for (int j = 0; j < DPL; ++j) {
+                    o_.w[j] = r4d_gq_gate(gi.w[j], ob[j]);
+                    v[j] = bf16_to_f32(o_.w[j]);
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < DPL; ++j) {
+                    o_.w[j] = ob[j];
+                    v[j] = bf16_to_f32(ob[j]);
+                }
             }
             if (DPL == 8) *(uint4*)outp = o_.u4; else *(uint2*)outp = o_.u2;
             if constexpr (GQ == 3) r4d_fwht_part<DPL, LPG>(v, lane);
@@ -1126,7 +1134,7 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
             *op = ob;
         } else {
             constexpr int WPG = kGqGroup / 32;         // waves a scale group
-            const uint16_t h = r4d_gq_gate(gq.g[(size_t)job * gq.g_ld + d], ob);
+            const uint16_t h = gq.g ? r4d_gq_gate(gq.g[(size_t)job * gq.g_ld + d], ob) : ob;
             *op = h;
             float v = bf16_to_f32(h);
             if constexpr (GQ == 3) {

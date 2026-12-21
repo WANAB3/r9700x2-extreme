@@ -667,6 +667,26 @@ extern "C" int gen_shape_qsa_select(const RadParam* p, int n_p, int operand, Rad
             opd(kI32, M), opd(kI32, M));
 }
 
+extern "C" int gen_shape_qsa_select_local(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), nb = PI("blocks"), k = PI("topk");
+    const int64_t r = PID("ratio", 4), s = PID("seqs", 1), tw = PID("tp_world", 1);
+    if (M <= 0 || M > 64 || nb <= 0 || k <= 0 || k > 512 || s <= 0 || (tw != 1 && tw != 2))
+        return RAD_E_UNSUPPORTED;
+    const int64_t sc_w = tw == 2 ? (((nb + 1) / 2 + 15) & ~int64_t(15)) : nb;
+    GEN_RET(opd(kF32, M, sc_w), opd_idx(s, nb, nb), opd_idx(s, 1, nb + 1), opd_idx(M, 1, nb * r),
+            opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU), opd(kF32, M, 2 * k + 4));
+}
+
+extern "C" int gen_shape_qsa_select_merge(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), nb = PI("blocks"), k = PI("topk");
+    const int64_t r = PID("ratio", 4), s = PID("seqs", 1), ws = PI("world_size");
+    if (M <= 0 || nb <= 0 || k <= 0 || k > 512 || s <= 0 || ws <= 0 || ws > 16)
+        return RAD_E_UNSUPPORTED;
+    GEN_RET(opd(kF32, M, ws * (2 * k + 4)), opd_idx(s, nb, nb), opd_idx(s, 1, nb + 1),
+            opd_idx(M, 1, nb * r), opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
+            opd(kI32, M, k + 1), opd(kI32, M), opd(kI32, M));
+}
+
 extern "C" int gen_shape_row_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = PI("M"), N = PI("N"), R = PI("R");
     if (R > 32) return RAD_E_UNSUPPORTED;

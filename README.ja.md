@@ -34,7 +34,7 @@
 |---|---|---:|---:|---:|---|
 | **Qwen3.8-Flash-Next** (`IQR-V4`) | `113.3 GiB` (VRAM + RAM) | **`355.9 tok/s`**（編集 `616.6`） | **`9,288 tok/s`** | 200K–1M | [ガイド →](docs/ja/models/FLASH_NEXT.md) |
 | **NemoChonk-95B-A7B** (`GPTQ+CD1`) | `53.4 GiB`（**100% VRAM 常駐**） | **`215.6 tok/s`**（編集 `513.3`） | **`8,367 tok/s`** | **64K / 1M** | [ガイド →](docs/ja/models/NEMOCHONK.md) |
-| **Muse Glimmer 1.5 30B** (`QSA` + `DFlash-2`) | `24.2 / 22.4 / 34.2 GiB`（**100% VRAM 常駐**） | **`317.5 / 274.9 tok/s`**（編集 `520.4`, **1M で `200.2`**） | **`5,547 tok/s`**（8K **`5,822`**） | **1M / 262K** | [ガイド →](docs/ja/models/MUSE_GLIMMER.md) |
+| **Muse Glimmer 1.5 30B**（`QSA` + `DFlash-2`） | `24.2 / 22.4 / 34.2 GiB`（**100% VRAM**） | **`317.5 / 278.0 tok/s`**（`B=16` **`913.7`**, **`234.3` @ 1M**） | **`5,547 tok/s`**（8K **`5,822`**, 1M **`4,638`**） | **1M / 262K** | [詳細 →](docs/ja/models/MUSE_GLIMMER.md) |
 | **DeepSeek-V4.1-Flash-1214** (`Unbound v2`) | `233 / 250 GB` (VRAM + RAM + NVMe) | **`120.8 tok/s`**（ピーク `159.5`） | **`5,740 tok/s`** | 16K–128K | [ガイド →](docs/ja/models/DEEPSEEK_V41.md) |
 | **Qwen4-35B-A3B-FP8** | ネイティブ FP8 + 20B RAM N-gram | ネイティブ MTP (`d=1..9`) | 厳密 TP=2 | 128K | [ガイド →](docs/ja/models/QWEN4_35B.md) |
 
@@ -112,30 +112,31 @@ NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.s
 </details>
 
 <details>
-<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B Uncensored + QSA + DFlash-2</b> &nbsp;·&nbsp; 100% VRAM 常駐 <b>1M BF16 KV</b> · 1M で <code>200.2 tok/s</code> · BetterBench <code>317.5 / 274.9 tok/s</code> · Prefill <code>5,822 tok/s</code></summary>
+<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse Glimmer 1.5 30B Uncensored + QSA + DFlash-2</b> &nbsp;·&nbsp; 100% VRAM <b>1M BF16 KV</b> · <code>234.3 tok/s</code> @ 1M · <code>913.7 tok/s</code> @ B=16 · <code>317.5 / 278.0 tok/s</code> B=1 · <code>5,822 tok/s</code> prefill</summary>
 
 <br>
 
-公式 5 層ブロック拡散ドラフター（`DFlash-2` バンドパス適応 `15/23` ノード木検証 ＋ 23 トークン Online Suffix ＋ GPU 自律 `AHEAD_SAMPLE`）、**128-CU BF16 WMMA QSA スパースインデクサ**（Full Attention 13 層 QSA ＋ SWA-2048 39 層により **`1,048,576`（1M）トークンの非量子化 BF16 KV が `7.60 GiB/枚` で 100% VRAM 常駐**・確保後も `10.69 GiB/枚` の空き VRAM）、および直交無検閲化（拒否 `0/44`・Stock 比 PPL `+0.02%`）を統合した 30B 密モデルです。
+5 層両カード複製ブロック拡散ドラフター（`DFlash-2` `repl_layers=true`・`B=1` 適応 `15/23` ノード ＆ マルチシーケンス `M<=64` ツリー検証 ＋ 23 トークン Online Suffix ＋ GPU 自律 `AHEAD_SAMPLE`）、**TP=2 Half-Range 128-CU BF16 WMMA QSA スパース Attention**（Full Attention 13 層 ＋ `39/52` SWA-2048 層により、`max-num-seqs: 8〜16` で無駄 VRAM `0 B`・**`236 万〜244 万` トークンの非量子化 BF16 KV を 100% VRAM 常駐**）、および徹底検証済み直交無検閲化（`33,350` tok Stock BF16 比 PPL `+0.63%`・Top-1 一致 `96.69%`、`HumanEval 98.78%`、`GSM8K 96.0%`、`MATH-500 93.0%`、XSTest/JBB ポリシー拒否 `0.00%`、AdvBench-520 タスク遂行率 `98.65%`）を統合した 30B 密モデルです。
 
-| ワークロード / 指標（`B=1` 単一, `TP=2` exact, `bf16` KV） | `Hybrid Supreme IQ4R-V4-MCKP + QSA`（`24.18 GiB`, **1M ctx**） | `IQ4R-V4-DF2`（`22.36 GiB`, 262K） | `IQ8R-V4-DF2`（`34.22 GiB`, 262K） |
+| ワークロード / 指標（`TP=2` exact, `bf16` KV, 100% VRAM） | `Hybrid Supreme IQ4R-V4-MCKP + QSA`（`24.18 GiB`, **1M ctx**） | `IQ4R-V4-DF2`（`22.36 GiB`, 262K） | `IQ8R-V4-DF2`（`34.22 GiB`, 262K） |
 |---|---:|---:|---:|
-| **BetterBench 加重総合（`T=0.7`）** | **`274.9 tok/s`**（Greedy **`368.3`**, BF16 `lm_head` `635.8 GB/s`） | **`317.5 tok/s`**（p99 `20.5 ms`） | **`221.6 tok/s`**（p99 `29.2 ms`） |
-| `file_edit` / `math` / `json` | **`444.1 / 401.9 / 390.7 tok/s`**（Greedy **`471.8 / 451.5`**） | **`520.4 / 432.7 / 454.9 tok/s`** | **`333.3 / 308.6 / 342.9 tok/s`** |
-| `summarization` / `code` / `reasoning` / `prose` | **`419.8 / 286.0 / 198.6 / 128.0 tok/s`**（Greedy code **`301.3`**） | **`359.1 / 337.9 / 182.3 / 190.6`** | **`249.5 / 236.8 / 133.5 / 139.3`** |
-| Cold Prefill `2K / 8K / 16K`（Dual-Engine 0-CU SDMA） | **`5,131 / 5,822 / 5,247 tok/s`**（8K 最大 `5,837`） | **`4,690 / 5,695 / 5,547 tok/s`** | **`4,584 / 5,274 / 5,202 tok/s`** |
-| **1M 深度スイープ（`32K -> 128K -> 500K -> 1M` BF16 KV）** | **`228.2 -> 220.0 -> 167.7 -> 200.2 tok/s`**（`T=0.7`；Cold PF `5,464 -> 4,373`；500K 再開 TTFT **`150 ms`**） | —（262K 密 Attention） | —（262K 密 Attention） |
-| **`7900-XTX` 同一 3 タスク比較（`code` / `en` / `tech`, `T=0`）** | **`358.9 / 127.7 / 174.7 tok/s`**（3 タスク総合 **`227.2 tok/s` = `1.92 倍`** vs 7900 XTX `118.5`；8K PF **`6.25 倍`**） | — | — |
+| **BetterBench 加重総合（`B=1`, `T=0.7`）** | **`278.0 tok/s`**（Greedy **`365.4–368.3`**, BF16 `lm_head` `635.8 GB/s`） | **`317.5 tok/s`**（p99 `20.5 ms`） | **`221.6 tok/s`**（p99 `29.2 ms`） |
+| `json` / `file_edit` / `math` / `code`（`B=1`, `T=0.7`） | **`455.2 / 444.1 / 401.9 / 305.3 tok/s`**（Greedy `file_edit` **`471.8`**, `code` **`315.0`**） | **`454.9 / 520.4 / 432.7 / 337.9`** | **`342.9 / 333.3 / 308.6 / 236.8`** |
+| Cold Prefill `2K / 8K / 16K`（Dual-Engine 0-CU SDMA） | **`5,131 / 5,822 / 5,247 tok/s`**（`1M` Cold PF **`4,503–4,638 tok/s`**） | **`4,690 / 5,695 / 5,547 tok/s`** | **`4,584 / 5,274 / 5,202 tok/s`** |
+| **Wave-3 `1M` 深度スイープ（`32K -> 128K -> 500K -> 1M`, `B=1`）** | **`239.2 -> 222.5 -> 206.3 -> 234.3 tok/s`**（`T=0.7`；`1M` `T=0` **`170.6 tok/s`**；1M 再開 TTFT **`547 ms`**） | —（262K 密 Attention） | —（262K 密 Attention） |
+| **空き VRAM フル活用並列（`B=4 / 8 / 16`, `unusable: 0 B`）** | **`586.3 / 722.3 / 913.7 tok/s`** stream（wall `476.8 / 557.7 / 753.3`） | — | — |
+| **`1M全員` 並列（共有 `B=16` / 完全非共有独立 `1M×2`）** | 共有 `B=16`: **`747.6 tok/s`**（wall `506.6`）・独立 `1M×2`: **`280.6 tok/s`**（wall `222.7`） | — | — |
+| **`7900-XTX` 同一 3 タスク比較（`code` / `en` / `tech`, `T=0`）** | **`362.1 / 128.8 / 176.9 tok/s`**（3 タスク総合 **`229.2 tok/s` = `1.93 倍`** vs 7900 XTX `118.5`） | — | — |
 
-**最短起動（2× R9700・100% VRAM 常駐・既定 1M BF16 KV）：**
+**最短起動（2× R9700・100% VRAM 常駐・既定 `max-num-seqs: 16` ＋ 1M BF16 KV）：**
 
 ```bash
-./start-muse-glimmer15.sh          # フラッグシップ: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2（1M BF16 KV）
+./start-muse-glimmer15.sh          # フラッグシップ: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2（1M BF16 KV・236万トークン VRAM プール）
 ./start-muse-glimmer15.sh --iq4r   # 密モデル IQ4R-V4-DF2（262K BF16 KV・file_edit 520+ tok/s）
 ./start-muse-glimmer15.sh --iq8r   # 密モデル IQ8R-V4-DF2（262K BF16 KV・8-bit CalibFull GPTQ）
 ```
 
-**[Muse Glimmer 1.5 詳細ガイド（1M 全深度スイープ・7900-XTX 対比・128-CU WMMA QSA & Dual SDMA 解説） →](docs/ja/models/MUSE_GLIMMER.md)**
+**[Muse Glimmer 1.5 詳細ガイド（Wave-3 1M スイープ・`B=1..16` & `1M全員` 最適並列数・OSS 9 ベンチ & 拒否率 1,230 件徹底検査） →](docs/ja/models/MUSE_GLIMMER.md)**
 
 </details>
 

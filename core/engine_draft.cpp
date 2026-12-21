@@ -2135,7 +2135,28 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         const int v = std::atoi(e);
         return (v >= 7 && v <= 31) ? v : 15;
     }();
-    block_k_exp_.assign((size_t)n, steps);
+    int multi_cap = steps;
+    if (tree_ && kAdaptTreeOn && n >= 2) {
+        /* Keep total trunk verify rows n * (k + 1) <= 64 across all B = 2..16 so every fused
+         * RDNA4 M<=64 decode kernel (gemm_iqr_multi, gemm_iqr_gated, gemm_i8a8_multi,
+         * attn_tree_decode_ghq, and multi-sequence QSA sparse tree verify) stays active:
+         *   n=2: 15 or 23 (M=32..48 <= 64)
+         *   n=3: 15 (M=48 <= 64, 3 WMMA tiles)
+         *   n=4: 15 (M=64 <= 64, 4 WMMA tiles)
+         *   n=5..8: 7 (M=40..64 <= 64, 8-row short block)
+         *   n=9..10: 5 (M=54..60), n=11..12: 4 (M=55..60), n=13..16: 3 (M=52..64) */
+        const int fit64 = (64 / n) - 1;
+        if (fit64 < 1) {
+            multi_cap = 1;
+        } else if (n >= 2 && n <= 4) {
+            /* 15 nodes (16 rows = 1 exact WMMA tile per sequence): prevents 16-row QSA WMMA
+             * tiles from straddling sequence boundaries at B=2..4 (halving 1M bkey reads at B=2). */
+            multi_cap = std::min(steps, 15);
+        } else {
+            multi_cap = std::min(steps, fit64);
+        }
+    }
+    block_k_exp_.assign((size_t)n, multi_cap);
     if (tree_ && kAdaptTreeOn && steps > kAdaptTreeNarrow) {
         if (tree_acc_ema_.size() < (size_t)cfg_.max_seqs) {
             tree_acc_ema_.assign((size_t)cfg_.max_seqs, 5.8f);
@@ -2161,7 +2182,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                     break;
                 }
             }
-            if (n == 1) {
+            if (n <= 2) {
                 const float ema = tree_acc_ema_[(size_t)card];
                 const bool prev_nar = tree_narrow_[(size_t)card] != 0;
                 const bool hi_nar = prev_nar ? (ema >= kAdaptTreeThresh - 0.5f)
@@ -2170,7 +2191,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                                              : (ema < kAdaptTreeFloor);
                 const bool use_nar = hi_nar || lo_nar;
                 tree_narrow_[(size_t)card] = use_nar ? 1 : 0;
-                block_k_exp_[(size_t)i] = use_nar ? kAdaptTreeNarrow : steps;
+                block_k_exp_[(size_t)i] = use_nar ? std::min(kAdaptTreeNarrow, multi_cap) : multi_cap;
             }
         }
     }

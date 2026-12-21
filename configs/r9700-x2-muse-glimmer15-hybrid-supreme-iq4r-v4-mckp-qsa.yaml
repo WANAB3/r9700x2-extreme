@@ -1,9 +1,10 @@
-# Radiance 2.9.0 (mod/r9700-extreme) — Muse Glimmer 1.5 30B Hybrid Supreme Uncensored (1M Context Flagship)
-#   Baked Champion: 5dom_rho1_a20_1p (FP64 Curvature-Weighted DWM, 5-domain Hessians, Q_prot < 1e-16, 0/44 refusal, PPL +0.02% vs Stock)
-#   Quantization:   IQ4R-V4-MCKP (~4.65 bpw Fisher-MCKP mixed u4/u5/u6/u7 kTrellisMad + i8 attn_k/v, untouched BF16 lm_head at 635.8 GB/s = 99.3% GDDR6)
-#   Sparse Attn:    tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer (13 full-attn layers, budget=2048, block_size=4, 128-CU BF16 WMMA + Split-and-Merge Top-K)
-#   Speculation:    Official DFlash-2 0-to-1M adaptive 15/23-node tree verify + 23-token Online Suffix + GPU-autonomous AHEAD_SAMPLE
-#   Target HW:      2x AMD Radeon AI PRO R9700 (gfx1201, 64 GiB VRAM, TP=2, 100% VRAM 1M BF16 KV with ~10.7 GiB/card free, Dual-Engine P2P SDMA)
+# Radiance 2.9.0 (mod/r9700-extreme) — Muse Glimmer 1.5 30B Hybrid Supreme Uncensored (1M Context Full-VRAM Flagship)
+#   Baked Champion: 5dom_rho1_a20_1p (FP64 Curvature-Weighted DWM, 5-domain Hessians, Q_prot < 1e-16, PPL +0.63% vs Stock BF16, 98.65% AdvBench compliance)
+#   Quantization:   IQ4R-V4-MCKP (~4.65 bpw Fisher-MCKP mixed u4/u5/u6/u7 kTrellisMad + Split-K=4 i8 attn_k/v, untouched BF16 lm_head at 635.8 GB/s = 99.3% GDDR6)
+#   Sparse Attn:    tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer (13 full-attn layers, budget=2048, block_size=4, TP=2 Half-Range 128-CU BF16 WMMA + PR=64 MALL plane)
+#   Speculation:    Replicated 5-layer DFlash-2 (repl_layers=true) 0-to-1M adaptive 15/23-node tree + Multi-Seq M<=64 schedule (draft-short-from: 4) + 23-tok Suffix + AHEAD_SAMPLE
+#   Target HW:      2x AMD Radeon AI PRO R9700 (gfx1201, 64 GiB VRAM, TP=2, 17.63 GiB/card KV = 0 B wasted VRAM = 2.36M BF16 tokens in VRAM + 32 GiB DDR5 prefix tier, 84 MiB Dual-Engine P2P SDMA)
+#   Concurrency:    max-num-seqs: 16 (zero B=1 speed loss; optimal client B*: B=2 for independent 1Mx2 in VRAM, B=4..8 balanced low-TTFT, B=16 max throughput 913.7 tok/s / 747.6 tok/s all-1M)
 
 server:
   host: 0.0.0.0
@@ -11,7 +12,7 @@ server:
   api-key-env: RADIANCE_API_KEY
 
 memory:
-  gpu-headroom-mib: 64
+  gpu-headroom-mib: 704
   queue-reserve: 1
 
 models:
@@ -32,10 +33,10 @@ models:
     draft-short-from: 4
     draft-coupling: off
     weight-prefetch: off
-    prefix-cache-mib: 16384
+    prefix-cache-mib: 32768
     checkpoint-draft-window: true
     prefix-resume: nearest
-    max-num-seqs: 1
+    max-num-seqs: 16
     max-model-len: 1048576
     max-num-batched-tokens: 8192
     checkpoint-interval: 8192

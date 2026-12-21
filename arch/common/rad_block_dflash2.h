@@ -333,7 +333,7 @@ struct Dflash2 {
     rad_op op_aconv_lo[MAX_LAYERS] = {}, op_fconv_lo[MAX_LAYERS] = {}, op_sel_lo = 0;
     int64_t block_lo = 0;
     int64_t sel_lo_nodes = 0;   /* a tree's nodes at the short block (op_sel_lo) */
-    rad_op op_qrope = 0, op_krope = 0, op_store = 0, op_attn = 0;
+    rad_op op_qrope = 0, op_krope = 0, op_store = 0, op_attn = 0, op_attn_hq = 0;
     /* LiLiCorr: the attention with each layer's sinks, a weight, so one op a layer. */
     rad_weight w_sink[MAX_LAYERS] = {};
     rad_op     op_attn_sink[MAX_LAYERS] = {};
@@ -958,6 +958,26 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                        RAD_STR("dtype", g.dtype)),
                             RAD_WEIGHTS(w_fcb[i])),
                         {w.h, w.coef}, {w.h2});
+    }
+    /* Fused Split-KV attention + FWHT-128 + int8 quantisation (attn_paged_had_quant), eliminating
+     * all 5 unfused op_qat (had_quant_act_i8g) dispatches per DFlash-2 query pass. */
+    if (!cfg.lili && op_attn && cfg.act_i8 && !std::strcmp(qop, "had_quant_act_i8g") &&
+        qgr == 128 && !std::strcmp(g.dtype, "bf16") &&
+        rad_op_declared(b, "attn_paged_had_quant")) {
+        const rad_op hq = RAD_OP_OPT(
+            b, "attn_paged_had_quant",
+            RAD_PARAMS(RAD_RANGE("q_len", 1, cfg.block),
+                       RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
+                       RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                       RAD_INT("causal", cfg.causal ? 1 : 0),
+                       RAD_INT("window", cfg.window),
+                       RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype),
+                       RAD_INT("max_ctx", g.max_ctx), RAD_INT("n_head", g.n_head),
+                       RAD_INT("max_seqs", g.max_seqs),
+                       RAD_INT("group", qgr)),
+            RAD_NOWEIGHTS);
+        if (hq && rad_op_resolved(b, hq))
+            op_attn_hq = rw(b, hq, {w.q}, {w.attn, w.atq, w.ats});
     }
     /* The attention output is written and read inside every layer, between the two halves of the
      * attention convolution, but its two ops (op_attn, op_qat) are declared once ahead of the
@@ -1614,7 +1634,7 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
             RAD_ISSUE_N(c, op_store, T, brows(w.k, T), brows(w.v, T),
                         praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
         }
-        if (cfg.lili)
+        if (cfg.lili) {
             RAD_ISSUE_N(c, op_attn_sink[i], batch->max_q_len,
                         brows(w.q, T), kv_cache(kv, first_layer + i),
                         praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
@@ -1622,7 +1642,16 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                         RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         RAD_W(w_sink[i]), brows(w.attn, T));
-        else
+            RAD_ISSUE_N(c, op_qat, T, brows(w.attn, T), brows(w.atq, T), brows(w.ats, T));
+        } else if (op_attn_hq) {
+            RAD_ISSUE_N(c, op_attn_hq, batch->max_q_len,
+                        brows(w.q, T), kv_cache(kv, first_layer + i),
+                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                        praw(used, RAD_I32, batch->n_seq),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(w.attn, T), brows(w.atq, T), brows(w.ats, T));
+        } else {
             RAD_ISSUE_N(c, op_attn, batch->max_q_len,
                         brows(w.q, T), kv_cache(kv, first_layer + i),
                         praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
@@ -1630,7 +1659,8 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                         RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         brows(w.attn, T));
-        RAD_ISSUE_N(c, op_qat, T, brows(w.attn, T), brows(w.atq, T), brows(w.ats, T));
+            RAD_ISSUE_N(c, op_qat, T, brows(w.attn, T), brows(w.atq, T), brows(w.ats, T));
+        }
         if (op_o_wide[i] && T > 64 && T <= kMultiMaxM)
             RAD_ISSUE_N(c, op_o_wide[i], T, brows(w.atq, T), brows(w.ats, T),
                         RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,

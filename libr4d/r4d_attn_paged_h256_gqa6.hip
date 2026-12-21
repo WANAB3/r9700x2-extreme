@@ -467,6 +467,49 @@ static int win_tree_operand_at(const RadArgs* a, R4DArgs* r, int opd_idx) {
 }
 extern "C" int r4d_attn_prefill_ghq_h128_gqa16w_bf16kv(const R4DArgs* a, hipStream_t s,
                                                        const void* gq);
+static int win_had_quant_args(const RadArgs* a, const R4DArgs& r, R4DGateQuant* gq) {
+    const RadTensor* q = r4d_opt(a, AP_OUT + 1);
+    const RadTensor* s = r4d_opt(a, AP_OUT + 2);
+    if (!q || !s) return R4D_NO(RAD_E_INVAL);
+    if (q->dtype != RAD_I8 || s->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+    if (r4d_geti_or(a, "group", kGqGroup) != kGqGroup) return R4D_NO(RAD_E_SHAPE);
+    const long long n = r.head_dim;
+    if (n % kGqGroup) return R4D_NO(RAD_E_SHAPE);
+    const long long nkb = n / kGqGroup;
+    const long long rows = (long long)r4d_q_total(r) * r.q_heads;
+    if (r4d_numel(q) < rows * n || r4d_numel(s) < rows * nkb) return R4D_NO(RAD_E_SHAPE);
+    const long long qp = win_gq_row_pitch(q, n), sp = win_gq_row_pitch(s, nkb);
+    if (qp < 0 || sp < 0 || (r4d_addr(q) & 7) || (qp % 8)) return R4D_NO(RAD_E_STRIDE);
+    gq->g    = nullptr;
+    gq->q    = (uint8_t*)r4d_addr(q);
+    gq->s    = (float*)r4d_addr(s);
+    gq->g_ld = 0;
+    gq->q_ld = (unsigned)qp;
+    gq->s_ld = (unsigned)sp;
+    gq->i8   = 1;
+    gq->rot  = 1;
+    return RAD_OK;
+}
+extern "C" int r4d_attn_decode_hq_h128_gqa4_bf16kv(const R4DArgs* a, hipStream_t s, const void* gq);
+extern "C" int r4d_attn_decode_hq_h128_gqa4_i8kv(const R4DArgs* a, hipStream_t s, const void* gq);
+extern "C" int r4d_rad_attn_decode_hq_h128_gqa4_bf16(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    const int rc = decode_common(a, &r, 128, 1);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = win_had_quant_args(a, r, &gq);
+    if (gc != RAD_OK) return gc;
+    return r4d_attn_decode_hq_h128_gqa4_bf16kv(&r, (hipStream_t)s, &gq);
+}
+extern "C" int r4d_rad_attn_decode_hq_h128_gqa4_i8(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    const int rc = decode_common(a, &r, 128, 1, 260);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = win_had_quant_args(a, r, &gq);
+    if (gc != RAD_OK) return gc;
+    return r4d_attn_decode_hq_h128_gqa4_i8kv(&r, (hipStream_t)s, &gq);
+}
 extern "C" int r4d_rad_attn_decode_ghq_h128_gqa16w_bf16(const RadArgs* a, RadStream s) {
     R4DArgs r;
     const int rc = decode_common(a, &r, 128, 5);

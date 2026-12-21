@@ -5986,7 +5986,7 @@ hipError_t hipPeekAtLastError(void) {
 namespace {
 constexpr size_t   kP2pSdmaRing      = 256;
 constexpr size_t   kP2pSdmaMaxSegs   = 3;
-constexpr size_t   kP2pSdmaSlotBytes = 144ULL << 20;
+constexpr size_t   kP2pSdmaSlotBytes = 84ULL << 20;
 
 struct P2pSdmaRingSlot {
     hsa_signal_t          in[2]{};
@@ -6075,7 +6075,7 @@ bool p2p_sdma_ensure_rank_buf(P2pSdmaGroup* g, int rank, Stream* s) {
     int st = g->buf_state[rank].load(std::memory_order_acquire);
     if (st == 1) return true;
     if (st == -1) return false;
-    if (!rad::card_has_room(s->ord, (int64_t)(2 * kP2pSdmaSlotBytes), "p2p sdma bounce")) {
+    if (!rad::card_has_room(s->ord, (int64_t)(2 * kP2pSdmaSlotBytes) + (384LL << 20), "p2p sdma bounce")) {
         g->buf_state[rank].store(-1, std::memory_order_release);
         return false;
     }
@@ -6217,7 +6217,7 @@ __attribute__((visibility("default"))) int rad_aql_p2p_sdma_rsag_begin(uint64_t 
 
     P2pSdmaGroup* g = p2p_sdma_get_group(pair_key);
     if (!g) return RAD_E_UNSUPPORTED;
-    (void)p2p_sdma_ensure_rank_buf(g, rank, s);
+    if (!p2p_sdma_ensure_rank_buf(g, rank, s)) return RAD_E_UNSUPPORTED;
 
     const uint64_t cseq = g->call_seq[rank];
     const int buf_p = (int)(cseq & 1ULL);

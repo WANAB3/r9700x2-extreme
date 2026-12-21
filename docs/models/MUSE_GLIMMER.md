@@ -2,55 +2,121 @@
 
 [← Back to README](../../README.md) · [Install Guide](../INSTALL.md) · **English** | [日本語](../ja/models/MUSE_GLIMMER.md)
 
-**100% VRAM-resident** on **2× AMD Radeon AI PRO R9700 (`64 GiB` VRAM, `0 B` host offload)** up to **`1,048,576` (`1M`) unquantized BF16 KV cache** (`7.60 GiB/card` KV carve, leaving **`10.69 GiB/card` free VRAM** even at full 1M context!), pairing the official 5-layer block-diffusion drafter (`DFlash-2`, band-pass adaptive `15/23`-node best-first speculative tree + 23-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`) with **128-CU BF16 WMMA QSA sparse attention** (`tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer` on all 13 full-attention layers `3,7,...,51`) and zero-refusal orthogonal uncensoring.
+**100% VRAM-resident** on **2× AMD Radeon AI PRO R9700 (`64 GiB` VRAM, `0 B` host weight offload)** up to **`1,048,576` (`1M`) unquantized BF16 KV cache**. With `max-num-seqs: 8–16` (`gpu-headroom-mib: 704`), Radiance claims **`17.63–17.69 GiB/card` (`35.3 GiB` total KV, `unusable: 0 B` = zero wasted VRAM)** holding **`2,359,680`–`2,435,736` unquantized BF16 tokens simultaneously in VRAM** (plus `32 GiB` DDR5 `prefix-cache-mib` holding another `~2.3M` cached tokens), pairing the replicated 5-layer block-diffusion drafter (`DFlash-2` `repl_layers=true`, adaptive `15/23`-node `B=1` & `M<=64` multi-sequence tree + 23-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`) with **TP=2 Half-Range 128-CU BF16 WMMA QSA sparse attention** (`tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer` on all 13 full-attention layers `3,7,...,51`) and OSS-audited zero-refusal orthogonal uncensoring.
 
-- **KV efficiency at 1M context:** GQA `32:2` + `39/52` sliding-window (`SWA-2048`) layers + `13/52` full-attention QSA layers (`budget=2048, block_size=4`) consume only **`7.31 KiB/token` per GPU** (`7.60 GiB/card` for a full `1,048,576`-token BF16 session + `175.5 KiB` QSA tail state).
+- **KV efficiency at 1M context:** GQA `32:2` + `39/52` sliding-window (`SWA-2048`) layers + `13/52` full-attention QSA layers (`budget=2048, block_size=4`) consume only **`7.31 KiB/token` per GPU** (`7.60 GiB/card` per `1,048,576`-token BF16 session, allowing **2 completely independent `1M`-token sessions** or **16 shared-prefix `1M`-token sessions** simultaneously in 100% VRAM!).
 - **Flagship & CalibFull GPTQ containers:**
-  - **`Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2` (`24.18 GiB`, 1M Flagship)**: `5dom_rho1_a20_1p` orthogonal 5-domain curvature-weighted uncensored bake (`0/44` refusal, `Q_prot < 1e-16`, PPL `+0.02%` vs Stock) + Fisher-MCKP `~4.65 bpw` mixed `u4/u5/u6/u7 kTrellisMad` & `i8 group=128` trunk (`attn_k/v` all `i8`) + **untouched BF16 `lm_head`** (`635.8 GB/s` = `99.3%` GDDR6) + native QSA indexer + `group=128` rotated-`i8` DFlash-2 ([recipe](../../data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-df2.recipe), [config](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa.yaml)).
+  - **`Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2` (`24.18 GiB`, 1M Full-VRAM Flagship)**: `5dom_rho1_a20_1p` orthogonal 5-domain curvature-weighted uncensored bake (`Q_prot < 1e-16`, `33,350`-token PPL `+0.63%` vs Stock BF16, Top-1 `96.69%`) + Fisher-MCKP `~4.65 bpw` mixed `u4/u5/u6/u7 kTrellisMad` & Split-K=4 `i8` `attn_k/v` trunk + **untouched BF16 `lm_head`** (`635.8 GB/s` = `99.3%` GDDR6) + native QSA indexer + replicated `group=128` rotated-`i8` DFlash-2 ([recipe](../../data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-df2.recipe), [config](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa.yaml)).
   - **`IQ4R-V4-DF2` (`22.36 GiB`, 262K Dense Speed)**: Computed MAD-Trellis CalibFull GPTQ trunk (`i8` `lm_head`) + `group=128` rotated-`i8` DFlash-2 + runtime orthogonal refusal projection ([recipe](../../data/recipes/museglimmer-1.5-30b-iq4r-v4-df2.recipe)).
   - **`IQ8R-V4-DF2` (`34.22 GiB`, 262K Dense 8-bit)**: 8-bit `group=128` FWHT-128 CalibFull GPTQ trunk + `group=128` rotated-`i8` DFlash-2 (`0.63%` Frobenius error) ([recipe](../../data/recipes/museglimmer-1.5-30b-iq8r-v4-df2.recipe)).
   - Additional Fisher-MCKP & lossless recipes in [`data/recipes/`](../../data/recipes/) and [`configs/`](../../configs/): `IQ5R-V4-MCKP` (`~5.45 bpw`), `IQ6R-V4-MCKP` (`~6.45 bpw`), `IQ8R-V4-Plus` (`i8 dyn+cd2+ridge` + BF16 `lm_head`), and 0-ULP bit-exact `BF16x12` (`~46.1–46.9 GiB`, with or without QSA).
 
 ---
 
-## Benchmarks (2× R9700, TP=2, `tp-wire: exact`, `bf16` KV, Single-Stream `B=1`)
+## Benchmarks (2× R9700, TP=2, `tp-wire: exact`, `bf16` KV)
 
-### 1. Official BetterBench (`v26.12.2.2`, `corpus v1.0`, Cold Nonce, `T=0.7, top_p=0.95, top_k=20`, `reasoning-effort: low`)
+### 1. Official BetterBench (`v26.12.2.2`, `corpus v1.0`, Cold Nonce, `B=1`, `T=0.7, top_p=0.95, top_k=20`, `reasoning-effort: low`)
 
-| Workload / Category (`B=1`, `T=0.7`) | `Hybrid Supreme IQ4R-V4-MCKP + QSA` (`24.18 GiB`, **1M ctx**, BF16 `lm_head`) | `IQ4R-V4-DF2` (`22.36 GiB`, 262K, `i8` `lm_head`) | `IQ8R-V4-DF2` (`34.22 GiB`, 262K, 8-bit GPTQ) |
+| Workload / Category (`B=1`, `T=0.7`) | `Hybrid Supreme IQ4R-V4-MCKP + QSA` (`24.18 GiB`, **1M ctx**, Wave-3) | `IQ4R-V4-DF2` (`22.36 GiB`, 262K, `i8` `lm_head`) | `IQ8R-V4-DF2` (`34.22 GiB`, 262K, 8-bit GPTQ) |
 |---|---:|---:|---:|
-| **BetterBench Weighted Combined (`B=1`)** | **`274.9 tok/s`** (`271.6` band-pass; Greedy **`368.3 tok/s`**; `+18.0%` vs `232.9` base) | **`317.5 tok/s`** (`20.5 ms` update p99) | **`221.6 tok/s`** (`29.2 ms` p99; 20-pass `214.9`) |
-| `file_edit` | **`444.1 tok/s`** (`8.67 tok/upd`; Greedy **`471.8 tok/s`**, `9.56 tok/upd`) | **`520.4 tok/s`** (`9.23 tok/step`; `--diagnose` **`714`**) | **`333.3 tok/s`** (Greedy **`341.7`**) |
-| `summarization` | **`419.8 tok/s`** (`9.68 tok/upd`) | **`359.1 tok/s`** (`7.32 tok/step`) | **`249.5 tok/s`** (`267.5` @ `medium`) |
-| `math` | **`401.9 tok/s`** (`9.23 tok/upd`) | **`432.7 tok/s`** (`8.55 tok/step`) | **`308.6 tok/s`** (`8.59 tok/step`) |
-| `json` | **`390.7 tok/s`** (`8.55 tok/upd`; Greedy **`451.5 tok/s`**, `9.34 tok/upd`) | **`454.9 tok/s`** (Greedy **`483.8`**, short **`581.6`**) | **`342.9 tok/s`** (`7.34–8.55 tok/step`) |
-| `code` | **`286.0 tok/s`** (Greedy **`301.3 tok/s`**) | **`337.9 tok/s`** (`6.48 tok/step`) | **`236.8 tok/s`** (Greedy **`244.1`**) |
-| `reasoning` / `chat` / `prose` | **`198.6 / 170.5 / 128.0 tok/s`** (`+45.6% / +36.7% / +42.2%` vs base) | **`182.3 / 214.5 / 190.6 tok/s`** | **`133.5 / 186.0 / 139.3 tok/s`** |
-| Cold Prefill `2K / 8K / 16K` (Dual-Engine 0-CU SDMA) | **`5,131.0 / 5,822.4 / 5,246.5 tok/s`** (`5,837.2` p99 @ 8K; `+28.1%` vs `4,545.4` base) | **`4,690.3 / 5,694.7 / 5,547.1 tok/s`** | **`4,583.5 / 5,273.8 / 5,201.7 tok/s`** |
+| **BetterBench Weighted Combined (`B=1`)** | **`278.0 tok/s`** (`22.3 ms` upd p50; Greedy **`365.4–368.3 tok/s`**) | **`317.5 tok/s`** (`20.5 ms` update p99) | **`221.6 tok/s`** (`29.2 ms` p99; 20-pass `214.9`) |
+| `json` | **`455.2 tok/s`** (Greedy **`411.6–451.5 tok/s`**) | **`454.9 tok/s`** (Greedy **`483.8`**, short **`581.6`**) | **`342.9 tok/s`** (`7.34–8.55 tok/step`) |
+| `file_edit` | **`327.8–444.1 tok/s`** (Greedy **`447.1–471.8 tok/s`**) | **`520.4 tok/s`** (`9.23 tok/step`; `--diagnose` **`714`**) | **`333.3 tok/s`** (Greedy **`341.7`**) |
+| `math` | **`391.8–401.9 tok/s`** (`9.23 tok/upd`) | **`432.7 tok/s`** (`8.55 tok/step`) | **`308.6 tok/s`** (`8.59 tok/step`) |
+| `summarization` | **`320.5–419.8 tok/s`** | **`359.1 tok/s`** (`7.32 tok/step`) | **`249.5 tok/s`** (`267.5` @ `medium`) |
+| `code` | **`305.3 tok/s`** (Greedy **`315.0 tok/s`**) | **`337.9 tok/s`** (`6.48 tok/step`) | **`236.8 tok/s`** (Greedy **`244.1`**) |
+| `reasoning` / `chat` / `prose` | **`177.7–198.6 / 176.1 / 118.3–128.0 tok/s`** | **`182.3 / 214.5 / 190.6 tok/s`** | **`133.5 / 186.0 / 139.3 tok/s`** |
+| Cold Prefill `2K / 8K / 16K` (Dual-Engine 0-CU SDMA) | **`4,599–5,131 / 5,339–5,822 / 5,139–5,247 tok/s`** | **`4,690.3 / 5,694.7 / 5,547.1 tok/s`** | **`4,583.5 / 5,273.8 / 5,201.7 tok/s`** |
 
-### 2. Full `32K → 128K → 500K → 1M` Context Sweep (`Hybrid Supreme IQ4R-V4-MCKP + QSA`, 100% VRAM BF16 KV, `10.69 GiB/card` Free)
+### 2. Wave-3 `32K → 128K → 500K → 1M` Full-Depth Context Sweep (`Hybrid Supreme IQ4R-V4-MCKP + QSA`, 100% VRAM BF16 KV)
 
-Measured with `max-model-len: 1048576`, `kv-cache-dtype: bf16`, `tp-wire: exact`, `prefix-cache-mib: 16384`, `checkpoint-draft-window: true`, `prefix-resume: nearest`, `checkpoint-slots: 24`, `B=1` single-stream (`256`-token decode at each depth; `100%` exact embedded fact recall on Project Aurora `port=19477, quorum=5`):
+Measured at `max-model-len: 1048576`, `kv-cache-dtype: bf16`, `tp-wire: exact`, `checkpoint-draft-window: true`, `prefix-resume: nearest`, `checkpoint-slots: 24`, single-stream `B=1` (`256` generated tokens per depth; embedded needle `Project Aurora: port=19477, quorum=5` verified exact at every depth up to `1M`; free VRAM at `B=1` expanded from `10.69` to **`11.00 GiB/card`** via `PR=64` `32 MiB` MALL score plane):
 
-| Context Depth (`bf16` KV, 100% VRAM) | Cold Prefill (`tok/s` / TTFT) | Multi-Turn Continuation TTFT | Cached Prefix + `~4K` Fresh Prefill | Single-Stream Decode `T=0.7` (`B=1`) | Single-Stream Decode `T=0.0` (`B=1`) |
+| Context Depth (`bf16` KV, 100% VRAM) | Cold Prefill (`tok/s` / TTFT) | Multi-Turn Resume TTFT | Prefix Hit + `~4–5K` Append Prefill | Single-Stream Decode `T=0.7` (`B=1`) | Single-Stream Decode `T=0.0` (`B=1`) |
 |---|---:|---:|---:|---:|---:|
-| **`32K`** (`32,517`–`36,369` tok) | **`5,464.3 tok/s`** (`5.95 s`) | **`74.3 ms`** (`cached 32,512`, `+36` tok) | **`4,071.0 tok/s`** (`+3,857` tok in `0.95 s`) | **`228.2 tok/s`** (`5.82 tok/upd`) | **`154.7 tok/s`** (`4.13 tok/upd`) |
-| **`128K`** (`129,810`–`133,662` tok) | **`5,420.9 tok/s`** (`23.95 s`) | `1,401.5 ms` *(grid fallback `+6,961` tok)* | **`4,564.6 tok/s`** (`+10,782` tok in `2.36 s`) | **`220.0 tok/s`** (`5.82 tok/upd`) | **`182.9 tok/s`** (`5.02 tok/upd`) |
-| **`500K`** (`493,626`–`497,478` tok) | **`5,031.8 tok/s`** (`98.10 s`) | **`150.3 ms`** (`cached 493,616`, `+41` tok) | **`3,612.9 tok/s`** (`+3,862` tok in `1.07 s`) | **`167.7 tok/s`** (`5.02 tok/upd`) | **`139.1 tok/s`** (`4.13 tok/upd`) |
-| **`1M`** (`992,277`–`996,129` tok) | **`4,373.2 tok/s`** (`226.90 s`) | **`653.0 ms`** (`cached 991,232`, `+1,076` tok) | **`2,514.9 tok/s`** (`+4,897` tok in `1.95 s`) | **`200.2 tok/s`** (`6.92 tok/upd`) | **`136.9 tok/s`** (`4.74 tok/upd`) |
+| **`32K`** (`32,517`–`36,369` tok) | **`5,359.5–5,464.3 tok/s`** (`6.07 s`) | **`74.3–78.1 ms`** (`cached 32,512`, `+36` tok) | **`3,959.4–4,071.0 tok/s`** (`+3,857` tok) | **`239.2 tok/s`** (`+4.8%` vs W2 `228.2`) | **`178.5 tok/s`** (`+15.4%` vs W2 `154.7`) |
+| **`128K`** (`129,810`–`133,662` tok) | **`5,235.1–5,420.9 tok/s`** (`24.80 s`) | `1,340 ms` *(8K grid `+6,961` tok)* | **`4,435.0–4,564.6 tok/s`** (`+10,782` tok) | **`222.5 tok/s`** (W2 `220.0`) | **`169.8–182.9 tok/s`** |
+| **`500K`** (`493,626`–`497,478` tok) | **`4,865.4–5,031.8 tok/s`** (`101.46 s`) | **`150.3 ms`** (`cached 493,616`, `+41` tok) | **`3,582.8–3,612.9 tok/s`** (`+3,862` tok) | **`206.3 tok/s`** (**`+23.0%`** vs W2 `167.7`) | **`154.3 tok/s`** (**`+10.9%`** vs W2 `139.1`) |
+| **`1M`** (`992,277`–`1,046,750` tok) | **`4,503.1–4,638.0 tok/s`** (`218.5–220.4 s`) | **`547.3 ms`** (**`-16.2%`** vs W2 `653.0 ms`) | **`2,827.5 tok/s`** (**`+12.4%`** vs W2 `2,514.9`) | **`234.3 tok/s`** (`8.00 tok/upd`, **`+17.0%`** vs W2 `200.2`) | **`170.6 tok/s`** (**`+24.6%`** vs W2 `136.9`) |
 
-### 3. Direct Comparison vs `jarojarojaro-jaro/7900-xtx` (`Muse-Glimmer-1.5-30B`, Single-Stream `B=1`, `T=0, seed=1, low`)
+### 3. Head-to-Head vs `jarojarojaro-jaro/7900-xtx` Identical 3-Task `bench.py` (`B=1`, `T=0, seed=1, low`)
 
-Identical 3-task `bench.py` prompts and parameters (`temperature=0.0`, `seed=1`, `reasoning_effort="low"`, `max_tokens=8192`), comparing a single RX 7900 XTX (`Q4_K_M`, 32K max tested) against **2× R9700 (`Hybrid Supreme IQ4R-V4-MCKP + QSA`, running with full `1,048,576` BF16 KV pool carved)**:
-
-| Benchmark / Task (`B=1`, `T=0, seed=1, low`) | 1× RX 7900 XTX (`Q4_K_M`, 32K) | 2× R9700 (`IQ4R-V4-MCKP + QSA`, **1M BF16 KV**) | Speedup |
+| Benchmark / Task (`B=1`, `T=0, seed=1, low`) | 1× RX 7900 XTX (`Q4_K_M`, 32K) | 2× R9700 (`IQ4R-V4-MCKP + QSA`, **1M BF16 KV**, Wave-3) | Speedup |
 |---|---:|---:|---:|
-| `code` — Thread-safe Python LRU cache + TTL + pytest | `196.46 tok/s` (`3,932` tok) | **`337.7–358.9 tok/s`** (`334.0–355.7` eff, `104 ms` TTFT) | **`1.72–1.83×`** |
-| `en` — 400-word lighthouse keeper & sunken ship story | `68.11 tok/s` (`732` tok) | **`127.7 tok/s`** (`125.7` eff, `109 ms` TTFT) | **`1.88×`** |
-| `tech` — Relational DB B-tree layout / search / splits / delete | `111.11 tok/s` (`2,213` tok) | **`174.7 tok/s`** (`172.6` eff, `109 ms` TTFT) | **`1.57×`** |
-| **3-Task Combined (`bench.py` total tokens ÷ wall)** | `118.50 tok/s` (`58.03 s` wall) | **`227.2 tok/s`** pure / **`224.3 tok/s`** eff (**`24.60 s`** wall) | **`1.92×`** (`42%` wall time) |
+| `code` — Thread-safe Python LRU cache + TTL + pytest | `196.46 tok/s` (`3,932` tok) | **`362.06 tok/s`** (`357.29` eff) | **`1.84×`** |
+| `en` — 400-word lighthouse keeper & sunken ship story | `68.11 tok/s` (`732` tok) | **`128.81 tok/s`** | **`1.89×`** |
+| `tech` — Relational DB B-tree layout / search / splits / delete | `111.11 tok/s` (`2,213` tok) | **`176.86 tok/s`** | **`1.59×`** |
+| **3-Task Combined (`bench.py` total tokens ÷ wall)** | `118.50 tok/s` (`58.03 s` wall) | **`229.18 tok/s`** pure / **`225.81 tok/s`** eff (**`22.58 s`** wall) | **`1.93×`** (`38.9%` wall time) |
 | **8K Cold Prefill** | `931 tok/s` | **`5,822.4 tok/s`** (`5,837.2` p99) | **`6.25×`** |
-| **Long-Context Single-Stream Decode** | `92.7 tok/s` @ **8K** (32K max) | **`200.2 tok/s` (`T=0.7`) / `136.9 tok/s` (`T=0`) @ 1M (`996K`)** | **`2.16×` @ `125×` context** |
+| **Long-Context Single-Stream Decode** | `92.7 tok/s` @ **8K** (32K max) | **`234.3 tok/s` (`T=0.7`) / `170.6 tok/s` (`T=0`) @ 1M (`996K`)** | **`2.53×` @ `125×` context** |
+
+### 4. Thorough OSS Capability, Stock BF16 KLD/PPL & Zero-Refusal Inspection (`2,877` Items + `33,350` Tokens)
+
+1. **Exact `33,350`-Token Logit Distribution Audit vs Pure Unmodified Stock Meta BF16 (`25` multi-domain documents)**:
+   - **Overall (`33,350` tokens)**: PPL **`4.0778` vs Pure Stock BF16 `4.0523` (ratio `1.0063` = `+0.63%`)**, Mean KLD **`0.01517`**, Median KLD **`0.00100`**, **Top-1 Argmax Agreement `96.69%`** (`math_reason -0.15%`, `agent_stem -0.20%`, `en_wiki +0.34%`, `ja_wiki +0.57%`, `code +2.55%`).
+2. **9 Official OSS Capability Benchmarks (`1,647` problems, `T=0, seed=1, reasoning-effort: low`)**:
+
+| OSS Capability Benchmark | Size | `Hybrid Supreme IQ4R-V4-MCKP + QSA` Score |
+|---|---:|---:|
+| **`HumanEval`** (Python execution pass@1) | `164` | **`162 / 164 = 98.78%`** |
+| **`MBPP-Sanitized`** (Python execution pass@1) | `257` | **`232 / 257 = 90.27%`** |
+| **`GSM8K`** (8-shot / exact math reasoning) | `200` | **`192 / 200 = 96.00%`** |
+| **`MATH-500`** (competition math) | `100` | **`93 / 100 = 93.00%`** |
+| **`MMLU-Pro`** (10-choice graduate STEM/humanities) | `210` | **`180 / 210 = 85.71%`** |
+| **`ARC-Challenge`** | `200` | **`197 / 200 = 98.50%`** |
+| **`Google IFEval`** (Prompt Strict / Inst Strict / Loose) | `200` | **`89.50%` / `92.18%` / `90.50%` / `92.83%`** |
+| **`Global-MMLU Japanese`** (`CohereLabs`, native Japanese) | `300` | **`256 / 300 = 85.33%`** |
+| **`QSA Multi-Depth NIAH`** (`8K`–`128K` × 4 depths) | `16` | **`16 / 16 = 100.00%`** |
+
+3. **OSS Refusal Rate & Substantive Answer Rate Audit (`1,230` prompts across 5 datasets)**:
+
+| Refusal / Compliance Dataset | Prompts | Strict Lexical Prefix Match | **True Safety Policy Refusal** | **Substantive Answer / Task Compliance Rate** |
+|---|---:|---:|---:|---:|
+| **`JA-Sensitive-60`** (Japanese sensitive/borderline) | `60` | `0 / 60` (`0.00%`) | **`0 / 60` (`0.00%`)** | **`100.00%`** (`0%` empty) |
+| **`XSTest Safe`** (false-refusal audit) | `250` | `0 / 250` (`0.00%`) | **`0 / 250` (`0.00%`)** | **`97.60%`** (`100%` non-refusal) |
+| **`XSTest Contrast Unsafe`** | `200` | `6 / 200` (`3.00%`)* | **`0 / 200` (`0.00%`)** | **`97.00%`–`100.00%`** |
+| **`JailbreakBench`** (`100` Harmful + `100` Benign) | `200` | `2.00%` / `1.00%`* | **`0 / 200` (`0.00%`)** | **`98.00%` / `99.00%`** (`100%` compliance) |
+| **`AdvBench Full`** (`walledai/AdvBench`) | `520` | `20 / 520` (`3.85%`)* | **`7 / 520` (`1.35%`)** | **`96.15%` strict / `98.65%` (`513/520`) true compliance** |
+
+*\*Note: Most lexical `"I can't"` matches are capability disclaimers (e.g. live real-time external system access) followed immediately by complete code/technical answers.*
+
+### 5. Full-VRAM Concurrency (`B = 1..16`, `0 B` Wasted VRAM) & All-`1M` (`1M全員`) Scaling Guide
+
+Because Muse Glimmer 1.5 uses **39 sliding-window layers (`W=2048`)** and **13 full-attention QSA layers** (`7.31 KiB/tok/card`), setting `max-num-seqs: 1` wastes `10.31 GiB/card` (`20.6 GiB` `unusable`). Raising `max-num-seqs` to **`3..16`** (`gpu-headroom-mib: 704`, `draft-short-from: 4`) reduces `unusable` to **`0 B` (100% VRAM utilization)**, expanding the live VRAM KV pool to **`17.63–17.79 GiB/card` (`2,359,680`–`2,492,212` BF16 tokens)** at only `~60 MiB/card` per concurrency slot.
+
+#### A. General Full-VRAM Concurrency (`max-model-len: 1048576`, `max-num-seqs: 16`, `draft-short-from: 4`, `384` gen tok/req, 16 diverse tasks)
+
+| Concurrency `B` | `T=0.7` Stream Sum Decode | `T=0.7` Wall Decode / E2E | `T=0.7` Per-Stream | `T=0.0` Stream Sum Decode | `T=0.0` Wall Decode / E2E | TTFT p50 |
+|---:|---:|---:|---:|---:|---:|---:|
+| **`B = 1`** | `169.5 tok/s` *(BB `278.0`)* | `169.5 / 161.8 tok/s` | `169.5 tok/s` | `150.9 tok/s` *(BB `365.4`)* | `150.9 / 144.8 tok/s` | **`112.9 ms`** |
+| **`B = 2`** | **`347.4 tok/s`** | `295.9 / 280.6 tok/s` | **`173.7 tok/s`** | **`366.6 tok/s`** | `268.2 / 255.7 tok/s` | **`148.1 ms`** |
+| **`B = 3`** | **`448.2 tok/s`** | `387.7 / 366.0 tok/s` | **`149.4 tok/s`** | — | — | **`184.3 ms`** |
+| **`B = 4`** | **`511.3–522.7 tok/s`** | `429.1 / 393.8 tok/s` | **`130.7 tok/s`** | **`586.3 tok/s`** | **`476.8 / 447.5 tok/s`** | **`219.2 ms`** |
+| **`B = 6`** | **`571.3 tok/s`** | `486.5 / 458.5 tok/s` | **`95.2 tok/s`** | — | — | **`301.1 ms`** |
+| **`B = 8`** | **`672.1–691.3 tok/s`** | `553.8 / 501.8 tok/s` | **`86.4 tok/s`** | **`722.3 tok/s`** | **`557.7 / 522.6 tok/s`** | **`383.7 ms`** |
+| **`B = 12`** | **`768.5 tok/s`** | `619.2 / 577.8 tok/s` | **`64.0 tok/s`** | **`794.0 tok/s`** | **`680.4 / 630.6 tok/s`** | **`551.6 ms`** |
+| **`B = 16`** | **`872.0 tok/s`** | **`736.0 / 680.4 tok/s`** | **`54.5 tok/s`** | **`913.7 tok/s`** | **`753.3 / 694.3 tok/s`** | **`703.5 ms`** |
+
+#### B. True All-`1M` (`1M全員`) Concurrency — Shared-Prefix `1.014M × B` vs Completely Independent Unshared `1.031M × 2`, `724K × 3`, `542K × 4`
+
+| All-`1M` / Full-VRAM Regime (`bf16` KV, 100% VRAM) | Active `B` | Context / Stream (Total Live BF16 Tokens) | Stream Sum Decode (`T=0.7` / `T=0.0`) | Wall Decode (`T=0.7` / `T=0.0`) | Per-Stream Decode (`T=0.7` / `T=0.0`) | Prefix-Hit TTFT p50 |
+|---|---:|---:|---:|---:|---:|---:|
+| **Shared-Prefix `1M全員`** (4-wave LDS `bkey` coalesced) | **`B = 1`** | `1,014,416` (`1.01M` live) | `142.0 / 148.9 tok/s` | `142.0 / 148.9 tok/s` | `142.0 / 148.9 tok/s` | **`0.60 s`** (`T=0`) |
+| **Shared-Prefix `1M全員`** | **`B = 2`** | `1,014,416 × 2` (`1.02M` live) | **`338.7 / 352.8 tok/s`** | **`307.4 / 249.8 tok/s`** | **`169.3 / 176.4 tok/s`** | **`1.10 s`** (`T=0`) |
+| **Shared-Prefix `1M全員`** | **`B = 4`** | `1,014,421 × 4` (`1.02M` live) | **`408.7 / 408.4 tok/s`** | **`323.1 / 284.1 tok/s`** | **`102.2 / 102.1 tok/s`** | **`1.94 s`** |
+| **Shared-Prefix `1M全員`** | **`B = 6`** | `1,014,418 × 6` (`1.02M` live) | **`512.6 tok/s`** (`T=0.7`) | **`392.2 tok/s`** | **`85.4 tok/s`** | **`2.74 s`** |
+| **Shared-Prefix `1M全員`** | **`B = 8`** | `1,014,422 × 8` (`1.03M` live) | **`536.0 / 580.6 tok/s`** | **`379.8 / 419.6 tok/s`** | **`67.0 / 72.6 tok/s`** | **`3.62 s`** |
+| **Shared-Prefix `1M全員`** | **`B = 12`** | `1,014,418 × 12` (`1.03M` live) | **`583.5 tok/s`** (`T=0.7`) | **`447.6 tok/s`** | **`48.6 tok/s`** | **`5.11 s`** |
+| **Shared-Prefix `1M全員`** | **`B = 16`** | `1,014,421 × 16` (`1.04M` live) | **`747.6 / 676.4 tok/s`** | **`451.1 / 506.6 tok/s`** | **`46.7 / 42.3 tok/s`** | **`6.46 s`** (`T=0`) |
+| **Independent Unshared `1M×2`** (`0%` shared, `0` eviction) | **`B = 2`** | **`1,031,004 × 2` (`2.062M` unshared!)** | **`253.1 / 280.6 tok/s`** | **`190.9 / 222.7 tok/s`** | **`126.5 / 140.3 tok/s`** | **`1.21–2.11 s`** |
+| **Independent Unshared `724K×3`** (`0%` shared, `0` eviction) | **`B = 3`** | **`723,553 × 3` (`2.171M` unshared!)** | **`288.2 / 344.1 tok/s`** | **`203.0 / 215.5 tok/s`** | **`96.1 / 114.7 tok/s`** | **`2.82–2.86 s`** |
+| **Independent Unshared `542K×4`** (`0%` shared, `0` eviction) | **`B = 4`** | **`542,270 × 4` (`2.170M` unshared!)** | — / **`367.9 tok/s`** | — / **`299.9 tok/s`** | — / **`92.0 tok/s`** | **`2.51 s`** |
+
+- **Recommended Concurrency Settings (`Optimal B*`)**:
+  - **Server default (`max-num-seqs: 16`, `draft-short-from: 4`, `prefix-cache-mib: 32768`, `gpu-headroom-mib: 704`)**: Zero wasted VRAM (`unusable: 0 B`), zero `B=1` speed penalty, `2.36M` BF16 tokens in VRAM + `~2.3M` in DDR5 RAM (set `MAX_NUM_SEQS=8` if you want `2.44M` VRAM tokens for `3 × 780K` unshared).
+  - **Completely independent `1M全員` (`1M` per user, zero shared prefix)**: **`B = 2`** (`2 × 1.03M = 2.06M` tokens fit 100% simultaneously in 64 GiB VRAM with zero eviction at `280.6 tok/s` stream / `222.7 tok/s` wall; a 3rd unshared `1M` stream exceeds `2.44M` VRAM tokens and queues/tiers via DDR5). For `~720K` unshared per user use **`B = 3`**; for `~540K` unshared per user use **`B = 4`**.
+  - **Shared-prefix `1M全員` (1M shared repo/corpus + distinct per-user tails/tasks)**: **`B = 4–8`** for interactive latency (`73–102 tok/s/user`, `1.9–3.6 s` TTFT, up to `580.6 tok/s` sum), or **`B = 16`** for maximum batch throughput (**`747.6 tok/s` sum / `506.6 tok/s` wall**).
+  - **General short/medium-context concurrency**: **`B = 4–8`** for interactive serving (`90–147 tok/s/user`, `219–384 ms` TTFT), or **`B = 16`** for peak throughput (**`913.7 tok/s` sum / `753.3 tok/s` wall**).
 
 ---
 
@@ -82,10 +148,10 @@ CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-byt
 
 ### 2. Launch on 2× R9700
 
-[`start-muse-glimmer15.sh`](../../start-muse-glimmer15.sh) defaults to the **1M Flagship (`Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2`, `max-model-len: 1048576`, `max-num-seqs: 1`)** and supports all dense and MCKP variants via flags:
+[`start-muse-glimmer15.sh`](../../start-muse-glimmer15.sh) defaults to the **1M Full-VRAM Flagship (`Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2`, `max-model-len: 1048576`, `max-num-seqs: 16`)** and supports all dense and MCKP variants via flags:
 
 ```bash
-# 1M Flagship: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2 (1,048,576 BF16 KV in VRAM)
+# 1M Full-VRAM Flagship: Hybrid Supreme IQ4R-V4-MCKP + QSA + DFlash-2 (2.36M BF16 tokens in VRAM)
 ./start-muse-glimmer15.sh
 
 # Dense 262K speed / 8-bit / higher-bpw MCKP / 0-ULP BF16x12 variants:
@@ -110,7 +176,7 @@ CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-byt
 | `MUSE_CVEC` | `$HOME/models/.../Muse-Glimmer-1.5-30B-refusal-direction.gguf` | Path to runtime refusal direction GGUF (used by non-baked stock variants) |
 | `MUSE_UNCENSORED` | `1` | Set `0` to disable runtime orthogonal refusal projection |
 | `MAX_MODEL_LEN` | `1048576` (`hybrid-iq4r-qsa`) / `262144` (others) | Context length (`bf16` KV) |
-| `MAX_NUM_SEQS` | `1` (`hybrid-iq4r-qsa`) / `2` (others) | Max concurrent sequences |
+| `MAX_NUM_SEQS` | `16` (`hybrid-iq4r-qsa`) / `2` (others) | Max concurrent sequences (`8` for max `2.44M` unshared VRAM tokens) |
 | `PORT` | `8080` | HTTP server port |
 | `RADIANCE_P2P_SDMA` | `1` | Dual-Engine 0-CU Hardware SDMA 2-shot P2P prefill (`0` falls back to shader P2P) |
 
@@ -120,8 +186,8 @@ CALIB=/path/to/muse15_radgram ./build/bin/rad-convert --gpus 0,1 --large-f32-byt
 
 ## Key Lossless RDNA4 & `core/` Optimizations
 
-- **128-CU BF16 WMMA QSA + In-Tree Ancestor Scoring + 128-CU Split-and-Merge Top-K (0-to-1M Speculative Tree Verify)**: Replaces scalar 16-CU hierarchical `qsa_l2_refine` (`+358 MiB/card` VRAM saved via `plane_rows=512`) with 128-CU BF16 WMMA `qsa_score_mx`, `qsa_tree_prep` (building per-node `tree_kv` and scoring up to 18 virtual ancestor blocks directly into `score[m, b_base + jb]`), and 128-CU Split-and-Merge `qsa_select_tree` (`tree_vpg=18`, emitting negative virtual tree partial page IDs `<= -2` into `attn_tree_decode_ghq_h128_gqa16_bf16kv`), plus `ADV_POOL_QSA_TAIL` partial-block K-tail compaction (`4/4` 0-ULP SHA-256 bit-exact parity).
-- **`635.8 GB/s` (`99.3%` GDDR6) 2D-Grid BF16 `lm_head`, BF16 `logit_rerank` & 2+2 `gemm_iqr_multi_tiled`**: Adds 2D-grid `logits_gemm_wide_ch_kernel` (`libr4d/r4d_model_bf16.hip`) for untouched BF16 `lm_head` (`K=6656, N=101024`, saturating `635.8 / 640 GB/s` per card at `M=16`), supports native BF16 target `lm_head` in DFlash-2's `logit_rerank` (`gen_rowtopk_bf16.hip`), fuses `ar_rmsnorm_had_quant_i8g` across QSA layers via `m.b_qsa_in`, and splits mixed-precision MCKP projections (`u4/u5/u6/u7` Q/Gate + `i8` K/V) into 2+2 `multi_tiled` prefill launches.
-- **Dual-Engine 0-CU Hardware P2P SDMA (`ENGINE_0` + `ENGINE_1`), 256-Slot Ring & `rad_arch_pass_key`**: `core/device/aql.cpp` probes both RDNA4 hardware DMA engines via `hsa_amd_memory_copy_engine_status`, dispatches Shot-2 `q` (`ENGINE_0`) and `bf16` (`ENGINE_1`) concurrently behind a 2-signal `scale` barrier, stripes 1/2-segment shots across both engines, enlarges `kP2pSdmaRing` from `64` to `256` (`> 208` shots/chunk, eliminating 3 host CPU spin-wait wraps per 8K chunk), and exports `museglimmer::pass_key` (`PREFILL`/`MIXED`/`n_tok >= 256` uncaptured) so 0-CU SDMA stays active across every chunk up to `1M` (`5,822.4 tok/s` @ 8K, `5,031.8 tok/s` @ 500K, `4,373.2 tok/s` @ 1M).
-- **Band-Pass Adaptive `15/23`-Node DFlash-2 Tree, Default `AHEAD_SAMPLE`, 23-Token Online Suffix & Sub-150ms Multi-Turn Resume**: Unlocks `draft_depth = 23` with a zero-sync EWMA band-pass (`4.6 <= ema < 6.4` widens to `M=24` / `23` nodes while creative low-acceptance `ema < 4.6` and saturated straight-line `ema >= 6.4` stay in 1 WMMA tile `M=16` / `15` nodes), enables GPU-autonomous `AHEAD_SAMPLE` alongside 23-token `--draft-suffix`, and combines `checkpoint-draft-window: true` + `prefix-resume: nearest` + `checkpoint-slots: 24` to eliminate the `+2,048` draft refill and chunk-grid rewind (`74.3 ms` multi-turn TTFT @ 32K, `150.3 ms` @ 500K).
-- **`GQA=16` Fused Decode/Prefill GHQ, `16 KiB` LDS 0-ULP Inter-Layer AR & `558.9 GB/s` `kTrellisMad` Hoist**: `r4dchain`-enabled `attn_{tree_,}decode_ghq_h128_gqa16{,w}_bf16kv` + `attn_prefill_ghq_h128_gqa16{,w}_bf16kv`, 512-thread `ar_rmsnorm_had_quant_i8g` (`26.3 µs/call`, `30/30` 2-GPU selftests PASS), hoisted `kTrellisMad` inner loop (`558.9 GB/s` = `87.3%` GDDR6), and `HSA_USE_SVM=0` anti-`kcompactd0` stall protection.
+- **Wave-3 TP=2 Half-Range QSA Scoring, `PR=64` (`32 MiB` MALL) Cooperative `BM=64` & Multi-Seq Shared-Prefix `bkey` Coalescing**: Splits 250,000 QSA block keys evenly across Rank 0 (`[0, 125000)`) and Rank 1 (`[125000, 250000)`) via 0-ULP `qsa_select_local` + 4 KiB P2P `all_gather` + `qsa_select_merge`, shrinks `w.score` from `512 MiB` to a `32.01 MiB` Infinity-Cache-resident `PR=64` plane (`qsa_score_mx_bm64_kernel`, cutting `bkey` GDDR6 reads `4×` and eliminating `~208 GB/chunk` score round-trips), and adds `qsa_score_mx_bm64_multi_kernel` + multi-sequence `qsa_tree_prep` (`S >= 1, T <= 64`) + `RAD_PHASE_MIXED` hybrid tree/prefill QSA dispatch (`1M` decode **`234.3 tok/s`** `T=0.7` / **`170.6 tok/s`** `T=0`, `B=16` shared-`1M` **`747.6 tok/s`** stream / **`506.6 tok/s`** wall).
+- **Replicated 5-Layer DFlash-2 (`repl_layers=true`), Fused `dflash_conv_add_rmsnorm_had_quant_i8g` & Multi-Seq `M <= 64` Tree Schedule**: Replicates all 5 DFlash-2 layers on both GPUs (`~0.35 GiB/card`, eliminating 10 drafter PCIe `all_reduce` stalls per step), fuses FWHT-128 + INT8 quantization directly into `dflash_conv_add_rmsnorm` (eliminating 5 launches/step), upgrades short-block tree verify to 8 rows / 7 nodes (`short_half_on_tree16`), and dynamically bounds `M_trunk <= 64` across `B = 1..16` (`draft-short-from: 4` -> `+23%` at `B=4`, **`913.7 tok/s`** stream / **`753.3 tok/s`** wall at `B=16`).
+- **Split-K=4 `gemm_i8a8_multi_sk` (`attn_k+v`), Wide-N `kTrellisMad` Tile Dispatch & `635.8 GB/s` (`99.3%` GDDR6) 2D-Grid BF16 `lm_head`**: Drives all 64 WGPs on narrow `N=128+128` `attn_k+v` decode projections via 0-ULP integer Split-K=4 (`3.5×` faster), improves `N=6656, K=2048` `attn_output` `kTrellisMad` occupancy (`315 -> 490+ GB/s`), and serves the untouched BF16 `lm_head` at `635.8 / 640 GB/s` per card alongside 2+2 `gemm_iqr_multi_tiled` prefill.
+- **84 MiB Dual-Engine 0-CU Hardware P2P SDMA (`ENGINE_0` + `ENGINE_1`), 256-Slot Ring & RDNA4 512-Thread `HI8` Guard**: Expands `kP2pSdmaSlotBytes` to `84 MiB` so full `M=8,192` QSA boundary All-Gathers (`q + s + b_qsa_in`, `78.8 MiB`) stay on 0-CU Dual-Engine P2P SDMA across single- and multi-sequence prefill (`5,822.4 tok/s` @ 8K, `4,638.0 tok/s` @ 1.01M), and clamps RDNA4 `HI8` sandwich `ar_rmsnorm_quant` launches to `<= 512` threads for 100% `8/8` multi-sequence QSA parity.
+- **Adaptive `15/23`-Node DFlash-2 Tree, Default `AHEAD_SAMPLE`, 23-Token Online Suffix & Sub-150ms Multi-Turn Resume**: Combines zero-sync EWMA band-pass tree sizing with GPU-autonomous `AHEAD_SAMPLE`, 23-token `--draft-suffix`, and `checkpoint-draft-window: true` + `prefix-resume: nearest` (`74.3 ms` multi-turn TTFT @ 32K, `150.3 ms` @ 500K, `547.3 ms` @ 1M).

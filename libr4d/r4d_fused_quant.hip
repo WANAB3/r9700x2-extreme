@@ -1347,7 +1347,7 @@ __global__ __launch_bounds__(kThr) void ar_rs_sandwich_quant_ag_i8g_kernel(
             const float ss = lanes_sumsq(s_rs_row, n);
             const float rs = rsqrtf(block_sum<kThr / kWave>(ss, lds) / (float)n + eps);
             norm_quant_row<WF32, kThr, true, SUB, true>(
-                s_rs_row, w, nullptr, q + (size_t)row * n, s, (size_t)row * nkb, n, nkb, rs, wadd);
+                s_rs_row, w, y_out ? (y_out + (size_t)row * n) : nullptr, q + (size_t)row * n, s, (size_t)row * nkb, n, nkb, rs, wadd);
             __syncthreads();
             continue;
         }
@@ -2054,7 +2054,7 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
         if (nb_rs > (M >> 1)) nb_rs = (M >> 1);
         if (nb_rs > nbw) nb_rs = nbw;
         if (nb_rs < 1) nb_rs = 1;
-        const uint32_t rs_thr = overlap ? kPipeThr : 1024u;
+        const uint32_t rs_thr = overlap ? (kPipeThr <= 512u ? kPipeThr : 512u) : 512u;
         void* stage_s1 = (!stage && loc_pack && (((uintptr_t)loc_pack & 15u) == 0u) &&
                           loc_scale_off > 0 &&
                           max_half_rows * (size_t)n * 2u <= (size_t)loc_scale_off + 4096u)
@@ -2101,9 +2101,10 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
         }
     }
     const bool dec_sw = (hi8 && qz && wire == 0 && wp != 0 && res != 0 && M <= 64);
-    const int thr = (overlap != 0 || sbar != nullptr) ? 256
-                  : dec_sw                            ? kDecodeThr
-                  : (nthreads ? nthreads : r4d_act_threads(M, n));
+    int thr = (overlap != 0 || sbar != nullptr) ? 256
+            : dec_sw                            ? kDecodeThr
+            : (nthreads ? nthreads : r4d_act_threads(M, n));
+    if (hi8 && thr > 512) thr = 512;
     if (thr != 256 && thr != 512 && thr != 1024) return -6;
     const bool pad = wire == 6 && (n % ARQ_CE) != 0;
     const bool ch = chain && M <= 64 && (hi8 || !qz) && (thr == 1024 || thr == 512 || thr == 256);

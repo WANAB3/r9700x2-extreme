@@ -301,6 +301,7 @@ struct Model {
     bool      qsa_win_cu_tried = false;
     int32_t*  qsa_wmeta_h = nullptr;
     bool      qsa_wmeta_tried = false;
+    uint32_t  qsa_wmeta_ring = 0;
 
     std::vector<Layer> layers;
 
@@ -1113,7 +1114,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.qsacfg.plane_rows = qsa_rows < g.max_tok ? qsa_rows : 0;
         m.b_qsa_win_cu = decl_b(b, nm.f("qsa_win_cu"), RAD_I32, {2}, RAD_BUF_PERSIST);
         m.qsaw.wcu     = decl_b(b, nm.f("qsa_wcu"),    RAD_I32, {g.max_seqs + 1});
-        m.qsaw.wmeta   = decl_b(b, nm.f("qsa_wmeta"),  RAD_I32, {2});
+        const int64_t qsa_pr_eff = qsa_rows > 0 ? qsa_rows : 64;
+        const int64_t qsa_wmeta_cap = ((g.max_tok + qsa_pr_eff - 1) / qsa_pr_eff + 4) * 2;
+        m.qsaw.wmeta   = decl_b(b, nm.f("qsa_wmeta"),  RAD_I32, {qsa_wmeta_cap}, RAD_BUF_PERSIST);
         if (const char* hev = std::getenv("RADIANCE_QSA_HIER")) {
             if (std::strcmp(hev, "exact") == 0) {
                 m.qsacfg.hier_mode = 1;
@@ -2158,14 +2161,16 @@ static const int32_t* qsa_win_bounds(RadCtx* c, const RadBatch* batch, Model& m,
     return d;
 }
 
-static int32_t* qsa_wmeta_host(Model& m) {
+static int32_t* qsa_wmeta_host(Model& m, bool advance = false) {
     if (m.qsacfg.plane_rows <= 0) return nullptr;
+    const int64_t max_w = (m.g.max_tok + m.qsacfg.plane_rows - 1) / m.qsacfg.plane_rows + 4;
     if (!m.qsa_wmeta_tried) {
         m.qsa_wmeta_tried = true;
-        const int64_t max_w = (m.g.max_tok + m.qsacfg.plane_rows - 1) / m.qsacfg.plane_rows + 2;
-        m.qsa_wmeta_h = (int32_t*)rad_dev_alloc(max_w * 2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        m.qsa_wmeta_h = (int32_t*)rad_dev_alloc(16 * max_w * 2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
     }
-    return m.qsa_wmeta_h;
+    if (!m.qsa_wmeta_h) return nullptr;
+    if (advance) m.qsa_wmeta_ring = (m.qsa_wmeta_ring + 1u) & 15u;
+    return m.qsa_wmeta_h + (int64_t)m.qsa_wmeta_ring * max_w * 2;
 }
 
 /* The DFlash2 taps of target layer `li`: called once layer li + 1's HC read has left its normed
@@ -2236,7 +2241,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         ArPieces pc{};
         pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu;
         if (l.full) {
-            l.qsa.step(c, l.attn.w.h, batch, qsa_win_bounds(c, batch, m, pcu, qsa_first), l.attn.qsa_use(batch), qsa_first, qsa_wmeta_host(m));
+            l.qsa.step(c, l.attn.w.h, batch, qsa_win_bounds(c, batch, m, pcu, qsa_first), l.attn.qsa_use(batch), qsa_first, qsa_wmeta_host(m, qsa_first));
             if (l.qsa.on()) qsa_first = false;
             l.attn.step(c, batch, false, &pc);
         }
@@ -2362,7 +2367,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
                 l.attn.step(c, batch, true, nullptr, &so);
                 sd.flush();
             } else {
-                l.qsa.step(c, l.attn.w.h, batch, qsa_win_bounds(c, batch, m, pcu, qsa_first), use, qsa_first, qsa_wmeta_host(m));
+                l.qsa.step(c, l.attn.w.h, batch, qsa_win_bounds(c, batch, m, pcu, qsa_first), use, qsa_first, qsa_wmeta_host(m, qsa_first));
                 l.attn.step(c, batch);
             }
             if (l.qsa.on()) qsa_first = false;
@@ -2428,7 +2433,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
          * hashed ahead of the head, fetched once the whole pass is issued (PleLayer::hint_ids). */
         if (m.ple_layer >= 0) m.ple.hint_ids(c, batch);
         m.mtp.qsa_win_cu  = qsa_win_bounds(c, batch, m, pipe_bounds(c, batch, m), true);
-        m.mtp.qsa_wmeta_h = qsa_wmeta_host(m);
+        m.mtp.qsa_wmeta_h = qsa_wmeta_host(m, true);
         m.mtp.step(c, batch);
         if (m.ple_layer >= 0) m.ple.hint_fetch(c, batch);
         return;

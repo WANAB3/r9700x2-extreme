@@ -1241,8 +1241,7 @@ int m16_launch(const Operands& g, RadStream stream, const GatedOut* go = nullptr
          } else {                                                                                \
              R4D_IQR_M16_E(kw_, R4dUnchained);                                                   \
          } } while (0)
-    const uint32_t kw_m16 = (N > 6144u && N <= 8192u && g.K >= 256 && g.K <= 3072) ? 2u
-                          : (N > 3072u ? 4u : 8u);
+    const uint32_t kw_m16 = (N > 3072u) ? 4u : 8u;
     if (kw_m16 == 2u)      R4D_IQR_M16(2u);
     else if (kw_m16 == 4u) R4D_IQR_M16(4u);
     else                   R4D_IQR_M16(8u);

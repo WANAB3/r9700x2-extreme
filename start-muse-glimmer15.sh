@@ -49,7 +49,7 @@ case "$QUANT" in
     BASE_CFG="$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa.yaml"
     PLACEHOLDER="/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-df2.rad"
     DEFAULT_MAX_LEN="1048576"
-    DEFAULT_MAX_SEQS="1"
+    DEFAULT_MAX_SEQS="16"
     ;;
   hybrid-bf16x12-qsa)
     DEFAULT_MODEL="/mnt/hdd20t/models/muse15-quant/rad/muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-df2.rad"

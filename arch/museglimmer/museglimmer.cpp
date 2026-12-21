@@ -119,6 +119,7 @@ struct Model {
     bool               qsa_win_cu_tried = false;
     int32_t*           qsa_wmeta_h = nullptr;
     bool               qsa_wmeta_tried = false;
+    uint32_t           qsa_wmeta_ring = 0;
     static constexpr int64_t kQsaRows = 256;
     int64_t qsa_rows() const { return g.max_seqs > kQsaRows ? g.max_seqs : kQsaRows; }
     int64_t qsa_gq_rows() const { return g.max_tok > qsa_rows() ? g.max_tok : qsa_rows(); }
@@ -422,8 +423,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.qsaw.page  = decl_b(b, nm.f("qsa_page"),  RAD_I32,     {wk});
         m.qsaw.bpos  = decl_b(b, nm.f("qsa_bpos"),  RAD_I32,     {wk});
         m.qsaw.nc    = decl_b(b, nm.f("qsa_nc"),    RAD_I32,     {g.max_seqs});
+        const char* tps_env = std::getenv("RADIANCE_QSA_TP_SPLIT");
+        const bool want_tp_qsa = (!tps_env || std::strcmp(tps_env, "0") != 0) &&
+                                 g.world == 2 && m.qsacfg.hier_mode == 0 &&
+                                 m.qsacfg.topk <= 512 && m.qsacfg.max_blocks > 0 &&
+                                 rad_op_declared(b, "qsa_select_local") &&
+                                 rad_op_declared(b, "qsa_select_merge");
         int64_t qsa_rows = g.max_tok;
-        {
+        int64_t qsa_cols = m.qsacfg.max_blocks;
+        if (want_tp_qsa) {
+            qsa_cols = ((m.qsacfg.max_blocks + 1) / 2 + 31) & ~int64_t(15);
+            if (qsa_rows > 64) qsa_rows = 64;
+            m.qsacfg.score_cols = qsa_cols;
+            const int64_t tp_rw = 2 * m.qsacfg.topk + 4;
+            m.qsaw.tp_loc  = decl_b(b, nm.f("qsa_tp_loc"),  RAD_F32, {g.max_tok, tp_rw});
+            m.qsaw.tp_gath = decl_b(b, nm.f("qsa_tp_gath"), RAD_F32, {g.max_tok, 2 * tp_rw});
+        } else {
             int64_t cap_mib = 512;
             if (const char* cev = std::getenv("RADIANCE_QSA_SCORE_MIB"))
                 cap_mib = std::strtoll(cev, nullptr, 10);
@@ -438,8 +453,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.qsacfg.plane_rows = qsa_rows < g.max_tok ? qsa_rows : 0;
         m.b_qsa_win_cu = decl_b(b, nm.f("qsa_win_cu"), RAD_I32, {2}, RAD_BUF_PERSIST);
         m.qsaw.wcu     = decl_b(b, nm.f("qsa_wcu"),    RAD_I32, {g.max_seqs + 1});
-        m.qsaw.wmeta   = decl_b(b, nm.f("qsa_wmeta"),  RAD_I32, {2});
-        m.qsaw.score   = decl_b(b, nm.f("qsa_score"),  RAD_F32, {qsa_rows, m.qsacfg.max_blocks});
+        const int64_t qsa_pr_eff = qsa_rows > 0 ? qsa_rows : 64;
+        const int64_t qsa_wmeta_cap = ((g.max_tok + qsa_pr_eff - 1) / qsa_pr_eff + 4) * 2;
+        m.qsaw.wmeta   = decl_b(b, nm.f("qsa_wmeta"),  RAD_I32, {qsa_wmeta_cap}, RAD_BUF_PERSIST);
+        m.qsaw.score   = decl_b(b, nm.f("qsa_score"),  RAD_F32, {qsa_rows, qsa_cols});
         if (m.qsacfg.hier_mode > 0) {
             const int64_t max_sb = (m.qsacfg.max_blocks + m.qsacfg.hier_group - 1) / m.qsacfg.hier_group;
             m.qsaw.l2_ub = decl_b(b, nm.f("qsa_l2_ub"), RAD_F32, {m.qsacfg.l2_rows, max_sb});
@@ -1581,6 +1598,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.kv_repl_ok   = true;
             o.check_embd   = true;
             o.short_block  = true;
+            const char* sh_env = std::getenv("RADIANCE_MUSE_SHORT_HALF");
+            o.short_half_on_tree16 = !sh_env || std::strcmp(sh_env, "0") != 0;
             o.allow_escale = true;
             bool tree_all = ctx->draft_tree != 0 && !m.layers.empty();
             for (const Layer& tl : m.layers)
@@ -1747,7 +1766,7 @@ static const int32_t* muse_pipe_ready(RadCtx* c, const RadBatch* batch, Model& m
 }
 
 static const int32_t* muse_qsa_win_bounds(RadCtx* c, const RadBatch* batch, Model& m, bool upload);
-static int32_t* muse_qsa_wmeta_host(Model& m);
+static int32_t* muse_qsa_wmeta_host(Model& m, bool advance = false);
 
 static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
@@ -1913,6 +1932,49 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                                     brow_slice(m.qsaw.nsel, w0, win, 1),
                                     brow_slice(m.qsaw.sequ, w0, win, 1), RAD_NONE);
                     }
+                } else if (l.qsa.tp_split_on()) {
+                    const int64_t PR      = m.qsacfg.plane_rows > 0 ? m.qsacfg.plane_rows : n;
+                    const int64_t sc_cols = m.qsacfg.score_cols > 0 ? m.qsacfg.score_cols : m.qsacfg.max_blocks;
+                    const int64_t nb_half = l.qsa.half_blocks(live);
+                    const int64_t tp_rw   = 2 * m.qsacfg.topk + 4;
+                    const int32_t* wcu_p  = muse_qsa_win_bounds(c, &pb, m, /*upload=*/true);
+                    if (n > PR && wcu_p) {
+                        for (int64_t w0 = 0;;) {
+                            RAD_ISSUE_N(c, l.qsa.op_score, PR,
+                                        brow_slice(m.qsaw.q, w0, PR, m.qsacfg.heads * m.qsacfg.head_dim),
+                                        kv_cache(m.kv_qsa_bkey, (int)li),
+                                        praw2(bkb->block_table, RAD_I32, 1, bkb->block_table_pitch),
+                                        praw(wcu_p, RAD_I32, 2), brows(m.qsaw.nc, 1),
+                                        bcol_at(m.qsaw.score, 0, sc_cols, 0, nb_half, PR));
+                            RAD_ISSUE_N(c, l.qsa.op_tp_local, PR,
+                                        bcol_at(m.qsaw.score, 0, sc_cols, 0, nb_half, PR),
+                                        praw2(table, RAD_I32, 1, kvb->block_table_pitch),
+                                        brows(m.qsaw.nc, 1), praw(pb.positions + w0, RAD_I32, PR),
+                                        praw(wcu_p, RAD_I32, 2),
+                                        brow_slice(m.qsaw.tp_loc, w0, PR, tp_rw));
+                            if (w0 + PR >= n) break;
+                            w0 = (w0 + PR + PR <= n) ? (w0 + PR) : (n - PR);
+                        }
+                    } else {
+                        RAD_ISSUE_N(c, l.qsa.op_score, n,
+                                    brows(m.qsaw.q, n), kv_cache(m.kv_qsa_bkey, (int)li),
+                                    praw2(bkb->block_table, RAD_I32, 1, bkb->block_table_pitch),
+                                    praw(pb.cu_seqlens, RAD_I32, 2), brows(m.qsaw.nc, 1),
+                                    bcol_at(m.qsaw.score, 0, sc_cols, 0, nb_half, n));
+                        RAD_ISSUE_N(c, l.qsa.op_tp_local, n,
+                                    bcol_at(m.qsaw.score, 0, sc_cols, 0, nb_half, n),
+                                    praw2(table, RAD_I32, 1, kvb->block_table_pitch),
+                                    brows(m.qsaw.nc, 1), praw(pb.positions, RAD_I32, n),
+                                    praw(pb.cu_seqlens, RAD_I32, 2),
+                                    brows(m.qsaw.tp_loc, n));
+                    }
+                    RAD_ISSUE(c, l.qsa.op_tp_ag, brows(m.qsaw.tp_loc, n), brows(m.qsaw.tp_gath, n));
+                    RAD_ISSUE_N(c, l.qsa.op_tp_merge, n,
+                                brows(m.qsaw.tp_gath, n),
+                                praw2(table, RAD_I32, 1, kvb->block_table_pitch),
+                                brows(m.qsaw.nc, 1), praw(pb.positions, RAD_I32, n),
+                                praw(pb.cu_seqlens, RAD_I32, 2),
+                                brows(m.qsaw.sel, n), brows(m.qsaw.nsel, n), brows(m.qsaw.sequ, n));
                 } else {
                     const int64_t PR = m.qsacfg.plane_rows > 0 ? m.qsacfg.plane_rows : n;
                     const int32_t* wcu_p = muse_qsa_win_bounds(c, &pb, m, /*upload=*/true);
@@ -2117,14 +2179,16 @@ static const int32_t* muse_qsa_win_bounds(RadCtx* c, const RadBatch* batch, Mode
     return d;
 }
 
-static int32_t* muse_qsa_wmeta_host(Model& m) {
+static int32_t* muse_qsa_wmeta_host(Model& m, bool advance) {
     if (m.qsacfg.plane_rows <= 0) return nullptr;
+    const int64_t max_w = (m.g.max_tok + m.qsacfg.plane_rows - 1) / m.qsacfg.plane_rows + 4;
     if (!m.qsa_wmeta_tried) {
         m.qsa_wmeta_tried = true;
-        const int64_t max_w = (m.g.max_tok + m.qsacfg.plane_rows - 1) / m.qsacfg.plane_rows + 2;
-        m.qsa_wmeta_h = (int32_t*)rad_dev_alloc(max_w * 2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        m.qsa_wmeta_h = (int32_t*)rad_dev_alloc(16 * max_w * 2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
     }
-    return m.qsa_wmeta_h;
+    if (!m.qsa_wmeta_h) return nullptr;
+    if (advance) m.qsa_wmeta_ring = (m.qsa_wmeta_ring + 1u) & 15u;
+    return m.qsa_wmeta_h + (int64_t)m.qsa_wmeta_ring * max_w * 2;
 }
 
 static int muse_qsa_use(const Model& m, const RadBatch* batch, const RadKVGroupBatch* kvb) {
@@ -2304,9 +2368,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const int64_t bt_pitch = kvb ? kvb->block_table_pitch : 0;
         bool fused_ghq_ran = false;
         const int64_t qsa_reach = (batch->max_ctx_len > 0 ? batch->max_ctx_len : 0) + batch->max_q_len;
-        const bool qsa_sparse_tree = l.qsa.on() && tree_step && batch->n_seq == 1 && T <= 64 &&
+        const bool qsa_sparse_tree = l.qsa.on() && tree_step && D_dec == batch->n_seq && T <= 64 &&
                                      (m.qsa_exact_to <= 0 || qsa_reach > m.qsa_exact_to) &&
                                      l.qsa.op_tree_prep && l.op_attn_qsa_tghq && l.cs_o < 0;
+        const bool qsa_sparse_tree_mix = l.qsa.on() && tree_step && D_dec > 0 && D_dec < batch->n_seq &&
+                                         DT_dec > 0 && DT_dec <= 64 &&
+                                         (m.qsa_exact_to <= 0 || qsa_reach > m.qsa_exact_to) &&
+                                         l.qsa.op_tree_prep && l.op_attn_qsa_tghq &&
+                                         l.op_attn_qsa_ghq && l.cs_o < 0;
         const int qsa_u = l.qsa.on() ? muse_qsa_use(m, batch, kvb) : kQsaUnread;
         if (l.qsa.on()) {
             ActQ qsa_in{};
@@ -2314,7 +2383,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                            ? (l.cs_in >= 0 ? m.b_h : m.b_qsa_in)
                            : m.b_qsa_in;
             l.qsa.step(c, qsa_in, batch, muse_qsa_win_bounds(c, batch, m, qsa_first),
-                       qsa_u, qsa_first, muse_qsa_wmeta_host(m), qsa_sparse_tree);
+                       qsa_u, qsa_first, muse_qsa_wmeta_host(m, qsa_first), qsa_sparse_tree,
+                       qsa_sparse_tree_mix ? D_dec : 0, qsa_sparse_tree_mix ? DT_dec : 0);
             qsa_first = false;
         }
         const bool qsa_sparse = l.qsa.on() &&
@@ -2333,6 +2403,34 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         brow_slice(m.a_attn.q8, 0, T, qw),
                         brow_slice(m.a_attn.s8, 0, T, qw / m.rot_group),
                         brows(m.qsaw.tree_kv, T * 18));
+            fused_ghq_ran = true;
+        } else if (qsa_sparse_tree_mix) {
+            const int64_t qw = m.g.q_dim();
+            RAD_ISSUE_N(c, l.op_attn_qsa_tghq, 1,
+                        brow_slice(m.b_q, 0, DT_dec, qw),
+                        kv_cache(kg, (int)li),
+                        brow_slice(m.qsaw.sel, 0, DT_dec, m.qsacfg.topk + 1),
+                        brow_slice(m.qsaw.sequ, 0, DT_dec, 1),
+                        RAD_NONE, RAD_NONE, RAD_NONE,
+                        brow_slice(m.b_attn, 0, DT_dec, qw),
+                        brow_slice(m.b_gate, 0, DT_dec, qw),
+                        brow_slice(m.a_attn.q8, 0, DT_dec, qw),
+                        brow_slice(m.a_attn.s8, 0, DT_dec, qw / m.rot_group),
+                        brows(m.qsaw.tree_kv, DT_dec * 18));
+            const int64_t chunk = m.qsa_gq_rows();
+            for (int64_t off = DT_dec; off < T; off += chunk) {
+                const int64_t rows = (T - off) < chunk ? (T - off) : chunk;
+                RAD_ISSUE_N(c, l.op_attn_qsa_ghq, 1,
+                            brow_slice(m.b_q, off, rows, qw),
+                            kv_cache(kg, (int)li),
+                            brow_slice(m.qsaw.sel, off, rows, m.qsacfg.topk + 1),
+                            brow_slice(m.qsaw.sequ, off, rows, 1),
+                            RAD_NONE, RAD_NONE, RAD_NONE,
+                            brow_slice(m.b_attn, off, rows, qw),
+                            brow_slice(m.b_gate, off, rows, qw),
+                            brow_slice(m.a_attn.q8, off, rows, qw),
+                            brow_slice(m.a_attn.s8, off, rows, qw / m.rot_group));
+            }
             fused_ghq_ran = true;
         } else if (qsa_sparse) {
             const bool by_table = (!tree_step && T == batch->n_seq && batch->max_q_len == 1) && qsa_u == kQsaUnread;

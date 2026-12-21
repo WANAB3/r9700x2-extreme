@@ -78,6 +78,13 @@ static const RadConstraint cQsaBlockKey[] = {
 static const RadConstraint cQsaSelect[] = {
     C_GE("blocks", 1), C_GE("topk", 1), C_GE("ratio", 1),
 };
+static const RadConstraint cQsaSelectLocal[] = {
+    C_GE("M", 1), C_LE("M", 64), C_GE("blocks", 1), C_GE("topk", 1), C_LE("topk", 512), C_GE("ratio", 1),
+};
+static const RadConstraint cQsaSelectMerge[] = {
+    C_GE("M", 1), C_GE("blocks", 1), C_GE("topk", 1), C_LE("topk", 512), C_GE("ratio", 1),
+    C_GE("world_size", 1), C_LE("world_size", 16),
+};
 static const RadConstraint cRowTopK[] = {
     C_DIV("N", 8), C_GE("M", 1), C_GE("R", 1), C_LE("R", 32), C_IN("dtype", "bf16"),
 };
@@ -1523,6 +1530,18 @@ ROW_DEV_NOTUNE("qsa_select_i32", "qsa_select", "attn",
     "f32 scores and an i32 page table in; an i32 [M, topk+1] table and a live count out",
     GEN_PRIO_ONLY, cQsaSelect, gen_rad_qsa_select, gen_rad_qsa_select_scratch, nullptr, nullptr, gen_shape_qsa_select),
 
+ROW_DEV_NOTUNE("qsa_select_local_i32", "qsa_select_local", "attn",
+    "TP-sharded QSA local top-k selection in ascending block order",
+    "M <= 64, topk <= 512, up to 131K half-range blocks",
+    "f32 half-range scores in, packed f32/u32 [M, 2*topk+4] records out",
+    GEN_PRIO_ONLY, cQsaSelectLocal, gen_rad_qsa_select_local, gen_rad_qsa_select_scratch, nullptr, nullptr, gen_shape_qsa_select_local),
+
+ROW_DEV_NOTUNE("qsa_select_merge_i32", "qsa_select_merge", "attn",
+    "0-ULP merge of world_size TP-gathered QSA local top-k records",
+    "any M, topk <= 512, world_size <= 16",
+    "f32/u32 [M, world_size*(2*topk+4)] gathered records in; sel, nsel, seqused out",
+    GEN_PRIO_ONLY, cQsaSelectMerge, gen_rad_qsa_select_merge, nullptr, nullptr, nullptr, gen_shape_qsa_select_merge),
+
 ROW_DEV("rowtopk_bf16", "row_topk", "select",
     "exact per-row top-R of a bf16 matrix, descending, ties to the lower column",
     "any M, N a multiple of 8, R <= 32; two launches, caller-sized partial buffer",
@@ -2277,6 +2296,8 @@ extern "C" int rad_kernel_chain(int i) {
         "sample_merge_topk_f32",
         "sample_pick_f32",
         "qsa_select_i32",
+        "qsa_select_local_i32",
+        "qsa_select_merge_i32",
         "rowtopk_bf16",
         "rowtopk_merge",
         "add_bf16",

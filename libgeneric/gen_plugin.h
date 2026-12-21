@@ -281,8 +281,12 @@ int gen_rad_unrelayout_convt_phase_f32(const RadParam*, int, int, const RadEncod
 
 /* --- gen_qsa_select_bf16.hip --- */
 int gen_rad_qsa_select(const RadArgs* a, RadStream s);
+int gen_rad_qsa_select_local(const RadArgs* a, RadStream s);
+int gen_rad_qsa_select_merge(const RadArgs* a, RadStream s);
 int64_t gen_rad_qsa_select_scratch(const RadArgs* a);
 int gen_shape_qsa_select(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_qsa_select_local(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_qsa_select_merge(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* --- gen_rowtopk_bf16.hip --- */
 int64_t gen_rad_rowtopk_scratch(const RadArgs* a);
