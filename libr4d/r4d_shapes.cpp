@@ -707,23 +707,23 @@ extern "C" int r4d_shape_qsa_tree_prep(const RadParam* p, int n_p, int operand, 
     const int64_t M   = pi(p, n_p, "M"), n = pi(p, n_p, "n", 128);
     const int64_t rat = pi(p, n_p, "ratio", 4), rng = pi(p, n_p, "ring", 38);
     const int64_t hd  = pi(p, n_p, "head_dim", 128), kh = pi(p, n_p, "n_head_kv", 2);
-    if (M < 1 || M > 64 || n != 128 || rat != 4 || rng < 4 || hd <= 0 || kh <= 0)
+    if (M < 1 || M > 64 || n != 128 || (rat != 4 && rat != 8) || rng < rat || hd <= 0 || kh <= 0)
         return RAD_E_UNSUPPORTED;
     const int64_t seqs = std::max<int64_t>(1, pi(p, n_p, "seqs", 1));
     const uint32_t D = dt_act(p, n_p, "dtype");
-    const int64_t pages = std::max<int64_t>(64, M * 4);
+    const int64_t pages = std::max<int64_t>(64, M * rat);
     const RadOpdDesc l[] = {
         opd(D, M, n),
-        opd_idx(M, 0, pages * 4),
+        opd_idx(M, 0, pages * rat),
         opd_idx(M, -1, M),
         opd(D, seqs, 1, rng, n),
         opd_idx(seqs, 1, 1),
         opd((uint32_t)RAD_F32, n),
-        opd(D, pages, kh, 4, 2 * hd),
+        opd(D, pages, kh, rat, 2 * hd),
         opd_idx(seqs, pages, pages),
-        opd_idx(M, 0, pages * 4),
+        opd_idx(M, 0, pages * rat),
         opd(D, M * 17, n),
-        opd(D, M * 18, kh, 4, 2 * hd),
+        opd(D, M * 18, kh, rat, 2 * hd),
         opd_none(),
         opd_none(),
         opd_none(),

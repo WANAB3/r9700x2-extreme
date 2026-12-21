@@ -34,7 +34,6 @@
 namespace {
 
 constexpr int kMaxSeq     = 256;
-constexpr int kRatio      = 4;
 constexpr int kWave       = 32;
 constexpr int kWideGroups = 4;
 constexpr int kWideMinW   = 16;
@@ -64,7 +63,7 @@ __device__ __forceinline__ float qbt_block_sum(float v, float* lds) {
     int rplane, long cache_pitch, int pages,                                                    \
     const int32_t* __restrict__ nacc, const int32_t* __restrict__ tpar
 
-template <int N, int GPW, bool WF32>
+template <int N, int GPW, bool WF32, int kRatio>
 __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
     __shared__ float   ym[N];
     __shared__ float   rds[N / kWave];
@@ -237,10 +236,10 @@ __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
     }
 }
 
-template <int N, int GPW, bool WF32, class CH>
+template <int N, int GPW, bool WF32, int kRatio, class CH>
 __global__ __launch_bounds__(N) void qsa_work_bkey_tail_kernel(QBT_PARAMS) {
     if constexpr (CH::on) r4d_chain_wait();
-    qsa_work_bkey_tail_body<N, GPW, WF32>(
+    qsa_work_bkey_tail_body<N, GPW, WF32, kRatio>(
         k, pos, cu, state, sidx, bt, w_norm, rope, page, bpos, nc, cache,
         T, ring, seqs, slots, W, rd, eps, wadd, theta, rdiv, mode_id, sec0, sec1, sec2, yarn,
         k_ld, s_slot, s_row, sidx_ld, bt_ld, bstep, rplane, cache_pitch, pages, nacc, tpar);
@@ -289,7 +288,7 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
     const long long ratio = r4d_geti_or(a, "ratio", 0);
     const long long ring  = r4d_geti_or(a, "ring", 0);
     const long long rd    = r4d_geti_or(a, "rotary_dim", 0);
-    if ((n != 128 && n != 256) || ratio != kRatio || ring < ratio ||
+    if ((n != 128 && n != 256) || (ratio != 4 && ratio != 8) || ring < ratio ||
         rd < 0 || rd > n || (rd & 1) != 0)
         return R4D_NO(RAD_E_SHAPE);
 
@@ -384,8 +383,8 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
     const unsigned grid = (unsigned)((W + gpw - 1) / gpw);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && T <= 64;
 
-#define R4D_QBT_EMIT(N_, G_, WF_, CH_)                                                          \
-    R4D_EMIT(stream, (qsa_work_bkey_tail_kernel<N_, G_, WF_, CH_>), dim3(grid), dim3(N_), 0,    \
+#define R4D_QBT_EMIT(N_, G_, WF_, RAT_, CH_)                                                    \
+    R4D_EMIT(stream, (qsa_work_bkey_tail_kernel<N_, G_, WF_, RAT_, CH_>), dim3(grid), dim3(N_), 0, \
              (const uint16_t*)r4d_p(k), (const int32_t*)r4d_p(po), (const int32_t*)r4d_p(cu),   \
              (uint16_t*)r4d_wp(tl), (const int32_t*)r4d_p(sx), (const int32_t*)r4d_p(bt),       \
              r4d_p(wn), (const int32_t*)r4d_p(rp), (int32_t*)r4d_wp(pg), (int32_t*)r4d_wp(bp),  \
@@ -395,14 +394,16 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
              (int)tl->stride[2], (int)sxp, (int)btp, (int)bstep,                                \
              rp ? (int)rp->shape[1] : 0, (long)cache_pitch, (int)pages,                         \
              (const int32_t*)r4d_p(na), (const int32_t*)r4d_p(tp))
-#define R4D_QBT_CH(N_, G_, WF_)                                                                 \
-    (chain ? R4D_QBT_EMIT(N_, G_, WF_, r4dchain) : R4D_QBT_EMIT(N_, G_, WF_, R4dUnchained))
-#define R4D_QBT_WF(N_, G_) (wf32 ? R4D_QBT_CH(N_, G_, true) : R4D_QBT_CH(N_, G_, false))
-#define R4D_QBT_N(N_)      (wide ? R4D_QBT_WF(N_, kWideGroups) : R4D_QBT_WF(N_, 1))
+#define R4D_QBT_CH(N_, G_, WF_, RAT_)                                                           \
+    (chain ? R4D_QBT_EMIT(N_, G_, WF_, RAT_, r4dchain) : R4D_QBT_EMIT(N_, G_, WF_, RAT_, R4dUnchained))
+#define R4D_QBT_RAT(N_, G_, WF_) (ratio == 8 ? R4D_QBT_CH(N_, G_, WF_, 8) : R4D_QBT_CH(N_, G_, WF_, 4))
+#define R4D_QBT_WF(N_, G_)       (wf32 ? R4D_QBT_RAT(N_, G_, true) : R4D_QBT_RAT(N_, G_, false))
+#define R4D_QBT_N(N_)            (wide ? R4D_QBT_WF(N_, kWideGroups) : R4D_QBT_WF(N_, 1))
 
     return n == 128 ? R4D_QBT_N(128) : R4D_QBT_N(256);
 #undef R4D_QBT_N
 #undef R4D_QBT_WF
+#undef R4D_QBT_RAT
 #undef R4D_QBT_CH
 #undef R4D_QBT_EMIT
 }

@@ -330,7 +330,7 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                              !std::strcmp(g.rope_mode, "mrope") ||
                              !std::strcmp(g.rope_mode, "imrope");
     if (!std::strcmp(g.dtype, "bf16") && (c.head_dim == 128 || c.head_dim == 256) &&
-        c.ratio == 4 && c.rot >= 0 && c.rot <= c.head_dim && (c.rot & 1) == 0 &&
+        (c.ratio == 4 || c.ratio == 8) && c.rot >= 0 && c.rot <= c.head_dim && (c.rot & 1) == 0 &&
         wpt_mode_ok && rad_op_declared(b, "qsa_work_bkey_tail")) {
         const RadParam ps[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", c.head_dim),
                                 RAD_INT("ratio", c.ratio), RAD_INT("ring", c.ring),
@@ -413,7 +413,7 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     op_select_tree    = 0;
     op_tp_local_tree  = 0;
     op_tp_merge_tree  = 0;
-    if (w.tree_bk && w.tree_kv && w.score && c.kv_attn && c.ratio == 4 &&
+    if (w.tree_bk && w.tree_kv && w.score && c.kv_attn && (c.ratio == 4 || c.ratio == 8) &&
         c.attn_head_dim > 0 && c.attn_n_head_kv > 0 && !g.rope_mc &&
         g.yarn.factor == 0.0f && rad_op_declared(b, "qsa_tree_prep")) {
         const int64_t thi = g.max_tok < 64 ? g.max_tok : 64;

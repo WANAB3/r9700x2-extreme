@@ -840,7 +840,7 @@ __device__ __forceinline__ float qtp_block_sum(float v, float* lds) {
     return s;
 }
 
-template <bool WF32, class CH>
+template <bool WF32, int RATIO, class CH>
 __global__ __launch_bounds__(128) void qsa_tree_prep_kernel(
     const uint16_t* __restrict__ k,
     const int32_t* __restrict__ pos,
@@ -900,8 +900,8 @@ __global__ __launch_bounds__(128) void qsa_tree_prep_kernel(
         __syncthreads();
 
         const int32_t* atbt_s = atbt + (size_t)s * atbt_ld;
-        const int b_base = (p0 + 1) / 4;
-        const int b_last = pm / 4;
+        const int b_base = (p0 + 1) / RATIO;
+        const int b_last = pm / RATIO;
         int n_blk = b_last - b_base + 1;
         if (n_blk < 0) n_blk = 0;
         if (n_blk > kTreeMaxKvPages) n_blk = kTreeMaxKvPages;
@@ -911,8 +911,8 @@ __global__ __launch_bounds__(128) void qsa_tree_prep_kernel(
         for (int jb = 0; jb < n_blk; ++jb) {
             const int b = b_base + jb;
             const int dst_pg = m * kTreeMaxKvPages + jb;
-            for (int r = 0; r < 4; ++r) {
-                const int q_pos = b * 4 + r;
+            for (int r = 0; r < RATIO; ++r) {
+                const int q_pos = b * RATIO + r;
                 int src_pg = -1, src_off = 0;
                 if (q_pos < p0) {
                     src_pg  = (b >= 0 && b < nb_at) ? atbt_s[b] : -1;
@@ -920,7 +920,7 @@ __global__ __launch_bounds__(128) void qsa_tree_prep_kernel(
                 } else if (q_pos <= pm) {
                     const int anc = s_anc[q_pos - p0];
                     const int sl  = slot_map[anc];
-                    if (sl >= 0) { src_pg = sl / 4; src_off = sl % 4; }
+                    if (sl >= 0) { src_pg = sl / RATIO; src_off = sl % RATIO; }
                 }
                 for (int kh = 0; kh < kv_heads; ++kh) {
                     int4* dst4 = (int4*)(tree_kv + (size_t)dst_pg * kv_blk_stride +
@@ -937,7 +937,7 @@ __global__ __launch_bounds__(128) void qsa_tree_prep_kernel(
             }
         }
 
-        int n_anc_full = (pm + 1) / 4 - b_base;
+        int n_anc_full = (pm + 1) / RATIO - b_base;
         if (n_anc_full < 0) n_anc_full = 0;
         if (n_anc_full > kTreeMaxFullBk) n_anc_full = kTreeMaxFullBk;
         if (n_anc_full > 0) {
@@ -957,10 +957,10 @@ __global__ __launch_bounds__(128) void qsa_tree_prep_kernel(
             }
 
             for (int jb = 0; jb < n_anc_full; ++jb) {
-                const int first = (b_base + jb) * 4;
+                const int first = (b_base + jb) * RATIO;
                 float sum = 0.0f;
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
+                for (int r = 0; r < RATIO; ++r) {
                     const int q_pos = first + r;
                     const uint16_t* src_p = nullptr;
                     if (q_pos >= p0) {
@@ -970,7 +970,7 @@ __global__ __launch_bounds__(128) void qsa_tree_prep_kernel(
                     }
                     sum += src_p ? bf16_to_f32(src_p[c]) : 0.0f;
                 }
-                const float mean    = bf16_to_f32(f32_to_bf16(sum * 0.25f));
+                const float mean    = bf16_to_f32(f32_to_bf16(sum * (1.0f / (float)RATIO)));
                 const float ss      = qtp_block_sum<4>(mean * mean, rds);
                 const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
                 const float normed  = mean * inv_rms * gain;
@@ -1192,7 +1192,7 @@ extern "C" int r4d_rad_qsa_tree_prep(const RadArgs* a, RadStream stream) {
     const int rd       = (int)r4d_geti_or(a, "rotary_dim", 64);
     const int head_dim = (int)r4d_geti_or(a, "head_dim", 128);
     const int kv_heads = (int)r4d_geti_or(a, "n_head_kv", (int)(kv->rank == 4 ? kv->shape[1] : 0));
-    if (n != 128 || ratio != 4 || ring < 4 || rd < 0 || rd > 128 || (rd & 1) != 0 ||
+    if (n != 128 || (ratio != 4 && ratio != 8) || ring < ratio || rd < 0 || rd > 128 || (rd & 1) != 0 ||
         head_dim <= 0 || (head_dim % 8) != 0 || kv_heads <= 0)
         return R4D_NO(RAD_E_SHAPE);
     const int M = (int)k->shape[0];
@@ -1206,10 +1206,10 @@ extern "C" int r4d_rad_qsa_tree_prep(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_DTYPE);
     if (st->rank != 4 || st->shape[1] != 1 || st->shape[2] < ring || st->shape[3] != n)
         return R4D_NO(RAD_E_SHAPE);
-    if (kv->rank != 4 || kv->shape[1] != kv_heads || kv->shape[2] != 4 || kv->shape[3] != 2 * head_dim)
+    if (kv->rank != 4 || kv->shape[1] != kv_heads || kv->shape[2] != ratio || kv->shape[3] != 2 * head_dim)
         return R4D_NO(RAD_E_SHAPE);
     if (tkv->rank != 4 || tkv->shape[0] < (long long)M * kTreeMaxKvPages ||
-        tkv->shape[1] != kv_heads || tkv->shape[2] != 4 || tkv->shape[3] != 2 * head_dim)
+        tkv->shape[1] != kv_heads || tkv->shape[2] != ratio || tkv->shape[3] != 2 * head_dim)
         return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(tbk) < (long long)M * kTreeMaxFullBk * n) return R4D_NO(RAD_E_SHAPE);
     if (tkv->stride[0] != kv->stride[0] || tkv->stride[1] != kv->stride[1])
@@ -1260,8 +1260,8 @@ extern "C" int r4d_rad_qsa_tree_prep(const RadArgs* a, RadStream stream) {
     const int b_off    = (tp_world == 2 && tp_rank == 1) ? sc_cols : 0;
     const bool wf32    = (wn->dtype == RAD_F32);
     const bool ch      = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
-#define EMIT_TP(WF_, CH_) \
-    R4D_EMIT(stream, (qsa_tree_prep_kernel<WF_, CH_>), dim3((unsigned)M), dim3(128), 0, \
+#define EMIT_TP(WF_, RAT_, CH_) \
+    R4D_EMIT(stream, (qsa_tree_prep_kernel<WF_, RAT_, CH_>), dim3((unsigned)M), dim3(128), 0, \
              (const uint16_t*)r4d_p(k), (const int32_t*)r4d_p(pos), (const int32_t*)r4d_p(tp), \
              (const uint16_t*)r4d_p(st), (const int32_t*)r4d_p(sx), r4d_p(wn), \
              (const uint16_t*)r4d_p(kv), (const int32_t*)r4d_p(abt), (const int32_t*)r4d_p(sm), \
@@ -1271,8 +1271,11 @@ extern "C" int r4d_rad_qsa_tree_prep(const RadArgs* a, RadStream stream) {
              (long)kv->stride[0], (long)kv->stride[1], (int)kv->shape[0], \
              (int)(tbk_ld ? tbk_ld : n), (int)q_ld, (int)sc_ld, sc_cols, b_off, \
              cu_p, nseq, sidx_ld, abt_ld)
-    const int rc = wf32 ? (ch ? EMIT_TP(true, r4dchain) : EMIT_TP(true, R4dUnchained))
-                        : (ch ? EMIT_TP(false, r4dchain) : EMIT_TP(false, R4dUnchained));
+#define EMIT_TP_R(WF_, RAT_) (ch ? EMIT_TP(WF_, RAT_, r4dchain) : EMIT_TP(WF_, RAT_, R4dUnchained))
+#define EMIT_TP_W(WF_)       (ratio == 8 ? EMIT_TP_R(WF_, 8) : EMIT_TP_R(WF_, 4))
+    const int rc = wf32 ? EMIT_TP_W(true) : EMIT_TP_W(false);
+#undef EMIT_TP_W
+#undef EMIT_TP_R
 #undef EMIT_TP
     return rc;
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Launch Meta Muse Glimmer 1.5 30B
-#   Flagship: Hybrid Supreme Uncensored (5dom_rho1_a20_1p) + IQ4R-V4-MCKP (4.65 bpw) + QSA + DFlash-2 (1M BF16 KV in VRAM)
+#   Flagship: Hybrid Supreme Uncensored (5dom_rho1_a20_1p) + IQ5R-V4-MCKP (5.45 bpw) + 100% Scratch QSA-R8 v2 (ratio=8) + DFlash-2 (1M BF16 KV in VRAM)
 #   Also supports: Hybrid Supreme BF16x12 Lossless + QSA, Stock BF16x12 / IQ8R-V4-Plus / IQ6R/IQ5R/IQ4R-V4-MCKP, and IQ4R-V4 / IQ8R-V4
 # on 2x AMD Radeon AI PRO R9700 (TP=2, 100% VRAM-resident, BF16 KV cache, Dual-Engine P2P SDMA)
 set -euo pipefail
@@ -23,9 +23,11 @@ for PYVER in python3.12 python3.14; do
   fi
 done
 
-QUANT="${MUSE_QUANT:-hybrid-iq4r-qsa}"
+QUANT="${MUSE_QUANT:-hybrid-iq5r-qsa-r8}"
 case "${1:-}" in
-  --hybrid-iq4r-qsa|hybrid-iq4r-qsa|--hybrid|hybrid|--qsa|qsa) QUANT="hybrid-iq4r-qsa"; shift ;;
+  --hybrid-iq5r-qsa-r8|hybrid-iq5r-qsa-r8|--iq5r-qsa-r8|iq5r-qsa-r8|--qsa-r8|qsa-r8|--hybrid|hybrid) QUANT="hybrid-iq5r-qsa-r8"; shift ;;
+  --hybrid-iq4r-qsa-r8|hybrid-iq4r-qsa-r8|--iq4r-qsa-r8|iq4r-qsa-r8|--qsa-r8-fast|qsa-r8-fast) QUANT="hybrid-iq4r-qsa-r8"; shift ;;
+  --hybrid-iq4r-qsa|hybrid-iq4r-qsa|--qsa|qsa|--qsa-r4|qsa-r4) QUANT="hybrid-iq4r-qsa"; shift ;;
   --hybrid-bf16x12-qsa|hybrid-bf16x12-qsa|--hybrid-lossless|hybrid-lossless) QUANT="hybrid-bf16x12-qsa"; shift ;;
   --bf16x12|bf16x12|lossless|--lossless) QUANT="bf16x12"; shift ;;
   --iq8r-plus|iq8r-plus|--iq8r-v4-plus|iq8r-v4-plus) QUANT="iq8r-v4-plus"; shift ;;
@@ -44,6 +46,20 @@ DEFAULT_MAX_LEN="262144"
 DEFAULT_MAX_SEQS="2"
 
 case "$QUANT" in
+  hybrid-iq5r-qsa-r8)
+    DEFAULT_MODEL="/mnt/hdd20t/models/muse15-quant/rad/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad"
+    BASE_CFG="$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq5r-v4-mckp-qsa-r8.yaml"
+    PLACEHOLDER="/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad"
+    DEFAULT_MAX_LEN="1048576"
+    DEFAULT_MAX_SEQS="16"
+    ;;
+  hybrid-iq4r-qsa-r8)
+    DEFAULT_MODEL="/mnt/hdd20t/models/muse15-quant/rad/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-r8v2-df2.rad"
+    BASE_CFG="$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa-r8.yaml"
+    PLACEHOLDER="/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-r8v2-df2.rad"
+    DEFAULT_MAX_LEN="1048576"
+    DEFAULT_MAX_SEQS="16"
+    ;;
   hybrid-iq4r-qsa)
     DEFAULT_MODEL="/mnt/hdd20t/models/muse15-quant/rad/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-df2.rad"
     BASE_CFG="$DIR/configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-qsa.yaml"

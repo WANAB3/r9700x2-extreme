@@ -269,9 +269,9 @@ static int g8_usel_emit(const R4DArgs* a, RadStream stream) {
 }
 #endif
 
-#if G8_BLOCK_SIZE == 4 && ((R4D_ATTN_H256 && R4D_ATTN_GQA == 12) || (R4D_ATTN_H128 && R4D_ATTN_GQA == 16))
+#if (G8_BLOCK_SIZE == 4 || G8_BLOCK_SIZE == 8) && ((R4D_ATTN_H256 && R4D_ATTN_GQA == 12) || (R4D_ATTN_H128 && R4D_ATTN_GQA == 16))
 /* High-occupancy, 100% bit-identical fused-GHQ sparse prefill kernel for QSA (q_len=1, splits=1,
- * head_dim=128/256, gqa=16/12, bs=4, bf16 KV, GQ=3 rotated int8).
+ * head_dim=128/256, gqa=16/12, bs=4/8, bf16 KV, GQ=3 rotated int8).
  * - Packs W consecutive query rows as W independent waves in one WG (L0/L1 KV sharing across
  *   adjacent queries with 53-73% page overlap; zero key reordering -> 0 ULP diff).
  * - Stages V in 32-dim chunks overlapped with PV WMMAs, eliminating cross-wave s_barrier.
@@ -280,7 +280,9 @@ template <int HEAD_DIM, int W, int GQA, int BS, int KPF>
 __device__ __forceinline__
 void r4d_attn_sparse_prefill_ghq_body(const R4DArgs& a, const R4DGateQuant& gq) {
     static_assert(HEAD_DIM == 128 || HEAD_DIM == 256, "HEAD_DIM 128 or 256");
-    constexpr int TILE = 16, NKS = HEAD_DIM / 16, ROWB = 2 * HEAD_DIM, NB = 4, VSTR = 24;
+    static_assert(BS == 4 || BS == 8, "BS 4 or 8");
+    constexpr int TILE = 16, NKS = HEAD_DIM / 16, ROWB = 2 * HEAD_DIM, NB = TILE / BS, VSTR = 24;
+    constexpr int BS_SHIFT = (BS == 8) ? 3 : 2, BS_MASK = BS - 1;
     constexpr int N_VCH = HEAD_DIM / 32;
     constexpr int W_EPI = (W >= 2) ? 2 : 1;
     typedef DT16<1> D;
@@ -355,9 +357,9 @@ void r4d_attn_sparse_prefill_ghq_body(const R4DArgs& a, const R4DGateQuant& gq) 
             #pragma unroll
             for (int kg = 0; kg < 2; ++kg) {
                 const int kk = min(k0 + kg * 8 + vj, ctx - 1);
-                const int kb = blks[(kk - k0) >> 2];
+                const int kb = blks[(kk - k0) >> BS_SHIFT];
                 const size_t ho = (size_t)kvc * a.kv_head_stride
-                                + (size_t)(kk & 3) * ROWB + HEAD_DIM + d0;
+                                + (size_t)(kk & BS_MASK) * ROWB + HEAD_DIM + d0;
                 out[kg] = __builtin_bit_cast(
                     uint4, load_tr_b128(r4d_kv_base<uint16_t>(a, kb) + ho));
             }
@@ -372,10 +374,10 @@ void r4d_attn_sparse_prefill_ghq_body(const R4DArgs& a, const R4DGateQuant& gq) 
             if (ti + 1 < ntl) load_bt((ti + 1) * NB, blkn);
 
             const int kk_k = min(k0 + c, ctx - 1);
-            const int kb_k = blk[(kk_k - k0) >> 2];
+            const int kb_k = blk[(kk_k - k0) >> BS_SHIFT];
             const uint16_t* grow = r4d_kv_base<uint16_t>(a, kb_k)
                                  + (size_t)kvc * a.kv_head_stride
-                                 + (size_t)(kk_k & 3) * ROWB;
+                                 + (size_t)(kk_k & BS_MASK) * ROWB;
 
             v8f s = (v8f){0,0,0,0,0,0,0,0};
             if constexpr (KPF == 16) {
@@ -650,7 +652,7 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
      * the rows without a gate chain wherever they are asked to. */
     const bool chain = a->chain && (!gq || (G8_GQA != 12 && G8_GQA != 16) || r4d_chain_rows_ok(r4d_q_total(*a)));
 
-#if G8_BLOCK_SIZE == 4 && ((R4D_ATTN_H256 && R4D_ATTN_GQA == 12) || (R4D_ATTN_H128 && R4D_ATTN_GQA == 16))
+#if (G8_BLOCK_SIZE == 4 || G8_BLOCK_SIZE == 8) && ((R4D_ATTN_H256 && R4D_ATTN_GQA == 12) || (R4D_ATTN_H128 && R4D_ATTN_GQA == 16))
     if constexpr ((HEAD_DIM == 256 || HEAD_DIM == 128) && KVP == 1 && XOPT == 0) {
         static const int qsa_fast = [] {
             const char* e = std::getenv("RADIANCE_QSA_FAST");

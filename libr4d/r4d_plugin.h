@@ -387,6 +387,18 @@ int     r4d_rad_attn_decode_ghq_h128_gqa16_bs4_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_tree_decode_h128_gqa16_bs4_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_tree_decode_ghq_h128_gqa16_bs4_bf16(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_bs4_scratch(const RadArgs*);
+/* Sixteen queries per KV head at head_dim 128, paged block 8: Muse Glimmer 1.5 ratio=8 QSA layers
+ * (r4d_attn_paged_h128_gqa16_bs8.hip). */
+int     r4d_rad_attn_prefill_h128_gqa16_bs8_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa16_bs8_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_ghq_h128_gqa16_bs8_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa16_bs8_i8 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16_bs8_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16_bs8_bf16 (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h128_gqa16_bs8_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_h128_gqa16_bs8_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_ghq_h128_gqa16_bs8_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16_bs8_scratch(const RadArgs*);
 /* Twelve queries per KV head, head_dim 256 only: Qwen3.8-Flash-Next's QSA layers. Same body,
  * another instantiation (r4d_attn_paged_h256_gqa12.hip). */
 int     r4d_rad_attn_prefill_h256_gqa12_bf16(const RadArgs*, RadStream);

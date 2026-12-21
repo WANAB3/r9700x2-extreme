@@ -338,9 +338,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.qsacfg.attn_n_head_kv = g.n_head_kv;
         const char* qh_env = std::getenv("RADIANCE_QSA_HIER");
         if (qh_env && std::strcmp(qh_env, "exact") == 0)
-            m.qsacfg.hier_mode = (qsa_hdim == 128 && qsa_heads == 4 && qsa_ratio == 4) ? 1 : 0;
+            m.qsacfg.hier_mode = (qsa_hdim == 128 && qsa_heads == 4 && (qsa_ratio == 4 || qsa_ratio == 8)) ? 1 : 0;
         else if (qh_env && std::strcmp(qh_env, "topn") == 0)
-            m.qsacfg.hier_mode = (qsa_hdim == 128 && qsa_heads == 4 && qsa_ratio == 4) ? 2 : 0;
+            m.qsacfg.hier_mode = (qsa_hdim == 128 && qsa_heads == 4 && (qsa_ratio == 4 || qsa_ratio == 8)) ? 2 : 0;
         else
             m.qsacfg.hier_mode = 0;
         const char* nsup_env = std::getenv("RADIANCE_MUSE_QSA_NSUP");
@@ -461,7 +461,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const int64_t max_sb = (m.qsacfg.max_blocks + m.qsacfg.hier_group - 1) / m.qsacfg.hier_group;
             m.qsaw.l2_ub = decl_b(b, nm.f("qsa_l2_ub"), RAD_F32, {m.qsacfg.l2_rows, max_sb});
         }
-        if (ctx->draft_tree != 0 && ctx->max_spec > 0 && rt == 4) {
+        if (ctx->draft_tree != 0 && ctx->max_spec > 0 && (rt == 4 || rt == 8)) {
             const int64_t thi = g.max_tok < 64 ? g.max_tok : 64;
             m.qsaw.tree_bk = decl_b(b, nm.f("qsa_tree_bk"), g.act_dtype, {thi * 17, hd});
             m.qsaw.tree_kv = decl_b(b, nm.f("qsa_tree_kv"), g.act_dtype,

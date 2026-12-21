@@ -2347,4 +2347,115 @@ TEST(museglimmer_qsa_declares_bs4_and_steps_dense_vs_sparse) {
     unsetenv("RADIANCE_MUSE_QSA");
 }
 
+
+TEST(museglimmer_qsa_declares_bs8_and_steps_dense_vs_sparse) {
+    MetaKV mk = muse_dflash2_meta();
+    RadModelMeta mm = *mk.meta();
+    mm.n_embd = 512;
+    mm.n_head = 32;
+    mm.n_head_kv = 2;
+    mm.head_dim = 128;
+    mm.n_ff = 1024;
+    mk = MetaKV(mm);
+    set_layer_sched(mk);
+    mk.set("draft.hidden_size", "512")
+      .set("draft.num_attention_heads", "8")
+      .set("draft.num_key_value_heads", "4");
+    for (const char* pre : { "", "text_config." }) {
+        mk.set((std::string(pre) + "indexer_n_heads").c_str(), "4")
+          .set((std::string(pre) + "indexer_kv_heads").c_str(), "1")
+          .set((std::string(pre) + "indexer_head_dim").c_str(), "128")
+          .set((std::string(pre) + "indexer_compress_ratio").c_str(), "8")
+          .set((std::string(pre) + "indexer_budget").c_str(), "32")
+          .set((std::string(pre) + "indexer_rotary_dim").c_str(), "64")
+          .set((std::string(pre) + "indexer_rope_theta").c_str(), "10000000.0");
+    }
+
+    RadArchProbe pr{};
+    REQUIRE_EQ(museglimmer_ct::probe(mk.meta(), &pr), RAD_OK);
+    CHECK_EQ(pr.tree_pays, 1);
+
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+    RadEncoding mad4 = muse_iqr_v4_enc(RAD_U4, 256);
+
+    RadBuilder b;
+    b.encs = muse_dflash2_iqr_encs(false);
+    const char* projs[7] = { "attn_q", "attn_gate", "attn_k", "attn_v", "attn_output",
+                             "ffn_gate_up", "ffn_down" };
+    for (int l = 0; l < 8; ++l) {
+        for (const char* prj : projs) {
+            const bool use_i8 = std::strcmp(prj, "attn_k") == 0 || std::strcmp(prj, "attn_v") == 0;
+            b.encs.emplace_back("blk." + std::to_string(l) + "." + prj + ".weight",
+                                use_i8 ? i8h : mad4);
+        }
+    }
+
+    RadBuildCtx ctx = spec_ctx(0, 2, 3);
+    ctx.draft_tree = 1;
+    ctx.max_tok = 256;
+    ctx.max_ctx = 256;
+    REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+    CHECK(m.qsa_on);
+    CHECK_EQ(m.qsacfg.ratio, 8);
+    CHECK_EQ(m.qsacfg.topk, 4);        /* budget(32) / ratio(8) */
+    CHECK_EQ(m.qsa_exact_to, 39);      /* budget(32) + ratio(8) - 1 */
+
+    for (int l = 0; l < 8; ++l) {
+        const auto& lay = m.layers[(size_t)l];
+        const bool full = (l == 3 || l == 7);
+        CHECK_EQ(lay.qsa.on(), full);
+        const RecOp& ao = b.ops[(size_t)(lay.op_attn - 1)];
+        CHECK_EQ(pint(&ao, "block_size"), full ? 8 : 16);
+        if (full) {
+            CHECK(lay.op_attn_qsa_tghq != 0);
+            CHECK(lay.qsa.op_tree_prep != 0);
+            CHECK(lay.qsa.op_wpt != 0);
+            CHECK(lay.qsa.tp_split_on());
+            CHECK(lay.qsa.op_tp_local != 0);
+            CHECK(lay.qsa.op_tp_local_tree != 0);
+            CHECK(lay.qsa.op_tp_ag != 0);
+            CHECK(lay.qsa.op_tp_merge != 0);
+            CHECK(lay.qsa.op_tp_merge_tree != 0);
+        }
+    }
+
+    /* 1) Below exactness bound (prefill 8 tok, ctx 0 <= 39): dense path, no qsa_score/select. */
+    auto pf_short = kit(b, {}, { 8 });
+    pf_short->b.max_ctx_len = 0;
+    auto vs = step_checked(b, pf_short.get(), 0, 2);
+    const auto iss = issued_ops(b, *vs[0]);
+    CHECK_EQ(count_issued(iss, "qsa_score"), 0);
+    CHECK_EQ(count_issued(iss, "qsa_select_local"), 0);
+
+    /* 2) Above exactness bound (prefill 8 tok, ctx 64 > 39): sparse TP=2 half-range path. */
+    auto pf_long = kit(b, {}, { 8 });
+    pf_long->b.max_ctx_len = 64;
+    auto vl = step_checked(b, pf_long.get(), 0, 2);
+    const auto isl = issued_ops(b, *vl[0]);
+    CHECK_EQ(count_issued(isl, "qsa_score"), 2);
+    CHECK_EQ(count_issued(isl, "qsa_select_local"), 2);
+    CHECK_EQ(count_issued(isl, "qsa_select_merge"), 2);
+
+    /* 3) Multi-sequence S=2, T=80 (> PR=64) above exactness bound. */
+    auto pf_multi = kit(b, {}, { 40, 40 });
+    pf_multi->b.max_ctx_len = 64;
+    auto vm = step_checked(b, pf_multi.get(), 0, 2);
+    const auto ism = issued_ops(b, *vm[0]);
+    CHECK_EQ(count_issued(ism, "qsa_win_cu"), 4);
+    CHECK_EQ(count_issued(ism, "qsa_score"), 4);
+    CHECK_EQ(count_issued(ism, "qsa_select_local"), 4);
+    CHECK_EQ(count_issued(ism, "qsa_select_merge"), 2);
+
+    /* 4) Above exactness bound decode (1 tok, ctx 64 > 39). */
+    auto dec_long = kit(b, { 1 }, {});
+    dec_long->b.max_ctx_len = 64;
+    auto vd = step_checked(b, dec_long.get(), 0, 2);
+    const auto isd = issued_ops(b, *vd[0]);
+    CHECK_EQ(count_issued(isd, "qsa_score"), 2);
+    CHECK_EQ(count_issued(isd, "qsa_select_local"), 2);
+    CHECK_EQ(count_issued(isd, "qsa_select_merge"), 2);
+}
+
 RAD_TEST_MAIN()
