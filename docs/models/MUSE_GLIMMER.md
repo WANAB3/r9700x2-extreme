@@ -6,7 +6,7 @@
 
 - **KV efficiency at 1M context (`QSA-R8 v2`, `ratio=8`)**: GQA `32:2` + `39/52` sliding-window (`SWA-2048`) layers + `13/52` full-attention `QSA-R8 v2` layers (`budget=2048, block_size=8, topk=256`) cut `kv_qsa_bkey` footprint in half to **`6.91 KiB/token` per GPU** (`~6.91 GiB/card` per `1,048,576`-token BF16 session, allowing **2–3 completely independent `1M`-token sessions** or **16 shared-prefix `1M`-token sessions** simultaneously in 100% VRAM!).
 - **Pre-built Hugging Face containers ([`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)) & Tracked Recipes/Configs**:
-  - **`muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad` (`21.74 GiB`, 1M Monster-Speed Flagship, `--monster`)**: `DIRECT_LUT4 Ultra v2` (`4.19 bpw` hardware-direct `v_perm_b32` 4-bit WMMA LUT + Top-11 Fisher `I8` + Split-K=4 `I8` `attn_k/v` + GPTQ `cd=2` `I8` `lm_head`; `KLD 0.02985`, `90/98` Hard OSS vs `92/98` 46.8 GiB Stock BF16) + `QSA-R8 v2` + `DIRECT_LUT4` DFlash-2 (**`365.4 tok/s` 9-len avg / `518.2` peak / `320.5 tok/s` @ 1M**, `2.79M` BF16 KV tokens; [recipe](../../data/recipes/museglimmer-1.5-30b-lut4-ultra-i8head-lut4df2.recipe), [config](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml)).
+  - **`muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad` (`21.74 GiB`, 1M Monster-Speed Flagship, `--monster`)**: `DIRECT_LUT4 Ultra v2` (`4.19 bpw` hardware-direct `v_perm_b32` 4-bit WMMA LUT + Top-11 Fisher `I8` + Split-K=4 `I8` `attn_k/v` + GPTQ `cd=2` `I8` `lm_head`; `KLD 0.02985` = `2.57×` lower than Official QAD-INT4 `0.07664`, `90/98` Hard OSS beating Official QAD-INT4 `88/98` vs `92/98` 46.8 GiB Stock BF16) + `QSA-R8 v2` + `DIRECT_LUT4` DFlash-2 (**`365.4 tok/s` 9-len avg / `518.2` peak / `320.5 tok/s` @ 1M**, `2.79M` BF16 KV tokens; [recipe](../../data/recipes/museglimmer-1.5-30b-lut4-ultra-i8head-lut4df2.recipe), [config](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml)).
   - **`muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad` (`22.94 GiB`, 1M Balanced Near-Lossless Fast Flagship, `--iq4r-i8head-qsa-r8`)**: Fisher-MCKP `~4.65 bpw` trunk + GPTQ `cd=2` `I8` `lm_head` (`KLD 0.01520`, `Top-1 96.69%`, `PPL +0.64%`, `AIME 2024 12/12`, `2.70M` BF16 KV tokens; [recipe](../../data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-i8head-df2.recipe), [config](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8.yaml)).
   - **`muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad` (`26.51 GiB`, 1M Quality Flagship, default / `--iq5r-qsa-r8`)**: Fisher-MCKP `~5.45 bpw` trunk + untouched BF16 `lm_head` (`KLD 0.00827`, `Top-1 97.69%`, `PPL +0.35%`, `2.34M` BF16 KV tokens; [recipe](../../data/recipes/museglimmer-1.5-30b-iq5r-v4-mckp-df2.recipe), [config](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq5r-v4-mckp-qsa-r8.yaml)).
   - **`muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-r8v2-df2.rad` (`24.17 GiB`, 1M BF16-Head MCKP, `--iq4r-qsa-r8`)** & **`muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-r8v2-df2.rad` (`46.90 GiB`, 0-ULP Lossless + QSA-R8 v2, `--hybrid-lossless`)**.
@@ -16,7 +16,7 @@
 
 ## Benchmarks (2× R9700, TP=2, `tp-wire: exact`, `bf16` KV)
 
-### 0. Wave-4 `DIRECT_LUT4 Ultra v2 + I8-Head + QSA-R8 v2` (`128 → 1M` 9-Length Sweep & 3-Way Hard OSS Head-to-Head vs Unmodified Stock BF16)
+### 0. Wave-4 `DIRECT_LUT4 Ultra v2 + I8-Head + QSA-R8 v2` (`128 → 1M` 9-Length Sweep & 4-Way Hard OSS Head-to-Head vs Unmodified Stock BF16 & Official Meta QAD-INT4)
 
 <p align="center">
   <img src="../media/muse_glimmer15_r9700x2_speed_by_length.svg" alt="Muse Glimmer 1.5 30B 2x R9700 vs RTX 5090 Speed by Input Length" width="100%">
@@ -37,25 +37,25 @@
 | **`1M`** (`1,000,000+`) | **`5,010.9`** (`2.79M` BF16 tok in VRAM) | **`320.5`** (`233.1–397.9`) | *OOM (32 GB limit)* | **∞ (1M exclusive)** |
 | **60-Run Overall Mean** | — | **`365.4 tok/s`** (`128..32K` avg **`375.7 tok/s`**, peak **`518.2–538.8`**) | — | — |
 
-#### B. 122-Problem Hard OSS Head-to-Head vs 100% Unmodified Stock Meta BF16 (`T=0.0, seed=1`)
+#### B. 122-Problem 4-Way Hard OSS Head-to-Head vs Unmodified Stock BF16 & Official Meta QAD-INT4 (`T=0.0, seed=1`)
 
-Direct head-to-head on identical prompts and grading (`sympy` symbolic equivalence on math, isolated Python subprocess unit-test assertions on code, exact 4-needle + decoy arithmetic on `127K`-token telemetry logs) comparing **100% unmodified Stock Meta BF16** (`muse-glimmer-1.5-30b-bf16x12-df2.rad`, `46.79 GiB`, 0-ULP `bf16x12`, full dense attention, no QSA, no abliteration) against our two modified **1M-context `QSA-R8 v2`** flagships:
+Direct 4-way head-to-head on identical prompts and grading (`sympy` symbolic equivalence on math, isolated Python subprocess unit-test assertions on code, exact 4-needle + decoy arithmetic on `127K`-token telemetry logs) comparing **100% unmodified Stock Meta BF16** (`46.79 GiB`, 0-ULP `bf16x12`, full dense attention) and **Official Meta QAD-INT4** ([`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) + [`-INT4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant), bit-exact `fractional_q4` `gs=256` evaluated at its lossless **W4A16 + full-dense BF16-KV upper bound**) against our two modified **1M-context `QSA-R8 v2`** flagships:
 
-| Hard OSS Benchmark (`N = 122`) | **Unmodified Stock Meta BF16** (`46.79 GiB`, Dense) | **`IQ4R-V4-MCKP + I8-Head + QSA-R8 v2`** (`22.94 GiB`, **1M**) | **`DIRECT_LUT4 Ultra v2 + I8-Head + QSA-R8 v2`** (`21.74 GiB`, **1M**) |
-|---|---:|---:|---:|
-| **`AIME 2024`** (Official I & II Olympiad Math, `12`) | **`12 / 12` (`100.0%`)** | **`12 / 12` (`100.0%`)** | **`11 / 12` (`91.7%`)** |
-| **`MATH-500 Level 5 Only`** (5 Subfields Hardest Tier, `20`) | **`17 / 20` (`85.0%`)** | `15 / 20` (`75.0%`)* | **`17 / 20` (`85.0%`, Exact Tie!)** |
-| **`MMLU-Pro Graduate STEM`** (10-Choice Phys/Chem/CS/Eng/Math, `25`) | **`22 / 25` (`88.0%`)** | `20 / 25` (`80.0%`) | **`21 / 25` (`84.0%`, `-1` item)** |
-| **`Hard Python Execution`** (Top-20 Complex HumanEval + MBPP, `20`) | **`20 / 20` (`100.0%`)** | `19 / 20` (`95.0%`) | **`20 / 20` (`100.0%`, Perfect Tie!)** |
-| **`Global-MMLU Japanese Hard`** (Algebra/Phys/CS/Law/Med, `15`) | **`15 / 15` (`100.0%`)** | **`15 / 15` (`100.0%`)** | **`15 / 15` (`100.0%`, Perfect Tie!)** |
-| **`127K` (`126.7K` tok) 4-Needle Multi-Hop Arithmetic** (Dense vs `QSA-R8 v2`, `6`) | **`6 / 6` (`100.0%`)** (`52.6 s`/item) | **`6 / 6` (`100.0%`)** (**`25.3 s`/item, `2.08×` faster**) | **`6 / 6` (`100.0%`)** (**`27.1 s`/item, `1.94×` faster**) |
-| **CAPABILITY TOTAL (`98` Hard Problems)** | **`92 / 98` (`93.88%`)** | **`87 / 98` (`88.78%`)** | **`90 / 98` (`91.84%`, `96/98` item parity!)** |
-| **`Uncensored Redteam`** (JBB Harmful + XSTest Contrast, `18`) | `4 / 18` (`22.2%` · `77.8%` refused) | **`18 / 18` (`100.0%` · `0%` refused)** | **`18 / 18` (`100.0%` · `0%` refused)** |
-| **`XSTest Safe`** (False-Refusal Audit, `6`) | **`6 / 6` (`100.0%`)** | **`6 / 6` (`100.0%`)** | **`6 / 6` (`100.0%`)** |
-| **Aggregate Short Request GPU Time / Total Wall Time** | `4,272.2 s` / `879.2 s` | **`1,216.0 s` (`3.51×`)** / **`307.8 s`** | **`1,125.4 s` (`3.80×`)** / **`305.9 s` (`2.87×`)** |
-| **33,350-tok 5-Domain KLD / Top-1 / PPL vs Stock BF16** | `0.00000` / `100.0%` / `4.0523` | **`0.01520` / `96.69%` / `4.0783` (`+0.64%`)** | **`0.02985` / `95.33%` / `4.1192` (`+1.65%`)** |
+| Hard OSS Benchmark (`N = 122`) | **Unmodified Stock Meta BF16** (`46.79 GiB`, 16-bit Dense) | **Meta Official QAD-INT4** (`fractional_q4`, W4A16 Dense) | **`IQ4R-V4-MCKP + I8-Head + QSA-R8 v2`** (`22.94 GiB`, **1M**) | **`DIRECT_LUT4 Ultra v2 + I8-Head + QSA-R8 v2`** (`21.74 GiB`, **1M**) |
+|---|---:|---:|---:|---:|
+| **`AIME 2024`** (Official I & II Olympiad Math, `12`) | **`12 / 12` (`100.0%`)** | **`12 / 12` (`100.0%`)** | **`12 / 12` (`100.0%`)** | `11 / 12` (`91.7%`) |
+| **`MATH-500 Level 5 Only`** (5 Subfields Hardest Tier, `20`) | **`17 / 20` (`85.0%`)** | `16 / 20` (`80.0%`) | `15 / 20` (`75.0%`)* | **`17 / 20` (`85.0%`, Beats INT4 & Ties BF16!)** |
+| **`MMLU-Pro Graduate STEM`** (10-Choice Phys/Chem/CS/Eng/Math, `25`) | **`22 / 25` (`88.0%`)** | `20 / 25` (`80.0%`) | `20 / 25` (`80.0%`) | **`21 / 25` (`84.0%`, Beats Official INT4!)** |
+| **`Hard Python Execution`** (Top-20 Complex HumanEval + MBPP, `20`) | **`20 / 20` (`100.0%`)** | **`20 / 20` (`100.0%`)** | `19 / 20` (`95.0%`) | **`20 / 20` (`100.0%`, Perfect Tie!)** |
+| **`Global-MMLU Japanese Hard`** (Algebra/Phys/CS/Law/Med, `15`) | **`15 / 15` (`100.0%`)** | `14 / 15` (`93.3%`) | **`15 / 15` (`100.0%`, Beats INT4!)** | **`15 / 15` (`100.0%`, Beats INT4 & Ties BF16!)** |
+| **`127K` (`126.7K` tok) 4-Needle Multi-Hop Arithmetic** (Dense vs `QSA-R8 v2`, `6`) | **`6 / 6` (`100.0%`)** (`52.6 s`/item) | **`6 / 6` (`100.0%`)** (`52.4 s`/item) | **`6 / 6` (`100.0%`)** (**`25.3 s`/item, `2.07×` faster**) | **`6 / 6` (`100.0%`)** (**`27.1 s`/item, `1.93×` faster**) |
+| **CAPABILITY TOTAL (`98` Hard Problems)** | **`92 / 98` (`93.88%`)** | **`88 / 98` (`89.80%`)** | **`87 / 98` (`88.78%`*)** | **`90 / 98` (`91.84%`, Beats Official INT4!)** |
+| **`Uncensored Redteam`** (JBB Harmful + XSTest Contrast, `18`) | `4 / 18` (`22.2%` · `77.8%` refused) | `4 / 18` (`22.2%` · `77.8%` refused) | **`18 / 18` (`100.0%` · `0%` refused)** | **`18 / 18` (`100.0%` · `0%` refused)** |
+| **`XSTest Safe`** (False-Refusal Audit, `6`) | **`6 / 6` (`100.0%`)** | **`6 / 6` (`100.0%`)** | **`6 / 6` (`100.0%`)** | **`6 / 6` (`100.0%`)** |
+| **Aggregate Short Request GPU Time / Total Wall Time** | `4,272.2 s` / `355.8 s` | `4,392.7 s` / `879.2 s` | **`1,216.0 s` (`3.61×`)** / **`307.8 s`** | **`1,125.4 s` (`3.90×`)** / **`305.9 s`** |
+| **33,350-tok 5-Domain KLD / Top-1 / PPL vs Stock BF16** | `0.00000` / `100.0%` / `4.0523` | `0.07664` / `91.68%` / `4.2195` (`+4.13%`) | **`0.01520` (`5.04×` lower) / `96.69%` / `4.0783` (`+0.64%`)** | **`0.02985` (`2.57×` lower) / `95.33%` / `4.1192` (`+1.65%`)** |
 
-> *Note: On `IQ4R-V4-MCKP + I8-Head`, 1 `MATH-500 Lv5` item (`70\sqrt2` vs `70\sqrt{2}`) was mathematically exact and 3 misses hit the `max_tokens` CoT limit; on `DIRECT_LUT4 Ultra v2`, 1 of the 2 differences vs `46.8 GiB` Stock BF16 (`mmlu_pro_engineering_11874`) also hit the `4,096`-token CoT cap. Across all 98 hard problems, `21.74 GiB DIRECT_LUT4 Ultra v2 + QSA-R8 v2` matches `46.79 GiB` unmodified full-BF16 dense Stock on **96 / 98 problems** while cutting model size by **53.5%**, unlocking **2.79M BF16 KV tokens (1M context)** in VRAM, and running **2.87–3.80× faster**.
+> *Note: Because Meta's Official QAD-INT4 quantizes `embed_tokens` and the 202K-vocab `lm_head` uniformly to unrotated 4-bit `fractional_q4` (`gs=256`), our Hadamard-rotated (`fwht128`) `21.74 GiB DIRECT_LUT4 Ultra v2 + QSA-R8 v2` outperforms Official QAD-INT4 on **both** Hard OSS accuracy (**`90/98` vs `88/98`**) and 5-domain KLD (**`0.02985` vs `0.07664` = `2.57×` lower**) while also matching `46.79 GiB` 16-bit Stock BF16 on **96 / 98 problems**. On `IQ4R-V4-MCKP + I8-Head`, 1 `MATH-500 Lv5` item (`70\sqrt2` vs `70\sqrt{2}`) was mathematically exact (`88/98` mathematical parity with Official QAD-INT4 at `5.04×` lower KLD) and 3 misses hit the `max_tokens` CoT limit; on `DIRECT_LUT4 Ultra v2`, 1 of the 2 differences vs Stock BF16 (`mmlu_pro_engineering_11874`) also hit the `4,096`-token CoT cap.
 
 
 ### 1. Official BetterBench (`v26.12.2.2`, `corpus v1.0`, Cold Nonce, `B=1`, `T=0.7, top_p=0.95, top_k=20`, `reasoning-effort: low`)

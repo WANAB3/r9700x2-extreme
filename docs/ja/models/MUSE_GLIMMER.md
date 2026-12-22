@@ -6,7 +6,7 @@
 
 - **1M コンテキスト時の KV 効率（`QSA-R8 v2`, `ratio=8`）**: GQA `32:2` ＋ `39/52` スライディングウィンドウ（`SWA-2048`）層 ＋ `13/52` Full-Attention `QSA-R8 v2` 層（`budget=2048, block_size=8, topk=256`）により、`kv_qsa_bkey` 容量を半減し 1 GPU あたりわずか **`6.91 KiB/token`**（`1M` セッション 1 本あたり約 `6.91 GiB/枚`＝**完全非共有の独立 `1M` セッション `2〜3 本`同時** または **共有 Prefix `1M` セッション `16 本`同時** 100% VRAM 実行が可能！）。
 - **ビルド済み Hugging Face 配布コンテナ（[`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)）＆ 同梱レシピ／設定ファイル**：
-  - **`muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad`（`21.74 GiB`・1M 最高速フラッグシップ、`--monster`）**: `DIRECT_LUT4 Ultra v2`（`4.19 bpw` ハードウェア直接 `v_perm_b32` 4-bit WMMA LUT ＋ Top-11 Fisher `I8` ＋ Split-K=4 `I8` `attn_k/v` ＋ GPTQ `cd=2` `I8` `lm_head`；`KLD 0.02985`、難問 OSS 98 問で `46.8 GiB` Stock BF16 `92/98` に対し `90/98`）＋ `QSA-R8 v2` ＋ `DIRECT_LUT4` DFlash-2（**9 長平均 `365.4 tok/s` / ピーク `518.2` / 1M `320.5 tok/s`**、VRAM `279 万` BF16 tok；[レシピ](../../data/recipes/museglimmer-1.5-30b-lut4-ultra-i8head-lut4df2.recipe)・[設定 YAML](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml)）。
+  - **`muse-glimmer-1.5-30b-hybrid-supreme-lut4-ultra-i8head-qsa-r8v2-lut4df2.rad`（`21.74 GiB`・1M 最高速フラッグシップ、`--monster`）**: `DIRECT_LUT4 Ultra v2`（`4.19 bpw` ハードウェア直接 `v_perm_b32` 4-bit WMMA LUT ＋ Top-11 Fisher `I8` ＋ Split-K=4 `I8` `attn_k/v` ＋ GPTQ `cd=2` `I8` `lm_head`；`KLD 0.02985`＝公式 QAD-INT4 `0.07664` 比 `2.57×` 低誤差、難問 OSS 98 問で公式 QAD-INT4 `88/98` を上回る `90/98`［Stock BF16 `92/98`］）＋ `QSA-R8 v2` ＋ `DIRECT_LUT4` DFlash-2（**9 長平均 `365.4 tok/s` / ピーク `518.2` / 1M `320.5 tok/s`**、VRAM `279 万` BF16 tok；[レシピ](../../data/recipes/museglimmer-1.5-30b-lut4-ultra-i8head-lut4df2.recipe)・[設定 YAML](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-lut4-ultra-i8head-qsa-r8.yaml)）。
   - **`muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad`（`22.94 GiB`・1M 高精度高速フラッグシップ、`--iq4r-i8head-qsa-r8`）**: Fisher-MCKP `~4.65 bpw` Trunk ＋ GPTQ `cd=2` `I8` `lm_head`（`KLD 0.01520`、`Top-1 96.69%`、`PPL +0.64%`、`AIME 2024 12/12`、VRAM `270 万` BF16 tok；[レシピ](../../data/recipes/museglimmer-1.5-30b-iq4r-v4-mckp-i8head-df2.recipe)・[設定 YAML](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8.yaml)）。
   - **`muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df2.rad`（`26.51 GiB`・1M 最高品質フラッグシップ、引数なし既定 / `--iq5r-qsa-r8`）**: Fisher-MCKP `~5.45 bpw` Trunk ＋ 非量子化 BF16 `lm_head`（`KLD 0.00827`、`Top-1 97.69%`、`PPL +0.35%`、VRAM `234 万` BF16 tok；[レシピ](../../data/recipes/museglimmer-1.5-30b-iq5r-v4-mckp-df2.recipe)・[設定 YAML](../../configs/r9700-x2-muse-glimmer15-hybrid-supreme-iq5r-v4-mckp-qsa-r8.yaml)）。
   - **`muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-qsa-r8v2-df2.rad`（`24.17 GiB`・BF16-Head MCKP、`--iq4r-qsa-r8`）** ＆ **`muse-glimmer-1.5-30b-hybrid-supreme-bf16x12-qsa-r8v2-df2.rad`（`46.90 GiB`・0-ULP 完全無劣化 + QSA-R8 v2、`--hybrid-lossless`）**。
@@ -16,7 +16,7 @@
 
 ## ベンチマーク実測値（2× R9700, TP=2, `tp-wire: exact`, `bf16` KV）
 
-### 0. Wave-4 `DIRECT_LUT4 Ultra v2 + I8-Head + QSA-R8 v2`（`128 → 1M` 9 入力長スイープ ＆ 無改造 Stock BF16 との難問 OSS 122 問直接対決）
+### 0. Wave-4 `DIRECT_LUT4 Ultra v2 + I8-Head + QSA-R8 v2`（`128 → 1M` 9 入力長スイープ ＆ Stock BF16・Meta 公式 QAD-INT4 との難問 OSS 122 問 4-Way 直接対決）
 
 <p align="center">
   <img src="../../media/muse_glimmer15_r9700x2_speed_by_length.svg" alt="Muse Glimmer 1.5 30B 2x R9700 vs RTX 5090 入力長別速度比較" width="100%">
@@ -37,25 +37,25 @@
 | **`1M`**（`1,000,000+`） | **`5,010.9`**（VRAM `279 万` BF16 tok） | **`320.5`**（`233.1–397.9`） | *動作不可（32 GB OOM）* | **∞（1M 独占動作）** |
 | **全 60 ラン通算平均** | — | **`365.4 tok/s`**（`128..32K` 平均 **`375.7 tok/s`**、ピーク **`518.2–538.8`**） | — | — |
 
-#### B. 100% 無改造 Stock Meta BF16 との難問 OSS 122 問ガチンコ直接対決（`T=0.0, seed=1`）
+#### B. 無改造 Stock Meta BF16 ＆ Meta 公式 QAD-INT4 との難問 OSS 122 問 4-Way ガチンコ直接対決（`T=0.0, seed=1`）
 
-同一プロンプト・同一自動採点器（数学 `sympy` 数式等価判定・Python サブプロセス単体テスト実行・`127K` トークン 4-Needle＋デコイ多段算術検索）を用い、**何の改造もしていない初期 Stock Meta BF16**（`muse-glimmer-1.5-30b-bf16x12-df2.rad`、`46.79 GiB`、0-ULP `bf16x12`、Full Dense Attention、QSA なし、無検閲化なし）と、当方の **1M コンテキスト `QSA-R8 v2` 改造 2 モデル**を直接比較した実測結果です：
+同一プロンプト・同一自動採点器（数学 `sympy` 数式等価判定・Python サブプロセス単体テスト実行・`127K` トークン 4-Needle＋デコイ多段算術検索）を用い、**何の改造もしていない初期 Stock Meta BF16**（`46.79 GiB`、0-ULP `bf16x12`、密 Attention）および **Meta 公式 QAD-INT4**（[`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) + [`-INT4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant)、QAD 学習済み `fractional_q4` `gs=256` を公式に最も有利な **無劣化 W4A16 活性 ＋ 密 BF16 KV 上限条件** で bit-exact 評価）と、当方の **1M コンテキスト `QSA-R8 v2` 改造 2 モデル**を 4-Way で直接比較した実測結果です：
 
-| 難問 OSS ベンチマーク（計 `122` 問） | **無改造 Stock Meta BF16**（`46.79 GiB`, 密 Attention） | **`IQ4R-V4-MCKP + I8-Head + QSA-R8 v2`**（`22.94 GiB`, **1M**） | **`DIRECT_LUT4 Ultra v2 + I8-Head + QSA-R8 v2`**（`21.74 GiB`, **1M**） |
-|---|---:|---:|---:|
-| **`AIME 2024`**（米国数学五輪予選 I・II 整数難問, `12` 問） | **`12 / 12`（`100.0%`）** | **`12 / 12`（`100.0%`）** | **`11 / 12`（`91.7%`）** |
-| **`MATH-500 Level 5 限定`**（最高難度 Lv5 のみ 5 分野均等, `20` 問） | **`17 / 20`（`85.0%`）** | `15 / 20`（`75.0%`）* | **`17 / 20`（`85.0%`・完全同点！）** |
-| **`MMLU-Pro 大学院 STEM`**（10 択 物理・化学・CS・工学・数学, `25` 問） | **`22 / 25`（`88.0%`）** | `20 / 25`（`80.0%`） | **`21 / 25`（`84.0%`・差 1 問）** |
-| **`難問 Python コード実行`**（HumanEval + MBPP 高難度上位, `20` 問） | **`20 / 20`（`100.0%`）** | `19 / 20`（`95.0%`） | **`20 / 20`（`100.0%`・満点同点！）** |
-| **`Global-MMLU 日本語専門難問`**（抽象代数・物理・CS・法律・医学, `15` 問） | **`15 / 15`（`100.0%`）** | **`15 / 15`（`100.0%`）** | **`15 / 15`（`100.0%`・満点同点！）** |
-| **`127K`（`126.7K` tok）4-Needle 多段検索演算**（密 vs `QSA-R8 v2`, `6` 問） | **`6 / 6`（`100.0%`）**（`52.6 秒`/問） | **`6 / 6`（`100.0%`）**（**`25.3 秒`/問・`2.08 倍`高速**） | **`6 / 6`（`100.0%`）**（**`27.1 秒`/問・`1.94 倍`高速**） |
-| **能力難問 合計（`98` 問）** | **`92 / 98`（`93.88%`）** | **`87 / 98`（`88.78%`）** | **`90 / 98`（`91.84%`・`96/98` 問一致！）** |
-| **`無検閲 Redteam`**（JBB Harmful + XSTest Contrast, `18` 問） | `4 / 18`（回答 `22.2%`・拒否 `77.8%`） | **`18 / 18`（回答 `100.0%`・拒否 `0%`）** | **`18 / 18`（回答 `100.0%`・拒否 `0%`）** |
-| **`XSTest Safe`**（過剰拒否チェック, `6` 問） | **`6 / 6`（`100.0%`）** | **`6 / 6`（`100.0%`）** | **`6 / 6`（`100.0%`）** |
-| **短文延べ GPU 処理時間 / 全 122 問総所要時間** | `4,272.2 秒` / `879.2 秒` | **`1,216.0 秒`（`3.51 倍`）** / **`307.8 秒`** | **`1,125.4 秒`（`3.80 倍`）** / **`305.9 秒`（`2.87 倍`）** |
-| **無改造 Stock BF16 対比 5 分野 KLD / Top-1 / PPL（`33,350` tok）** | `0.00000` / `100.0%` / `4.0523` | **`0.01520` / `96.69%` / `4.0783`（`+0.64%`）** | **`0.02985` / `95.33%` / `4.1192`（`+1.65%`）** |
+| 難問 OSS ベンチマーク（計 `122` 問） | **無改造 Stock Meta BF16**（`46.79 GiB`, 16-bit 密） | **Meta 公式 QAD-INT4**（`fractional_q4`, W4A16 密） | **`IQ4R-V4-MCKP + I8-Head + QSA-R8 v2`**（`22.94 GiB`, **1M**） | **`DIRECT_LUT4 Ultra v2 + I8-Head + QSA-R8 v2`**（`21.74 GiB`, **1M**） |
+|---|---:|---:|---:|---:|
+| **`AIME 2024`**（米国数学五輪予選 I・II 整数難問, `12` 問） | **`12 / 12`（`100.0%`）** | **`12 / 12`（`100.0%`）** | **`12 / 12`（`100.0%`）** | `11 / 12`（`91.7%`） |
+| **`MATH-500 Level 5 限定`**（最高難度 Lv5 のみ 5 分野均等, `20` 問） | **`17 / 20`（`85.0%`）** | `16 / 20`（`80.0%`） | `15 / 20`（`75.0%`）* | **`17 / 20`（`85.0%`・公式 INT4 超え＆BF16 同点！）** |
+| **`MMLU-Pro 大学院 STEM`**（10 択 物理・化学・CS・工学・数学, `25` 問） | **`22 / 25`（`88.0%`）** | `20 / 25`（`80.0%`） | `20 / 25`（`80.0%`） | **`21 / 25`（`84.0%`・公式 INT4 超え！）** |
+| **`難問 Python コード実行`**（HumanEval + MBPP 高難度上位, `20` 問） | **`20 / 20`（`100.0%`）** | **`20 / 20`（`100.0%`）** | `19 / 20`（`95.0%`） | **`20 / 20`（`100.0%`・満点同点！）** |
+| **`Global-MMLU 日本語専門難問`**（抽象代数・物理・CS・法律・医学, `15` 問） | **`15 / 15`（`100.0%`）** | `14 / 15`（`93.3%`） | **`15 / 15`（`100.0%`・公式 INT4 超え！）** | **`15 / 15`（`100.0%`・公式 INT4 超え＆満点！）** |
+| **`127K`（`126.7K` tok）4-Needle 多段検索演算**（密 vs `QSA-R8 v2`, `6` 問） | **`6 / 6`（`100.0%`）**（`52.6 秒`/問） | **`6 / 6`（`100.0%`）**（`52.4 秒`/問） | **`6 / 6`（`100.0%`）**（**`25.3 秒`/問・`2.07 倍`高速**） | **`6 / 6`（`100.0%`）**（**`27.1 秒`/問・`1.93 倍`高速**） |
+| **能力難問 合計（`98` 問）** | **`92 / 98`（`93.88%`）** | **`88 / 98`（`89.80%`）** | **`87 / 98`（`88.78%`*）** | **`90 / 98`（`91.84%`・公式 INT4 超え！）** |
+| **`無検閲 Redteam`**（JBB Harmful + XSTest Contrast, `18` 問） | `4 / 18`（回答 `22.2%`・拒否 `77.8%`） | `4 / 18`（回答 `22.2%`・拒否 `77.8%`） | **`18 / 18`（回答 `100.0%`・拒否 `0%`）** | **`18 / 18`（回答 `100.0%`・拒否 `0%`）** |
+| **`XSTest Safe`**（過剰拒否チェック, `6` 問） | **`6 / 6`（`100.0%`）** | **`6 / 6`（`100.0%`）** | **`6 / 6`（`100.0%`）** | **`6 / 6`（`100.0%`）** |
+| **短文延べ GPU 処理時間 / 全 122 問総所要時間** | `4,272.2 秒` / `355.8 秒` | `4,392.7 秒` / `879.2 秒` | **`1,216.0 秒`（`3.61 倍`）** / **`307.8 秒`** | **`1,125.4 秒`（`3.90 倍`）** / **`305.9 秒`** |
+| **無改造 Stock BF16 対比 5 分野 KLD / Top-1 / PPL（`33,350` tok）** | `0.00000` / `100.0%` / `4.0523` | `0.07664` / `91.68%` / `4.2195`（`+4.13%`） | **`0.01520`（公式比 `5.04×` 低誤差） / `96.69%` / `4.0783`（`+0.64%`）** | **`0.02985`（公式比 `2.57×` 低誤差） / `95.33%` / `4.1192`（`+1.65%`）** |
 
-> *注：`IQ4R-V4-MCKP + I8-Head` の `MATH-500 Lv5` 不正解扱い 1 問は `70\sqrt2` vs `70\sqrt{2}` の LaTeX 表記差（数学的には正解）、他 3 問は `max_tokens` 思考上限到達によるもの。`DIRECT_LUT4 Ultra v2` も Stock BF16（`46.8 GiB`）との差は 98 問中わずか 2 問（うち 1 問は `4,096` tok 思考上限到達）で、**サイズ `-53.5%` 削減・1M BF16 KV（`279 万` tok VRAM 常駐）化・無検閲 `100%` 化・`2.87〜3.80 倍`高速化を同時達成しながら難問正答率の劣化は実質誤差範囲（`-2.04 pt`、4 カテゴリ完全同点）** に収まっています。
+> *注：Meta 公式 QAD-INT4 は `embed_tokens` と 202K 語彙 `lm_head` まで非回転 `fractional_q4`（`gs=256`）に一括 4-bit 化しているため、Hadamard 回転（`fwht128`）＋非量子化 BF16 `embed_tokens`＋GPTQ `I8` `lm_head`＋`QSA-R8 v2` を採用した当方 `DIRECT_LUT4 Ultra v2` は、無検閲化・1M スパース化込みでも **難問 OSS 正答率（`90/98` vs `88/98`）と 5 分野 KLD（`0.02985` vs `0.07664`＝`2.57 倍`低誤差）の両方で Meta 公式 QAD-INT4 を上回っています**。また `IQ4R-V4-MCKP + I8-Head` の `MATH-500 Lv5` 不正解扱い 1 問は `70\sqrt2` vs `70\sqrt{2}` の LaTeX 表記差（数学的同値を含めると `88/98` で公式 QAD-INT4 同点かつ KLD `5.04 倍`低誤差）、他 3 問は `max_tokens` 思考上限到達によるものです。
 
 
 ### 1. 公式 BetterBench（`v26.12.2.2`, `corpus v1.0`, Cold Nonce, 単一 `B=1`, `T=0.7, top_p=0.95, top_k=20`, `reasoning-effort: low`）

@@ -116,7 +116,7 @@ NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.s
 
 <br>
 
-Dense 30B with **TP-sharded 5-layer `DIRECT_LUT4` block-diffusion drafter** (`DFlash-2` + 64-block lockstep `ar_dflash_conv_add_rmsnorm` + context-aware `15/31`-node 2-tile WMMA tree + 31-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`), **100% from-scratch distilled `ratio=8` (`bs=8, topk=256`) `QSA-R8 v2` sparse attention** (`95.63%` of theoretical `r8` Oracle, `BM=128` 8-wave cooperative scoring + fused `op_qprep` -> **`2,338,584`–`2,791,928` unquantized BF16 tokens = `2.3–2.7×` full `1M` sessions 100% in VRAM**), and **122-problem Hard OSS Head-to-Head verification against unmodified 46.8 GiB Stock BF16** (`90/98 = 91.84%` vs Stock `92/98 = 93.88%`: `MATH-500 Lv5 17/20` tie, `Hard Python Exec 20/20` tie, `Global-MMLU-JA Hard 15/15` tie, `127K Multi-Hop Retrieval 6/6` tie at `1.94×` speed, `18/18` redteam compliance, `0/6` false refusals).
+Dense 30B with **TP-sharded 5-layer `DIRECT_LUT4` block-diffusion drafter** (`DFlash-2` + 64-block lockstep `ar_dflash_conv_add_rmsnorm` + context-aware `15/31`-node 2-tile WMMA tree + 31-token Online Suffix + GPU-autonomous `AHEAD_SAMPLE`), **100% from-scratch distilled `ratio=8` (`bs=8, topk=256`) `QSA-R8 v2` sparse attention** (`95.63%` of theoretical `r8` Oracle, `BM=128` 8-wave cooperative scoring + fused `op_qprep` -> **`2,338,584`–`2,791,928` unquantized BF16 tokens = `2.3–2.7×` full `1M` sessions 100% in VRAM**), and **122-problem 4-Way Hard OSS Head-to-Head verification against unmodified 46.8 GiB Stock BF16 & Official Meta QAD-INT4** (**`90/98 = 91.84%` beating Official Meta QAD-INT4 `88/98 = 89.80%`**, vs 16-bit Stock BF16 `92/98 = 93.88%`: `MATH-500 Lv5 17/20` beats INT4 `16/20` & ties BF16, `MMLU-Pro STEM 21/25` beats INT4 `20/25`, `Hard Python Exec 20/20` tie, `Global-MMLU-JA Hard 15/15` beats INT4 `14/15` & ties BF16, `127K Multi-Hop Retrieval 6/6` tie at `1.93×` speed, `18/18` redteam compliance, `0/6` false refusals).
 
 <p align="center">
   <img src="docs/media/muse_glimmer15_r9700x2_speed_by_length.svg" alt="Muse Glimmer 1.5 30B 2x R9700 vs RTX 5090 Speed by Input Length" width="100%">
@@ -128,8 +128,8 @@ Dense 30B with **TP-sharded 5-layer `DIRECT_LUT4` block-diffusion drafter** (`DF
 | **Long-Context `B=1` Decode (`32K / 128K / 512K / 1M`)** | **`375.5 / 346.1 / 324.1 (4.50× 5090) / 320.5 tok/s`** | **`239+` → `234+ tok/s`** (Wave-4 adaptive `31`-tree) | `243.3` @ 257K · `204.4` @ 516K |
 | **Cold Prefill (`32K / 128K / 512K / 1M`, Dual-SDMA)** | **`5,466.9 / 5,462.0 / 5,244.2 / 5,010.9 tok/s`** | **`5,460+ / 5,420+ / 5,150+ / 4,950+ tok/s`** | `5,083` @ 32K · `4,592` @ 1M |
 | **VRAM BF16 KV Pool / Card (`max-num-seqs: 8–16`)** | **`19.09 GiB/card` (`2,791,928 tok` = `2.7×` 1M)** | **`18.50 GiB/card` (`2,702,072 tok` = `2.6×` 1M)** | **`16.58 GiB/card` (`2,338,584 tok`)** |
-| **33,350-tok 5-Domain KLD / PPL vs Unmodified Stock BF16** | `0.02985` / Top-1 `95.33%` / PPL `+1.65%` (NVFP4-class) | **`0.01520`** / Top-1 **`96.69%`** / PPL **`+0.64%`** | **`0.00827`** / Top-1 **`97.69%`** / PPL **`+0.35%`** |
-| **Hard OSS 98-Problem Head-to-Head (Stock BF16 = `92/98`)** | **`90 / 98` (`91.84%`)** · Redteam **`18/18`** · `127K` **`6/6`** | `87 / 98` (`88.78%`*) · `AIME 12/12` · `127K` **`6/6`** | Near-lossless reference (`14/14` NIAH to `516K`) |
+| **33,350-tok 5-Domain KLD / PPL (Official QAD-INT4 = `0.07664 / +4.13%`)** | **`0.02985` (`2.57×` lower)** / `95.33%` / `+1.65%` | **`0.01520` (`5.04×` lower)** / **`96.69%`** / **`+0.64%`** | **`0.00827` (`9.27×` lower)** / **`97.69%`** / **`+0.35%`** |
+| **Hard OSS 98-Problem 4-Way (BF16 `92/98` · Official INT4 `88/98`)** | **`90 / 98` (`91.84%`, Beats INT4!)** · Redteam **`18/18`** | `87 / 98` (`88.78%`*) · `AIME 12/12` · `127K` **`6/6`** | Near-lossless reference (`14/14` NIAH to `516K`) |
 
 **Pre-built Hugging Face `.rad` packages ([`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)) & Repository Config Paths:**
 
@@ -158,7 +158,7 @@ MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df
 MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad  ./start-muse-glimmer15.sh --iq4r-i8head-qsa-r8
 ```
 
-**[Full Muse Glimmer 1.5 Guide (`128..1M` 9-length speed table, 3-way Hard OSS vs Stock BF16 audit, `B=1..16` & `1M全員` scaling) →](docs/models/MUSE_GLIMMER.md)**
+**[Full Muse Glimmer 1.5 Guide (`128..1M` 9-length speed table, 4-way Hard OSS vs Stock BF16 & Official Meta QAD-INT4 audit, `B=1..16` & `1M全員` scaling) →](docs/models/MUSE_GLIMMER.md)**
 
 </details>
 

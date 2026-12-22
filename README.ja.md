@@ -116,7 +116,7 @@ NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.s
 
 <br>
 
-**TP=2 分割 `DIRECT_LUT4` 5 層ブロック拡散ドラフター**（`DFlash-2` ＋ 64-block ロックステップ `ar_dflash_conv_add_rmsnorm` ＋ 文脈長適応 `15/31` ノード 2 タイル WMMA ツリー検証 ＋ 31 トークン Online Suffix ＋ GPU 自律 `AHEAD_SAMPLE`）、**100% フルスクラッチ蒸留 `ratio=8`（`bs=8, topk=256`）`QSA-R8 v2` スパース Attention**（理論 `r8` Oracle の `95.63%` 再現、`BM=128` 8-wave 協調スコアリング ＋ `op_qprep` 融合により **`234 万〜279 万` トークン＝フル `1M` セッション `2.3〜2.7 本`分の非量子化 BF16 KV を 100% VRAM 常駐**）、および **無改造 46.8 GiB Stock BF16 との難問 OSS 122 問直接対決検証**（能力 98 問で Stock `92/98 = 93.88%` に対し **`90/98 = 91.84%`**：`MATH-500 Lv5 17/20` 同点、`難問 Python 実行 20/20` 満点同点、`日本語専門難問 15/15` 満点同点、`127K 4-Needle 多段検索演算 6/6` 満点同点＆`1.94 倍`高速、無検閲回答 `18/18`、過剰拒否 `0/6`）を達成した 30B 密モデルです。
+**TP=2 分割 `DIRECT_LUT4` 5 層ブロック拡散ドラフター**（`DFlash-2` ＋ 64-block ロックステップ `ar_dflash_conv_add_rmsnorm` ＋ 文脈長適応 `15/31` ノード 2 タイル WMMA ツリー検証 ＋ 31 トークン Online Suffix ＋ GPU 自律 `AHEAD_SAMPLE`）、**100% フルスクラッチ蒸留 `ratio=8`（`bs=8, topk=256`）`QSA-R8 v2` スパース Attention**（理論 `r8` Oracle の `95.63%` 再現、`BM=128` 8-wave 協調スコアリング ＋ `op_qprep` 融合により **`234 万〜279 万` トークン＝フル `1M` セッション `2.3〜2.7 本`分の非量子化 BF16 KV を 100% VRAM 常駐**）、および **無改造 46.8 GiB Stock BF16・Meta 公式 QAD-INT4 との難問 OSS 122 問 4-Way 直接対決検証**（能力 98 問で **Meta 公式 QAD-INT4 `88/98 = 89.80%` を上回る `90/98 = 91.84%`**、Stock BF16 `92/98 = 93.88%`：`MATH-500 Lv5 17/20` で公式 INT4 `16/20` 超え＆BF16 同点、`MMLU-Pro STEM 21/25` で公式 INT4 `20/25` 超え、`難問 Python 実行 20/20` 満点同点、`日本語専門難問 15/15` で公式 INT4 `14/15` 超え＆満点同点、`127K 4-Needle 多段検索演算 6/6` 満点同点＆`1.93 倍`高速、無検閲回答 `18/18`、過剰拒否 `0/6`）を達成した 30B 密モデルです。
 
 <p align="center">
   <img src="docs/media/muse_glimmer15_r9700x2_speed_by_length.svg" alt="Muse Glimmer 1.5 30B 2x R9700 vs RTX 5090 入力長別速度比較" width="100%">
@@ -128,8 +128,8 @@ NEMOCHONK_MODEL=/path/to/nemochonk-95b-uncensored-i8g128.rad ./start-nemochonk.s
 | **長文脈 単一 `B=1` Decode（`32K / 128K / 512K / 1M`）** | **`375.5 / 346.1 / 324.1（5090比 4.50倍）/ 320.5 tok/s`** | **`239+` → `234+ tok/s`**（適応 `31` ノード木） | `243.3` @ 257K · `204.4` @ 516K |
 | **Cold Prefill（`32K / 128K / 512K / 1M`, Dual-SDMA）** | **`5,466.9 / 5,462.0 / 5,244.2 / 5,010.9 tok/s`** | **`5,460+ / 5,420+ / 5,150+ / 4,950+ tok/s`** | `5,083` @ 32K · `4,592` @ 1M |
 | **VRAM BF16 KV 容量 / 枚（`max-num-seqs: 8〜16`）** | **`19.09 GiB/枚`（`2,791,928 tok` ＝ `2.7×` 1M）** | **`18.50 GiB/枚`（`2,702,072 tok` ＝ `2.6×` 1M）** | **`16.58 GiB/枚`（`2,338,584 tok`）** |
-| **無改造 Stock BF16 対比 5 分野 KLD / PPL（`33,350` tok）** | `0.02985` / Top-1 `95.33%` / PPL `+1.65%`（NVFP4 級） | **`0.01520`** / Top-1 **`96.69%`** / PPL **`+0.64%`** | **`0.00827`** / Top-1 **`97.69%`** / PPL **`+0.35%`** |
-| **難問 OSS 98 問直接対決（無改造 Stock BF16 = `92/98`）** | **`90 / 98`（`91.84%`）**・無検閲 **`18/18`**・`127K` **`6/6`** | `87 / 98`（`88.78%`*）・`AIME 12/12`・`127K` **`6/6`** | 準無劣化基準（`516K` まで NIAH `14/14`） |
+| **5 分野 KLD / PPL（`33,350` tok・公式 QAD-INT4 = `0.07664 / +4.13%`）** | **`0.02985`（公式比 `2.57×` 低誤差）** / `95.33%` / `+1.65%` | **`0.01520`（`5.04×` 低誤差）** / **`96.69%`** / **`+0.64%`** | **`0.00827`（`9.27×` 低誤差）** / **`97.69%`** / **`+0.35%`** |
+| **難問 OSS 98 問 4-Way 対決（BF16 `92/98`・公式 INT4 `88/98`）** | **`90 / 98`（`91.84%`・公式 INT4 超え！）**・無検閲 **`18/18`** | `87 / 98`（`88.78%`*）・`AIME 12/12`・`127K` **`6/6`** | 準無劣化基準（`516K` まで NIAH `14/14`） |
 
 **ビルド済み `.rad` モデル一覧（Hugging Face: [`WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8`](https://huggingface.co/WANAB3/Muse-Glimmer-1.5-30B-Hybrid-Supreme-QSA-R8)）＆ 設定ファイルパス：**
 
@@ -158,7 +158,7 @@ MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq5r-v4-mckp-qsa-r8v2-df
 MUSE_MODEL=/path/to/muse-glimmer-1.5-30b-hybrid-supreme-iq4r-v4-mckp-i8head-qsa-r8v2-df2.rad  ./start-muse-glimmer15.sh --iq4r-i8head-qsa-r8
 ```
 
-**[Muse Glimmer 1.5 詳細ガイド（`128..1M` 9 入力長ベンチ・無改造 Stock BF16 との難問 OSS 122 問直接対決・`B=1..16` & `1M全員` 最適並列数） →](docs/ja/models/MUSE_GLIMMER.md)**
+**[Muse Glimmer 1.5 詳細ガイド（`128..1M` 9 入力長ベンチ・Stock BF16 & Meta 公式 QAD-INT4 との難問 OSS 122 問 4-Way 直接対決・`B=1..16` & `1M全員` 最適並列数） →](docs/ja/models/MUSE_GLIMMER.md)**
 
 </details>
 
